@@ -49,8 +49,10 @@ import (
 //     What they keep out is narrower than Linux and Windows: an implicit bind, a port-0
 //     listener, another user, and any bind without SO_REUSEADDR. A listener of the same user
 //     that sets SO_REUSEADDR (Go always does) and binds exactly this number, on the loopback
-//     address or the wildcard, is let in, and would then answer dials. Nothing is ever handed
-//     the number, so only a process choosing it on purpose could do that.
+//     address or the wildcard, is let in, and would then answer dials. Only a process choosing
+//     the number could do that: on purpose, or a NumberedPort pick in a parallel test process,
+//     which shares the window the later draws come from (drawRefused), when the kernel's pick
+//     was refused first.
 //   - UDP: a socket bound to the port and connected to itself, so a datagram from anywhere else
 //     finds no socket that takes it (on Windows, the dual-stack wildcard again, connected to
 //     ::1). On Linux the sender gets an ICMP port unreachable (a refused read, on a connected
@@ -66,18 +68,68 @@ func RefusedPort(t testing.TB) (addr string, port int) {
 	if !canHold {
 		t.Skip(errUnsupported)
 	}
-	var last error
-	for i := 0; i < 16; i++ {
-		h, err := holdRefused(0)
-		if err == nil {
-			t.Cleanup(h.close)
-			return net.JoinHostPort("127.0.0.1", strconv.Itoa(h.port)), h.port
-		}
-		last = err
+	h, err := drawRefused()
+	if err != nil {
+		t.Fatalf("could not hold a refused loopback port: %v", err)
 	}
-	t.Fatalf("could not hold a refused loopback port: %v", last)
-	return "", 0
+	t.Cleanup(h.close)
+	return net.JoinHostPort("127.0.0.1", strconv.Itoa(h.port)), h.port
 }
+
+// refusedDraws is how many numbers drawRefused tries before it gives up.
+const refusedDraws = 16
+
+// drawRefused holds a refused port, trying up to refusedDraws numbers. The first is the
+// kernel's pick (port 0). Every later one is drawn at random below the ephemeral range, as
+// NumberedPort draws, so the draws are independent of each other. Redrawing on port 0 is not:
+// Windows hands out port-0 binds in sequence (measured on a hosted Windows Server 2025 runner:
+// twenty held picks were twenty consecutive numbers), so once one pick lands in a run of numbers
+// some other socket holds, every redraw lands in the same run. (An excluded port range is not such
+// a run: it keeps a number out of port-0 picks, and an explicit bind inside one was measured to
+// succeed.) When every draw fails, the error names each number and the hold that refused it, and
+// carries what the host can say about those numbers, so the failure can be read rather than
+// guessed at. The later draws share NumberedPort's window, so a hold here can take a number
+// another test process just picked; that pick then reports it lost and draws again.
+func drawRefused() (heldPort, error) {
+	var lost []string
+	var ports []int
+	for i := 0; i < refusedDraws; i++ {
+		port := 0
+		if i > 0 {
+			lo, hi := pickWindow(ephemeralRange())
+			port = lo + rand.IntN(hi-lo+1)
+		}
+		h, err := holdRefused(port)
+		if err == nil {
+			return h, nil
+		}
+		lost = append(lost, err.Error())
+		var d *lostDraw
+		if errors.As(err, &d) {
+			ports = append(ports, d.port)
+		}
+	}
+	msg := fmt.Sprintf("all %d draws failed: %s", refusedDraws, strings.Join(lost, "; "))
+	if r := portDiagnostics(ports); r != "" {
+		msg += "\nwhat this host says about those numbers:\n" + r
+	}
+	return heldPort{}, errors.New(msg)
+}
+
+// lostDraw is a draw holdRefused could not hold: the number, which of its holds refused it, and why.
+type lostDraw struct {
+	port int
+	hold string
+	err  error
+}
+
+func (d *lostDraw) Error() string { return fmt.Sprintf("port %d, %s hold: %v", d.port, d.hold, d.err) }
+func (d *lostDraw) Unwrap() error { return d.err }
+
+// holdHook, when set by this package's own tests, runs before each hold and refuses it by
+// returning an error. It is how a test makes a host where some other socket holds a run of
+// numbers for one protocol.
+var holdHook func(v6, udp bool, port int) error
 
 // heldPort is the sockets RefusedPort holds, closed together.
 type heldPort struct {
@@ -106,13 +158,23 @@ func holdRefused(port int) (heldPort, error) {
 		if !h.udp && refuseByConnection {
 			hold = holdConnected
 		}
-		got, c, err := hold(h.v6, h.udp, port)
+		var (
+			got int
+			c   func()
+			err error
+		)
+		if holdHook != nil {
+			err = holdHook(h.v6, h.udp, port)
+		}
+		if err == nil {
+			got, c, err = hold(h.v6, h.udp, port)
+		}
 		if h.v6 && errors.Is(err, errNoIPv6) {
 			break // no IPv6 loopback here, so nothing can dial ::1 either
 		}
 		if err != nil {
 			closeAll()
-			return heldPort{}, err
+			return heldPort{}, &lostDraw{port: port, hold: holdName(h.v6, h.udp), err: err}
 		}
 		closers = append(closers, c)
 		if i == 0 {
@@ -120,6 +182,21 @@ func holdRefused(port int) (heldPort, error) {
 		}
 	}
 	return heldPort{port: port, close: closeAll}, nil
+}
+
+// holdName names one of holdRefused's four holds in an error.
+func holdName(v6, udp bool) string {
+	name := "tcp"
+	if udp {
+		name = "udp"
+	}
+	switch {
+	case dualStackHold:
+		return name + " dual-stack"
+	case v6:
+		return name + " ::1"
+	}
+	return name + " 127.0.0.1"
 }
 
 // refuseByConnection picks how the TCP half is held: one end of an established connection on the

@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"testing"
 
+	"github.com/whisper-sec/whisper-cli/internal/enforce"
 	"github.com/whisper-sec/whisper-cli/internal/testenv"
 )
 
@@ -30,6 +31,14 @@ import (
 // default let a test read a real daemon's records. stubSessionsDir gives each test a fresh one, and
 // the run fails if anything is left in this run-wide directory at the end: a record there is a test
 // that held a session without its own registry, which is the leak this closes.
+//
+// Run as root, the rest of the machine-wide state a command writes goes elsewhere as well: the agents'
+// lock files and the containment's records to testenv.RootRunStateDir (enforce.RedirectRunState, in
+// place of /run/whisper), and the sensor's rollup and the system sensor's watch dir and spool under it
+// too (in place of /var/lib/whisper and /var/lib/whisper-sensor), through testMainRunState.
+// Without it, every root run left lock files for its fixture addresses and a rollup beside a real
+// daemon's. A run that ends leaving containment records or lock holders there fails, since what
+// they name was not undone.
 func TestMain(m *testing.M) {
 	machine, err := os.MkdirTemp("", "whisper-cli-machine-sessions-")
 	if err != nil {
@@ -37,6 +46,17 @@ func TestMain(m *testing.M) {
 		os.Exit(1)
 	}
 	machineSessionsDirFn = func() string { return filepath.Join(machine, "sessions") }
+	runState, err := testenv.RootRunState()
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "TestMain: refusing to run: no scratch run state for a root run:", err)
+		os.Exit(1)
+	}
+	if runState != "" {
+		enforce.RedirectRunState(runState)
+		for _, f := range testMainRunState {
+			f(runState)
+		}
+	}
 	code := testenv.Main(m, func() {
 		for _, f := range testMainBefore {
 			f()
@@ -51,8 +71,17 @@ func TestMain(m *testing.M) {
 		code = 1
 	}
 	_ = os.RemoveAll(machine)
+	if left := testenv.RunStateLeft(runState); len(left) > 0 && code == 0 {
+		fmt.Fprintf(os.Stderr, "TestMain: a test left containment records or lock holders behind, so what they name was not undone: %v\n", left)
+		code = 1
+	}
 	os.Exit(code)
 }
 
 // testMainBefore is setup a file adds from its init, run before the scratch home is made.
 var testMainBefore []func()
+
+// testMainRunState is setup a file adds from its init for a root run: each hook gets the scratch
+// run-state directory, before any test runs. The sensor's seams live in files the public copy
+// leaves out, so the sensor test file registers its redirect here instead of this file naming them.
+var testMainRunState []func(runState string)

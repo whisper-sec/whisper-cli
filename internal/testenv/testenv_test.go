@@ -142,3 +142,43 @@ func TestRequireScratchHome(t *testing.T) {
 		t.Fatal("no home must be refused")
 	}
 }
+
+// A finished run must leave no containment record and no lock holder in the run state; the lock
+// files themselves stay, as they do under /run/whisper.
+func TestRunStateLeftNamesRecordsAndHoldersNotLocks(t *testing.T) {
+	dir := t.TempDir()
+	for _, f := range []string{"locks/2a04_2a01__1.lock", "contain/generation"} {
+		mustWrite(t, filepath.Join(dir, f))
+	}
+	if left := RunStateLeft(dir); len(left) != 0 {
+		t.Fatalf("lock files and the counter are not leftovers, got %v", left)
+	}
+	mustWrite(t, filepath.Join(dir, "contain", "dev-0001.json"))
+	mustWrite(t, filepath.Join(dir, "locks", "2a04_2a01__1.holder"))
+	if left := RunStateLeft(dir); len(left) != 2 {
+		t.Fatalf("want the record and the holder named, got %v", left)
+	}
+	if left := RunStateLeft(""); left != nil {
+		t.Fatalf("no run state is nothing left, got %v", left)
+	}
+}
+
+// Not root, there is no run state to move: a run that cannot write /run/whisper leaves nothing there.
+func TestRootRunStateIsNothingUnprivileged(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("this is the unprivileged half; the root suite exercises the other")
+	}
+	if dir, err := RootRunState(); dir != "" || err != nil {
+		t.Fatalf("RootRunState() = %q, %v; want nothing", dir, err)
+	}
+}
+
+func mustWrite(t *testing.T, path string) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+}

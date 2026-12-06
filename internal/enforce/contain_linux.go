@@ -47,6 +47,9 @@ var (
 	beforeMove = func() {}
 )
 
+// redirectContainState moves the containment's records under dir (RedirectRunState).
+func redirectContainState(dir string) { containState = filepath.Join(dir, "contain") }
+
 // __sk_buff.ifindex and bpf_sock.mark, from include/uapi/linux/bpf.h.
 const (
 	skbIfindexOff  = 40

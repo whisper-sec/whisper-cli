@@ -7,6 +7,10 @@ package testenv
 
 import (
 	"errors"
+	"fmt"
+	"os/exec"
+	"strconv"
+	"strings"
 	"syscall"
 )
 
@@ -135,4 +139,42 @@ func exclusiveUse(_, _ string, c syscall.RawConn) error {
 		return cerr
 	}
 	return err
+}
+
+// portDiagnostics is what this host says about ports: every netstat line that names one of them,
+// with the owning process id, and netsh's excluded port ranges for tcp and udp. WSAEACCES on a bind
+// is what a bind over another socket's exclusive claim gets, so the netstat lines say whose. The
+// excluded ranges are printed to rule them out: they keep a number out of port-0 picks, but an
+// explicit bind inside one was measured to succeed.
+func portDiagnostics(ports []int) string {
+	var b strings.Builder
+	if out, err := exec.Command("netstat", "-ano").CombinedOutput(); err != nil {
+		b.WriteString("netstat -ano failed: " + err.Error() + "\n")
+	} else {
+		want := map[string]bool{}
+		for _, p := range ports {
+			want[strconv.Itoa(p)] = true
+		}
+		n := 0
+		for _, line := range strings.Split(string(out), "\n") {
+			f := strings.Fields(line)
+			if len(f) < 2 {
+				continue
+			}
+			if i := strings.LastIndexByte(f[1], ':'); i >= 0 && want[f[1][i+1:]] {
+				b.WriteString(strings.TrimSpace(line) + "\n")
+				n++
+			}
+		}
+		fmt.Fprintf(&b, "netstat -ano: %d socket(s) on those numbers\n", n)
+	}
+	for _, proto := range []string{"tcp", "udp"} {
+		out, err := exec.Command("netsh", "int", "ipv4", "show", "excludedportrange", "protocol="+proto).CombinedOutput()
+		b.WriteString("excluded " + proto + ":")
+		if err != nil {
+			b.WriteString(" netsh failed: " + err.Error())
+		}
+		b.WriteString("\n" + strings.TrimSpace(string(out)) + "\n")
+	}
+	return b.String()
 }

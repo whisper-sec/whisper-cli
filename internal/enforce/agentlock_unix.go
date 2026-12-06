@@ -43,6 +43,15 @@ import (
 // LockDir is where the per-/128 lock files live. A var so a test can point it at a temp dir.
 var LockDir = "/run/whisper/locks"
 
+// RedirectRunState points the run state this package keeps under /run/whisper, the agent lock
+// files and the containment's records, at the same layout under dir. It is for a test run as
+// root, which must not write beside a real daemon's locks; dir must belong to root and be
+// writable by nobody else, as /run/whisper is.
+func RedirectRunState(dir string) {
+	LockDir = filepath.Join(dir, "locks")
+	redirectContainState(dir)
+}
+
 // lockOwner is the uid the lock directory and its files must belong to. A var for the same reason.
 var lockOwner = 0
 

@@ -22,3 +22,6 @@ const dualStackHold = false
 func connRefused(error) bool { return false }
 
 var exclusiveUse func(network, address string, c syscall.RawConn) error
+
+// portDiagnostics has nothing to add here: the bind's own error says why.
+func portDiagnostics([]int) string { return "" }

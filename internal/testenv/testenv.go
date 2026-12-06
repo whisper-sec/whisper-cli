@@ -249,3 +249,85 @@ func setHome(t *testing.T, home string) {
 		t.Setenv(k, v)
 	}
 }
+
+// RootRunStateDir is the run state a test run as root keeps in place of /run/whisper: the agents'
+// lock files and the containment's records. It is beside /run/whisper, never in it, so a run does
+// not write among a real daemon's locks, and it is one fixed directory, not one per run, for three
+// reasons. Every process of a run reaches it, a helper started with a stripped environment included.
+// A run killed before its end leaves its containment records where the next run's reaper reads them,
+// so whatever host state they name is undone. And the containment's generation counter stays one per
+// host for test runs, as the real one is one per host for the daemon.
+const RootRunStateDir = "/run/whisper-tests"
+
+// hostContainState is where a real containment keeps its records (the enforce package's default).
+const hostContainState = "/run/whisper/contain"
+
+// RootRunState returns RootRunStateDir for a process running as root, made root's and 0755 as
+// /run/whisper is, and "" otherwise. The test run itself (a process given -test. flags) refuses to
+// start while the host has a live containment: its counter would hand out marks beside the test run's
+// and refuse one or the other. A helper process that cannot use the directory (a root that is root
+// only in a user namespace of its own, say) gets "" and no error: it is not the run, and no such helper
+// takes a lock or a containment.
+func RootRunState() (string, error) {
+	if os.Geteuid() != 0 {
+		return "", nil
+	}
+	dir, err := rootRunStateDir()
+	if !isTestRun() {
+		if err != nil {
+			return "", nil
+		}
+		return dir, nil
+	}
+	if err != nil {
+		return "", err
+	}
+	if live := records(hostContainState); len(live) > 0 {
+		return "", fmt.Errorf("this host has a live containment (%s), and a root test run would hand out "+
+			"marks beside it; end it before running the root suite", strings.Join(live, ", "))
+	}
+	return dir, nil
+}
+
+// RunStateLeft is what a finished run must not leave in dir: a containment's records, whose host state
+// (a cgroup, a root gate, ip rules) was then not undone, and lock holder files, which a held lock
+// removes on release. Lock files themselves stay, as they do under /run/whisper.
+func RunStateLeft(dir string) []string {
+	if dir == "" {
+		return nil
+	}
+	left := records(filepath.Join(dir, "contain"))
+	holders, _ := filepath.Glob(filepath.Join(dir, "locks", "*.holder"))
+	return append(left, holders...)
+}
+
+// records is every containment record in dir.
+func records(dir string) []string {
+	out, _ := filepath.Glob(filepath.Join(dir, "*.json"))
+	return out
+}
+
+func rootRunStateDir() (string, error) {
+	if err := os.MkdirAll(RootRunStateDir, 0o755); err != nil {
+		return "", err
+	}
+	fi, err := os.Lstat(RootRunStateDir)
+	if err != nil {
+		return "", err
+	}
+	if !fi.IsDir() || fi.Mode().Perm()&0o022 != 0 || !ownedByRoot(fi) {
+		return "", fmt.Errorf("%s must be a directory root owns and only root can write", RootRunStateDir)
+	}
+	return RootRunStateDir, nil
+}
+
+// isTestRun says whether this process is a test run (go test hands it -test. flags), not a helper the
+// run started with arguments of its own.
+func isTestRun() bool {
+	for _, a := range os.Args[1:] {
+		if strings.HasPrefix(a, "-test.") {
+			return true
+		}
+	}
+	return false
+}

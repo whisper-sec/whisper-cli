@@ -27,6 +27,7 @@ import (
 	"golang.zx2c4.com/wireguard/device"
 	"golang.zx2c4.com/wireguard/tun"
 
+	"github.com/whisper-sec/whisper-cli/internal/testenv"
 	"github.com/whisper-sec/whisper-cli/internal/wgtun"
 )
 
@@ -37,6 +38,17 @@ import (
 // TestMain lets the test binary be the agent's init, the way the CLI binary is: Spawn
 // re-executes /proc/self/exe with InitArg.
 func TestMain(m *testing.M) {
+	// As root, the agents' lock files and the containment's records go to testenv.RootRunStateDir in
+	// place of the host's /run/whisper, so a run never writes beside a real daemon's. It comes first:
+	// the helpers below are this binary started again, and they use the same fixed directory.
+	runState, err := testenv.RootRunState()
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "TestMain: refusing to run: no scratch run state for a root run:", err)
+		os.Exit(1)
+	}
+	if runState != "" {
+		RedirectRunState(runState)
+	}
 	// The helpers the CLI's main starts, through the same dispatch it uses, so a helper missing there fails here.
 	if run := ReexecEntry(os.Args); run != nil {
 		run()
@@ -72,8 +84,8 @@ func TestMain(m *testing.M) {
 		fakeNetworkd()
 	}
 	// As root, one run of this package at a time on a host: each test may run in a network namespace
-	// of its own, but the cgroup hierarchy, /run/whisper and the agents' locks are the host's, and two
-	// runs containing the same test agents would see each other's containments. Only the run itself
+	// of its own, but the cgroup hierarchy and the tunnel modules are the host's, and two runs
+	// containing the same test agents would see each other's containments. Only the run itself
 	// takes the lock: a test that starts this binary again as a helper (-test.run=...Helper) passes it
 	// the environment, and must not wait for the lock its own parent holds.
 	// The root suite contains test processes in namespaces of its own on a host whose own networkd may well take a
@@ -94,6 +106,10 @@ func TestMain(m *testing.M) {
 	}
 	code := m.Run()
 	unloadTestModules() // under the lock still: what this run loaded, and nothing else
+	if left := testenv.RunStateLeft(runState); len(left) > 0 && code == 0 {
+		fmt.Fprintf(os.Stderr, "TestMain: a test left containment records or lock holders behind, so what they name was not undone: %v\n", left)
+		code = 1
+	}
 	os.Exit(code)
 }
 

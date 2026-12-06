@@ -442,3 +442,63 @@ func hasIPv6Loopback() (netip.Addr, bool) {
 	_ = ln.Close()
 	return netip.IPv6Loopback(), true
 }
+
+// A host where some other socket holds, for UDP, every number the kernel hands out for TCP (a
+// Windows runner, whose port-0 picks run in sequence, can keep landing in one such run) still
+// yields a refused port: the later draws do not come from the kernel, so they leave the run.
+func TestRefusedPortLeavesABlockTheKernelKeepsPickingFrom(t *testing.T) {
+	if !canHold {
+		t.Skip(errUnsupported)
+	}
+	kernelPick := false
+	refused := 0
+	holdHook = func(v6, udp bool, port int) error {
+		if !udp && (!v6 || dualStackHold) {
+			kernelPick = port == 0
+		}
+		if udp && kernelPick {
+			refused++
+			return syscall.EACCES
+		}
+		return nil
+	}
+	t.Cleanup(func() { holdHook = nil })
+	addr, port := RefusedPort(t)
+	if refused == 0 {
+		t.Fatal("the hook refused nothing, so the kernel's pick was never tried")
+	}
+	conn, err := net.DialTimeout("tcp", addr, 2*time.Second)
+	if err == nil {
+		_ = conn.Close()
+		t.Fatalf("port %d, drawn after %d refused kernel picks, answered a dial", port, refused)
+	}
+}
+
+// When every draw fails, the error says which number each draw tried and which hold refused
+// it, so a runner that refuses them all can be read instead of guessed at.
+func TestRefusedPortNamesEveryDrawItLost(t *testing.T) {
+	if !canHold {
+		t.Skip(errUnsupported)
+	}
+	holdHook = func(v6, udp bool, port int) error {
+		if udp {
+			return syscall.EACCES
+		}
+		return nil
+	}
+	t.Cleanup(func() { holdHook = nil })
+	_, err := drawRefused()
+	if err == nil {
+		t.Fatal("drawRefused held a port although every UDP hold was refused")
+	}
+	msg := err.Error()
+	if n := strings.Count(msg, " hold: "); n != refusedDraws {
+		t.Errorf("the error names %d lost draws, want %d: %s", n, refusedDraws, msg)
+	}
+	if !strings.Contains(msg, "udp") || strings.Contains(msg, "port 0,") {
+		t.Errorf("the error should name the udp hold and the number the kernel picked, not port 0: %s", msg)
+	}
+	if runtime.GOOS == "windows" && !strings.Contains(msg, "netstat -ano") {
+		t.Errorf("the error leaves out what the host says about the lost numbers: %s", msg)
+	}
+}

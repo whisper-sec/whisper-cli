@@ -7,6 +7,9 @@ package enforce
 
 import "net/netip"
 
+// RedirectRunState does nothing here: this platform keeps no run state.
+func RedirectRunState(string) {}
+
 // AgentLock is a no-op on a platform with no enforced run to coordinate with.
 type AgentLock struct{}
 

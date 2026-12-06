@@ -91,3 +91,6 @@ func noIPv6(err error) bool {
 
 // exclusiveUse is the dial control for holdConnected. Leaving SO_REUSEADDR off is enough here.
 var exclusiveUse func(network, address string, c syscall.RawConn) error
+
+// portDiagnostics has nothing to add here: the bind's own error says why.
+func portDiagnostics([]int) string { return "" }
