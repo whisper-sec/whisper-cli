@@ -17,7 +17,9 @@ package projcfg
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
@@ -150,17 +152,8 @@ func PathsFor(root string) Paths {
 func AssertSafeNamespace(p Paths) error {
 	// (1) The directory: if it exists, it must be a real directory, not a symlink - and must
 	// still resolve to a path inside the project root (defense against a symlinked component).
-	if fi, err := os.Lstat(p.WhisperDir); err == nil {
-		if fi.Mode()&os.ModeSymlink != 0 {
-			return fmt.Errorf("%s is a symlink - refusing to use it (remove it and re-run)", p.WhisperDir)
-		}
-		if real, rerr := filepath.EvalSymlinks(p.WhisperDir); rerr == nil {
-			if root, perr := filepath.EvalSymlinks(p.Root); perr == nil {
-				if rel, relErr := filepath.Rel(root, real); relErr != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
-					return fmt.Errorf("%s resolves outside the project - refusing to use it", p.WhisperDir)
-				}
-			}
-		}
+	if err := refuseUnsafeDir(p.WhisperDir, p.Root); err != nil {
+		return err
 	}
 	// (2) The leaf files we read or write: none may be a symlink. The sensor spool is
 	// in the list because the SERVICE daemon appends to it as root - a planted
@@ -170,6 +163,31 @@ func AssertSafeNamespace(p Paths) error {
 	for _, f := range []string{p.ConfigFile, p.PIDFile, p.ProxyEnvFile, p.SensorSpoolFile, filepath.Join(p.WhisperDir, "agent")} {
 		if err := refuseSymlink(f); err != nil {
 			return err
+		}
+	}
+	return nil
+}
+
+// refuseUnsafeDir is the directory half of AssertSafeNamespace, shared by every project
+// directory this package writes into (.whisper/, .claude/): if dir exists it must be a real
+// directory rather than a symlink, and it must still resolve inside root, which catches a
+// symlinked component above it. A missing dir is fine; the caller creates it.
+func refuseUnsafeDir(dir, root string) error {
+	fi, err := os.Lstat(dir)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("could not check %s: %w", dir, err)
+	}
+	if fi.Mode()&os.ModeSymlink != 0 {
+		return fmt.Errorf("%s is a symlink - refusing to use it (remove it and re-run)", dir)
+	}
+	if real, rerr := filepath.EvalSymlinks(dir); rerr == nil {
+		if rootReal, perr := filepath.EvalSymlinks(root); perr == nil {
+			if rel, relErr := filepath.Rel(rootReal, real); relErr != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+				return fmt.Errorf("%s resolves outside the project - refusing to use it", dir)
+			}
 		}
 	}
 	return nil

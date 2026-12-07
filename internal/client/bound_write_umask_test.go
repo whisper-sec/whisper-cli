@@ -1,4 +1,4 @@
-//go:build !windows
+//go:build unix
 
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 viaGraph B.V. (Whisper Security)

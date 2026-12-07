@@ -24,6 +24,7 @@ import (
 
 	"github.com/whisper-sec/whisper-cli/internal/client"
 	"github.com/whisper-sec/whisper-cli/internal/idkey"
+	"github.com/whisper-sec/whisper-cli/internal/secfile"
 	"github.com/whisper-sec/whisper-cli/internal/wgtun"
 )
 
@@ -967,8 +968,9 @@ func updateOwnRecord(path string, mutate func(*sessionRecord)) bool {
 	if err != nil {
 		return false
 	}
-	fi, err := os.Stat(path)
-	if err != nil {
+	// Lstat, so a record replaced by a link cannot lend its target's mode to the rewrite.
+	fi, err := os.Lstat(path)
+	if err != nil || !fi.Mode().IsRegular() {
 		return false
 	}
 	return writeFileAtomic(path, out, fi.Mode().Perm()) == nil
@@ -1003,21 +1005,7 @@ func loopbackPortFree(port int) bool {
 
 // writeFileAtomic writes b to path through a temporary file in the same directory and a rename.
 func writeFileAtomic(path string, b []byte, mode os.FileMode) error {
-	tmp, err := os.CreateTemp(filepath.Dir(path), ".record-*.tmp")
-	if err != nil {
-		return err
-	}
-	name := tmp.Name()
-	defer os.Remove(name) // a no-op after the rename
-	if _, err := tmp.Write(b); err != nil {
-		_ = tmp.Close()
-		return err
-	}
-	if err := tmp.Close(); err != nil {
-		return err
-	}
-	if err := os.Chmod(name, mode); err != nil {
-		return err
-	}
-	return os.Rename(name, path)
+	// secfile's form: the mode lands on the temp file's descriptor before the bytes do, and as root
+	// neither a linked parent nor a linked leaf in a user's sessions directory can redirect it.
+	return secfile.WriteFileAtomicMode(path, b, mode)
 }

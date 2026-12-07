@@ -57,10 +57,37 @@ type natBind struct {
 	mangle map[string]bool
 }
 
-// sentKind is one send: when, and the WireGuard message type in its first byte.
+// sentKind is one send: when, the WireGuard message type in its first byte, and its length on the wire.
 type sentKind struct {
-	at  time.Time
-	typ byte
+	at   time.Time
+	typ  byte
+	size int
+}
+
+// keepaliveMessageSize is a WireGuard transport message that carries no packet: the 16-byte header and the
+// 16-byte authentication tag. Anything longer carries a packet.
+const keepaliveMessageSize = 32
+
+// dataMessages counts the transport messages carrying a packet that this NAT sent to peer and let through
+// from it. Each is recorded BEFORE the socket call (a send) or before the device is handed it (a receive),
+// so a packet whose consequence the test has already seen is always counted: the device's own tx_bytes is
+// added only after the send returns, and a starved sender can be overtaken by the far side's answer.
+// A packet the mangle switch damaged counts too, though the device cannot decrypt it, so a test that counts
+// with this sets no mangle.
+func (n *natBind) dataMessages(peer string) (sent, received int) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	for _, k := range n.kinds[peer] {
+		if k.typ == 4 && k.size > keepaliveMessageSize {
+			sent++
+		}
+	}
+	for _, k := range n.recvd[peer] {
+		if k.typ == 4 && k.size > keepaliveMessageSize {
+			received++
+		}
+	}
+	return sent, received
 }
 
 func newNatBind(life time.Duration) *natBind {
@@ -83,7 +110,7 @@ func (n *natBind) Send(bufs [][]byte, ep conn.Endpoint) error {
 		if len(b) > 0 {
 			typ = b[0]
 		}
-		n.kinds[dst] = append(n.kinds[dst], sentKind{at: now, typ: typ})
+		n.kinds[dst] = append(n.kinds[dst], sentKind{at: now, typ: typ, size: len(b)})
 	}
 	n.mu.Unlock()
 	return n.Bind.Send(bufs, ep)
@@ -112,7 +139,7 @@ func (n *natBind) Open(port uint16) ([]conn.ReceiveFunc, uint16, error) {
 					sizes[j] = 0
 					n.dropped[src]++
 				} else if sizes[j] > 0 {
-					n.recvd[src] = append(n.recvd[src], sentKind{at: now, typ: packets[j][0]})
+					n.recvd[src] = append(n.recvd[src], sentKind{at: now, typ: packets[j][0], size: sizes[j]})
 					if n.mangle[src] {
 						packets[j][sizes[j]-1] ^= 0xff
 					}

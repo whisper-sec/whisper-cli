@@ -28,6 +28,7 @@ import (
 
 	"github.com/whisper-sec/whisper-cli/internal/client"
 	"github.com/whisper-sec/whisper-cli/internal/kel"
+	"github.com/whisper-sec/whisper-cli/internal/secfile"
 	"github.com/whisper-sec/whisper-cli/internal/trustverify"
 )
 
@@ -621,13 +622,13 @@ func firstSight(fqdn string, head *kel.Head, now time.Time) (time.Time, bool) {
 	}
 	sum := sha256.Sum256([]byte(id))
 	path := filepath.Join(dir, hex.EncodeToString(sum[:16]))
-	if b, err := os.ReadFile(path); err == nil {
+	if b, err := secfile.ReadFile(path); err == nil {
 		if ms, err := strconv.ParseInt(strings.TrimSpace(string(b)), 10, 64); err == nil && ms > 0 {
 			return time.UnixMilli(ms), true
 		}
-		_ = os.Remove(path) // a record a crash tore: it proves nothing, so this sight is the first
+		_ = secfile.Remove(path) // a record a crash tore: it proves nothing, so this sight is the first
 	}
-	if err := os.MkdirAll(dir, 0o700); err != nil {
+	if err := secfile.MkdirAll(dir); err != nil {
 		return now, false
 	}
 	// whole, then linked into place: a reader sees a complete record or none, and the first
@@ -637,14 +638,14 @@ func firstSight(fqdn string, head *kel.Head, now time.Time) (time.Time, bool) {
 	if err := writeSynced(tmp, record, os.O_WRONLY|os.O_CREATE|os.O_TRUNC); err != nil {
 		return now, false
 	}
-	defer os.Remove(tmp)
-	err := os.Link(tmp, path)
+	defer secfile.Remove(tmp)
+	err := secfile.Link(tmp, path)
 	switch {
 	case err == nil:
 		syncDir(dir)
 		return now, true
 	case errors.Is(err, os.ErrExist):
-		if b, rerr := os.ReadFile(path); rerr == nil {
+		if b, rerr := secfile.ReadFile(path); rerr == nil {
 			if ms, perr := strconv.ParseInt(strings.TrimSpace(string(b)), 10, 64); perr == nil && ms > 0 {
 				return time.UnixMilli(ms), true
 			}
@@ -664,16 +665,13 @@ func firstSight(fqdn string, head *kel.Head, now time.Time) (time.Time, bool) {
 // syncDir makes a new directory entry durable, so a first sight survives a power cut. Best effort:
 // a lost entry only makes the next run a first sight again, a longer window and never a refusal.
 func syncDir(dir string) {
-	if d, err := os.Open(dir); err == nil {
-		_ = d.Sync()
-		_ = d.Close()
-	}
+	secfile.SyncDir(dir)
 }
 
 // writeSynced writes b to path under flag, mode 0600, and syncs it before closing, so a record
 // that is linked into place after a crash is whole.
 func writeSynced(path string, b []byte, flag int) error {
-	f, err := os.OpenFile(path, flag, 0o600)
+	f, err := secfile.OpenFile(path, flag)
 	if err != nil {
 		return err
 	}

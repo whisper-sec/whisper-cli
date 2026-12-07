@@ -51,9 +51,16 @@ func TestUnderSudoTheIdentityLineSaysWhoseDirectoryWasRead(t *testing.T) {
 	defer func() { sudoContext = saved }()
 
 	got := mapProblem(identityRefusal())
-	for _, want := range []string{"root", "alice", "sudo --preserve-env=HOME"} {
+	for _, want := range []string{"root", "alice", "run it as alice, without sudo"} {
 		if !strings.Contains(got, want) {
 			t.Errorf("missing %q in %q", want, got)
+		}
+	}
+	// Root acting in a directory the invoking user controls is exactly the situation a
+	// HOME-keeping sudo creates, so the remedy offered is never to keep HOME.
+	for _, never := range []string{"preserve-env", "sudo -E", "env_keep"} {
+		if strings.Contains(got, never) {
+			t.Errorf("the hint must not suggest keeping HOME under sudo (%q): %q", never, got)
 		}
 	}
 }

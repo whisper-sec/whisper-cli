@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 viaGraph B.V. (Whisper Security)
 
-//go:build !windows
+//go:build unix
 
 package secfile
 
@@ -9,8 +9,9 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
-	"syscall"
 	"testing"
+
+	"golang.org/x/sys/unix"
 )
 
 // secfile_unix_test.go asserts the MECHANISM on the platforms that carry mode
@@ -39,8 +40,8 @@ func TestUnixWriteFileLandsAtTheOwnerOnlyMode(t *testing.T) {
 // whatever mode it was left with. This pins the case a permissive umask would
 // otherwise let slide.
 func TestUnixWriteFileIsUmaskIndependent(t *testing.T) {
-	old := syscall.Umask(0)
-	defer syscall.Umask(old)
+	old := unix.Umask(0)
+	defer unix.Umask(old)
 	path := filepath.Join(t.TempDir(), "key")
 	if err := WriteFile(path, []byte("k")); err != nil {
 		t.Fatalf("WriteFile: %v", err)
@@ -98,6 +99,9 @@ func TestUnixVerifyDirCatchesALooseDirectory(t *testing.T) {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		t.Fatal(err)
 	}
+	if err := os.Chmod(dir, 0o755); err != nil { // 0755 whatever the umask
+		t.Fatal(err)
+	}
 	if err := VerifyDir(dir); err == nil {
 		t.Error("a 0755 directory reported as owner-only")
 	}
@@ -115,7 +119,7 @@ func TestUnixVerifyDirCatchesALooseDirectory(t *testing.T) {
 // the caller closed on a configuration that is perfectly deliberate.
 func TestUnixVerifyExemptsANonRegularFile(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "fifo")
-	if err := syscall.Mkfifo(path, 0o666); err != nil {
+	if err := unix.Mkfifo(path, 0o666); err != nil {
 		t.Skipf("cannot create a fifo here: %v", err)
 	}
 	if err := Verify(path); err != nil {
@@ -131,6 +135,9 @@ func TestUnixVerifyExemptsANonRegularFile(t *testing.T) {
 func TestUnixSecureTightensAFileItDidNotCreate(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "appended.ndjson")
 	if err := os.WriteFile(path, []byte("{}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(path, 0o644); err != nil { // 0644 whatever the umask
 		t.Fatal(err)
 	}
 	if err := Verify(path); err == nil {

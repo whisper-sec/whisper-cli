@@ -10,6 +10,8 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+
+	"github.com/whisper-sec/whisper-cli/internal/secfile"
 )
 
 // claudeGitignoreEntries are the paths `whisper init claude` keeps out of version control: the
@@ -55,7 +57,7 @@ func EnsureGitignoredEntries(p Paths, entries []string) ([]string, error) {
 	// Append, preserving the existing file verbatim. Lead with a newline only if the file is
 	// non-empty and doesn't already end in one (so we never glue our block onto a partial line).
 	var buf bytes.Buffer
-	old, _ := os.ReadFile(p.GitignoreFile) // missing ⇒ empty, fine
+	old, _ := readProjectFile(p.GitignoreFile) // missing ⇒ empty, fine
 	buf.Write(old)
 	if len(old) > 0 && old[len(old)-1] != '\n' {
 		buf.WriteByte('\n')
@@ -65,10 +67,35 @@ func EnsureGitignoredEntries(p Paths, entries []string) ([]string, error) {
 		buf.WriteString(e)
 		buf.WriteByte('\n')
 	}
-	if err := os.WriteFile(p.GitignoreFile, buf.Bytes(), 0o644); err != nil {
+	if err := writeProjectFile(p.GitignoreFile, buf.Bytes(), 0o644); err != nil {
 		return nil, fmt.Errorf("could not update %s: %w", p.GitignoreFile, err)
 	}
 	return toAdd, nil
+}
+
+// readProjectFile and writeProjectFile are how this package touches a file in the user's
+// project. For the user themselves they are the plain os calls: following their own link is
+// their business. Running as root (sudo whisper init, a service install) the project is a
+// directory another user controls, so the read and the write go through secfile, which follows
+// no link planted there and replaces the file by rename; the user keeps ownership of a file they
+// owned (secfile.KeepOwner).
+func readProjectFile(path string) ([]byte, error) {
+	if secfile.ActingAsRoot() {
+		return secfile.ReadFile(path)
+	}
+	return os.ReadFile(path)
+}
+
+func writeProjectFile(path string, data []byte, mode os.FileMode) error {
+	if !secfile.ActingAsRoot() {
+		return os.WriteFile(path, data, mode)
+	}
+	before, _ := os.Lstat(path)
+	if err := secfile.WriteFileAtomicMode(path, data, mode); err != nil {
+		return err
+	}
+	secfile.KeepOwner(path, before)
+	return nil
 }
 
 // isGitRepo reports whether root looks like a git working tree - a `.git` directory OR a

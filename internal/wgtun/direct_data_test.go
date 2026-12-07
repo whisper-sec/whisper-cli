@@ -128,6 +128,9 @@ func exchange(t *testing.T, a *natNode, bKey string, bAddr netip.Addr, port int)
 	if !bytes.Equal(got, payload) {
 		t.Fatal("the answer is not the bytes that were sent")
 	}
+	// tx_bytes is added after the send returns, so the last segments' bytes may not be counted yet.
+	// The bounds in mustGoDirect and mustGoThroughTheBox leave room for that: an exchange is dataSize of
+	// payload plus every segment's headers, and the lag is at most the tail. Do not tighten them to the byte.
 	dTx1, dRx1 := peerCounters(t, a.tun, bKey)
 	xTx1, xRx1 := peerCounters(t, a.tun, a.tun.cfg.ServerPublicKeyHex)
 	return carried{tagged: tagged, directTx: dTx1 - dTx0, directRx: dRx1 - dRx0, boxTx: xTx1 - xTx0, boxRx: xRx1 - xRx0}
@@ -670,13 +673,22 @@ func TestDirectData_TheTunnelsProxySaysRefusedOnlyForARefusal(t *testing.T) {
 		}
 		return head[1], time.Since(start)
 	}
-	// Nothing listens on 7099 on b: b's own stack refuses, over the direct path.
-	dTx0, _ := peerCounters(t, a.tun, b.pubHex)
+	// Nothing listens on 7099 on b: b's own stack refuses, over the direct path. a's box would refuse
+	// too (it answers for b's /128 and listens only on 7098), so the refusal proves the direct path only
+	// if the SYN went out to b's endpoint and the refusal came back from it. a's NAT records both before
+	// the packet moves on; the device's tx_bytes, read here before, lagged the answer on a starved runner
+	// (wireguard-go adds it after the send returns), and failed a pair that had gone direct.
+	far := b.endpoint(t)
+	sent0, got0 := a.nat.dataMessages(far)
 	if code, took := reply(netip.AddrPortFrom(b.addr, 7099).String()); code != 0x05 || took > 2*time.Second {
 		t.Fatalf("a closed port on b's /128 replied 0x%02x after %v, want 0x05 at once", code, took)
 	}
-	if dTx1, _ := peerCounters(t, a.tun, b.pubHex); dTx1 == dTx0 {
+	sent1, got1 := a.nat.dataMessages(far)
+	if sent1 == sent0 {
 		t.Fatal("the refused SYN did not cross the direct peer, so this proves nothing about it")
+	}
+	if got1 == got0 {
+		t.Fatal("the refusal did not come back from b over the direct peer, so this proves nothing about it")
 	}
 	// An agent address that no peer holds and a's box does not answer for: nothing comes back.
 	if code, _ := reply("[2a04:2a01:4::dead]:443"); code != 0x06 {

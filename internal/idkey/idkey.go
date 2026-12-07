@@ -255,12 +255,13 @@ func Link(handle string, kp *Keypair) error {
 	}
 	// Written whole to a private temporary first and then hard-linked into place: the link never
 	// replaces an existing file, and no reader ever sees the handle's file half written.
+	sweepTemporaries(path)
 	tmp := fmt.Sprintf("%s.link-%d-%d", path, os.Getpid(), time.Now().UnixNano())
 	f, err := secfile.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_EXCL)
 	if err != nil {
 		return err
 	}
-	defer os.Remove(tmp)
+	defer secfile.Remove(tmp)
 	_, werr := f.Write(pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: der}))
 	if cerr := f.Close(); werr == nil {
 		werr = cerr
@@ -268,7 +269,7 @@ func Link(handle string, kp *Keypair) error {
 	if werr != nil {
 		return werr
 	}
-	if err := os.Link(tmp, path); err != nil {
+	if err := secfile.Link(tmp, path); err != nil {
 		if errors.Is(err, os.ErrExist) {
 			if cur, lerr := load(path); lerr == nil && (cur.MarshalSPKIBase64() == kp.MarshalSPKIBase64() ||
 				follow(cur, identityDir()).MarshalSPKIBase64() == kp.MarshalSPKIBase64()) {
@@ -279,6 +280,11 @@ func Link(handle string, kp *Keypair) error {
 		}
 		return err
 	}
+	// The temporary goes before the handover, so the key has one name again when it is reowned:
+	// a file with a second name is never re-owned or re-permissioned in a directory its user
+	// controls.
+	_ = secfile.Remove(tmp)
+	secfile.ReownForSudo(path)
 	kp.unstored = false
 	return nil
 }
@@ -301,7 +307,7 @@ func Unlink(handle string, kp *Keypair) error {
 	if cur.MarshalSPKIBase64() != kp.MarshalSPKIBase64() {
 		return ErrLinkedElsewhere
 	}
-	if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+	if err := secfile.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
 	return nil
@@ -309,7 +315,7 @@ func Unlink(handle string, kp *Keypair) error {
 
 // load reads + parses a persisted EC PRIVATE KEY PEM file.
 func load(path string) (*Keypair, error) {
-	b, err := os.ReadFile(path)
+	b, err := secfile.ReadFile(path)
 	if err != nil {
 		return nil, err
 	}

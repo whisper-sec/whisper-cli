@@ -488,7 +488,7 @@ func identityKeyRefusalLine(pe *client.ProblemError) string {
 		idkey.Dir())
 	if who, ok := sudoContext(); ok {
 		line += fmt.Sprintf(". You are running as root under sudo, so root's identity directory was read, "+
-			"not %s's: run it without sudo, or keep your HOME with sudo --preserve-env=HOME", who)
+			"not %s's: run it as %s, without sudo", who, who)
 	}
 	return line
 }

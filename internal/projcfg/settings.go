@@ -9,6 +9,8 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+
+	"github.com/whisper-sec/whisper-cli/internal/secfile"
 )
 
 // settings.go performs the SURGICAL merge of Whisper-managed keys into Claude Code's
@@ -55,12 +57,29 @@ func (r SettingsResult) Conflicts() []string { return r.ConflictingProxy }
 func MergeClaudeSettings(p Paths, port int, configRel string) (SettingsResult, error) {
 	var res SettingsResult
 
+	// The same never-follow guard AssertSafeNamespace gives .whisper/ and .venv/: a planted
+	// .claude/ or settings.local.json symlink would turn "merge our two keys into the project's
+	// settings" into a write through to whatever file it names, breaking init's promise never to
+	// clobber a file of the user's. Checked before the directory is created and again after.
+	// These Lstat checks are the clear error; what makes the write race-free is that the file is
+	// replaced by rename (a rename acts on the name, never on what a link names) and, running as
+	// root, that the read and the write go through secfile, which walks without following a link
+	// at any level.
+	if err := refuseUnsafeDir(p.ClaudeDir, p.Root); err != nil {
+		return res, err
+	}
 	if err := os.MkdirAll(p.ClaudeDir, 0o700); err != nil {
 		return res, fmt.Errorf("could not create %s: %w", p.ClaudeDir, err)
 	}
+	if err := refuseUnsafeDir(p.ClaudeDir, p.Root); err != nil {
+		return res, err
+	}
+	if err := refuseSymlink(p.ClaudeLocal); err != nil {
+		return res, err
+	}
 
 	root := map[string]any{}
-	if b, err := os.ReadFile(p.ClaudeLocal); err == nil {
+	if b, err := readProjectFile(p.ClaudeLocal); err == nil {
 		if len(strings.TrimSpace(string(b))) > 0 {
 			if uerr := json.Unmarshal(b, &root); uerr != nil {
 				// A corrupt settings file is the ONE place we refuse to plough on: silently
@@ -92,7 +111,10 @@ func MergeClaudeSettings(p Paths, port int, configRel string) (SettingsResult, e
 		return res, err
 	}
 	out = append(out, '\n')
-	if err := os.WriteFile(p.ClaudeLocal, out, 0o600); err != nil {
+	// Written beside the file and renamed over it, so even a link planted after the check above
+	// is replaced rather than followed. Replacing gives the file a new inode at 0600 (a second
+	// name the user made for it no longer sees the update); the owner a user had is kept.
+	if err := replaceProjectFile(p.ClaudeLocal, out, 0o600); err != nil {
 		return res, fmt.Errorf("could not write %s: %w", p.ClaudeLocal, err)
 	}
 	return res, nil
@@ -180,4 +202,16 @@ func mergeSessionStartHook(root map[string]any, command string) {
 
 	hooks["SessionStart"] = groups
 	root["hooks"] = hooks
+}
+
+// replaceProjectFile writes data beside path and renames it over path, for everyone: the merge
+// must never write through whatever path currently is. Running as root the user keeps a file
+// they owned (secfile.KeepOwner).
+func replaceProjectFile(path string, data []byte, mode os.FileMode) error {
+	before, _ := os.Lstat(path)
+	if err := secfile.WriteFileAtomicMode(path, data, mode); err != nil {
+		return err
+	}
+	secfile.KeepOwner(path, before)
+	return nil
 }

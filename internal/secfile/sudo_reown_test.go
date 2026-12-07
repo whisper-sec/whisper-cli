@@ -159,8 +159,14 @@ func TestReownTargetHandsOverInExactlyOneSituation(t *testing.T) {
 		if uid != realUID || gid != realGID {
 			t.Fatalf("handover to uid/gid %d/%d, want %d/%d", uid, gid, realUID, realGID)
 		}
-		if abs != inside {
-			t.Fatalf("chown target %q, want %q", abs, inside)
+		// The target is judged and reported as a REAL path, which on darwin spells
+		// t.TempDir()'s /var as /private/var; on Linux the two are identical.
+		want, err := resolveReal(inside)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if abs != want {
+			t.Fatalf("chown target %q, want %q", abs, want)
 		}
 	})
 

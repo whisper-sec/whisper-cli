@@ -123,7 +123,7 @@ func DropNextKey(kp *Keypair) error {
 	if kp == nil {
 		return errors.New("idkey: no key")
 	}
-	if err := os.Remove(nextPath(kp.Digest())); err != nil && !errors.Is(err, os.ErrNotExist) {
+	if err := secfile.Remove(nextPath(kp.Digest())); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
 	return nil
@@ -181,7 +181,7 @@ func readMove(dir, digest string) (move, error) {
 	if err := regular(movedPath(dir, digest)); err != nil {
 		return m, err
 	}
-	b, err := os.ReadFile(movedPath(dir, digest))
+	b, err := secfile.ReadFile(movedPath(dir, digest))
 	if err != nil {
 		return m, err
 	}
@@ -254,18 +254,20 @@ func writeExclusive(path string, data []byte) error {
 		werr = cerr
 	}
 	if werr != nil {
-		_ = os.Remove(path)
+		_ = secfile.Remove(path)
 	}
 	return werr
 }
 
-// sweepTemporaries removes the private temporaries a crash left beside path (older than a
-// minute, so one another process is writing now is left alone).
+// sweepTemporaries removes the private temporaries a crash left beside path, from createOnce
+// (.tmp-*) and from Link (.link-*), older than a minute so one another process is writing now
+// is left alone.
 func sweepTemporaries(path string) {
-	old, _ := filepath.Glob(path + ".tmp-*")
-	for _, p := range old {
+	tmps, _ := filepath.Glob(path + ".tmp-*")
+	links, _ := filepath.Glob(path + ".link-*")
+	for _, p := range append(tmps, links...) {
 		if fi, err := os.Lstat(p); err == nil && fi.Mode().IsRegular() && time.Since(fi.ModTime()) > time.Minute {
-			_ = os.Remove(p)
+			_ = secfile.Remove(p)
 		}
 	}
 }
@@ -285,7 +287,7 @@ func createOnce(path string, data []byte) error {
 	if err != nil {
 		return err
 	}
-	defer os.Remove(tmp)
+	defer secfile.Remove(tmp)
 	_, werr := f.Write(data)
 	if serr := f.Sync(); werr == nil {
 		werr = serr
@@ -296,7 +298,7 @@ func createOnce(path string, data []byte) error {
 	if werr != nil {
 		return werr
 	}
-	if err := os.Link(tmp, path); err != nil {
+	if err := secfile.Link(tmp, path); err != nil {
 		if errors.Is(err, os.ErrExist) {
 			return err
 		}
@@ -306,10 +308,11 @@ func createOnce(path string, data []byte) error {
 			return ferr
 		}
 	}
-	if d, err := os.Open(filepath.Dir(path)); err == nil {
-		_ = d.Sync()
-		_ = d.Close()
-	}
+	_ = secfile.Remove(tmp) // one name again before the handover below; see Link
+	secfile.SyncDir(filepath.Dir(path))
+	// Under a HOME-keeping sudo the key landed in the invoking user's home owned by root; hand
+	// it back, as every other file secfile writes there is.
+	secfile.ReownForSudo(path)
 	return nil
 }
 
@@ -358,7 +361,7 @@ func pointedKey(ptr string) *Keypair {
 	if regular(ptr) != nil {
 		return nil
 	}
-	b, err := os.ReadFile(ptr)
+	b, err := secfile.ReadFile(ptr)
 	if err != nil || !kel.IsDigest(string(b)) {
 		return nil
 	}
@@ -372,9 +375,9 @@ func pointedKey(ptr string) *Keypair {
 // ClearRecovery forgets a pending recovery of handle once it took effect or was withdrawn: the
 // pointer from cur and the one from the handle. The key file stays; only the pointers go.
 func ClearRecovery(handle string, cur *Keypair) {
-	_ = os.Remove(recoveryPointer(handle, cur))
+	_ = secfile.Remove(recoveryPointer(handle, cur))
 	if cur != nil {
-		_ = os.Remove(recoveryPointer(handle, nil))
+		_ = secfile.Remove(recoveryPointer(handle, nil))
 	}
 }
 
@@ -441,8 +444,8 @@ func FinishRecovery(handle string, cur, kp *Keypair) {
 		paths = append(paths, recoveryPointer(handle, cur))
 	}
 	for _, ptr := range paths {
-		if b, err := os.ReadFile(ptr); err == nil && string(b) == kp.Digest() && regular(ptr) == nil {
-			_ = os.Remove(ptr)
+		if b, err := secfile.ReadFile(ptr); err == nil && string(b) == kp.Digest() && regular(ptr) == nil {
+			_ = secfile.Remove(ptr)
 		}
 	}
 }
@@ -493,11 +496,11 @@ func MarkRotating(cur *Keypair) error {
 func Successors(cur *Keypair) []*Keypair {
 	var out []*Keypair
 	if nk, err := NextKey(cur); err == nil {
-		if b, rerr := os.ReadFile(rotatingPath(cur.Digest())); rerr == nil && string(b) == nk.Digest() {
+		if b, rerr := secfile.ReadFile(rotatingPath(cur.Digest())); rerr == nil && string(b) == nk.Digest() {
 			out = append(out, nk)
 		}
 	}
-	if b, err := os.ReadFile(pendingPath(cur.Digest())); err == nil && kel.IsDigest(string(b)) {
+	if b, err := secfile.ReadFile(pendingPath(cur.Digest())); err == nil && kel.IsDigest(string(b)) {
 		if rk, err := load(movedKeyPath(identityDir(), string(b))); err == nil && rk.Digest() == string(b) {
 			out = append(out, rk)
 		}

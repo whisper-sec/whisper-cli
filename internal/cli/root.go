@@ -24,6 +24,7 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/whisper-sec/whisper-cli/internal/client"
+	"github.com/whisper-sec/whisper-cli/internal/secfile"
 	"github.com/whisper-sec/whisper-cli/internal/tui"
 	"github.com/whisper-sec/whisper-cli/internal/tui/theme"
 )
@@ -40,7 +41,7 @@ import (
 // In a release's source tree the fallback is that release, so a plain build of a release tag
 // reports it, and a tag whose source reports any other version names source that was never
 // released under it.
-const versionFallback = "0.276.2"
+const versionFallback = "0.276.5"
 
 var Version = versionFallback
 
@@ -314,14 +315,14 @@ func migrateLegacyConfigDir() {
 		return
 	}
 	newDir := filepath.Join(home, ".config", "whisper")
-	if _, err := os.Stat(newDir); err == nil {
+	if _, err := os.Lstat(newDir); err == nil {
 		return // already migrated (or a fresh install); leave it be
 	}
 	oldDir := filepath.Join(home, ".config", "whisper-ns")
-	if fi, err := os.Stat(oldDir); err != nil || !fi.IsDir() {
-		return // nothing to migrate
+	if fi, err := os.Lstat(oldDir); err != nil || !fi.IsDir() {
+		return // nothing to migrate (a link is not the old directory, and is left alone)
 	}
-	_ = os.Rename(oldDir, newDir) // best-effort atomic move
+	_ = secfile.Rename(oldDir, newDir) // best-effort atomic move; as root it follows no user link
 }
 
 // resolveClient resolves the credential via the key ladder and builds a Client. needKey

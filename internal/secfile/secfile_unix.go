@@ -36,7 +36,14 @@ var ErrExposed = errors.New("a principal other than the owner can read or alter 
 // re-permission something that is not ours. Both are refused or skipped here
 // rather than discovered afterwards by Verify, which can only report damage
 // already done.
+//
+// Running as root it does not chmod by path at all: it walks to the object
+// without following a symlink a user could have planted and changes the mode on
+// the descriptor it opened (see nofollow_unix.go).
 func Harden(path string) error {
+	if privileged() {
+		return hardenNoFollow(path, false)
+	}
 	fi, err := os.Stat(path)
 	if err != nil {
 		return err
@@ -54,6 +61,9 @@ func Harden(path string) error {
 
 // HardenDir makes an existing DIRECTORY owner-only.
 func HardenDir(path string) error {
+	if privileged() {
+		return hardenNoFollow(path, true)
+	}
 	fi, err := os.Stat(path)
 	if err != nil {
 		return err

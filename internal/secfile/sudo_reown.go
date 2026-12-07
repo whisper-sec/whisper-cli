@@ -46,12 +46,16 @@ import (
 //
 // Best-effort by design: a chown that cannot happen leaves exactly today's
 // behaviour, so this can never turn a working write into a failed one.
+//
+// It never chowns by path. The path is walked without following a symlink a
+// user could have planted, the decision is taken on the real path that walk
+// reached, and the chown lands on the descriptor it opened, so a link at the
+// leaf or in a parent cannot aim it at a file outside the user's home.
 func ReownForSudo(path string) {
-	abs, uid, gid, ok := reownTarget(path, runtime.GOOS, os.Geteuid())
-	if !ok {
+	if _, _, _, ok := reownTarget(path, runtime.GOOS, os.Geteuid()); !ok {
 		return
 	}
-	_ = os.Chown(abs, uid, gid)
+	reownNoFollow(path)
 }
 
 // reownTarget decides whether path changes hands and to whom, and does nothing.
@@ -79,7 +83,7 @@ func reownTarget(path, goos string, euid int) (abs string, uid, gid int, ok bool
 	if !homeIsInvokers(uid) {
 		return "", 0, 0, false
 	}
-	abs, err := filepath.Abs(path)
+	abs, err := resolveReal(path)
 	if err != nil {
 		return "", 0, 0, false
 	}
@@ -111,7 +115,10 @@ var invokerHomeFn = func(uid int) (string, bool) {
 }
 
 // homeIsInvokers reports whether this process's HOME is the invoking user's own
-// home, rather than root's (a sudo that resets HOME) or anyone else's.
+// home, rather than root's (a sudo that resets HOME) or anyone else's. Both sides
+// are compared as real paths: a HOME that only names the user's home through a
+// link the user planted is not their home, and one that reaches it through the
+// system's own link (/home -> /var/home) still is.
 func homeIsInvokers(uid int) bool {
 	home, err := os.UserHomeDir()
 	if err != nil || strings.TrimSpace(home) == "" {
@@ -121,22 +128,36 @@ func homeIsInvokers(uid int) bool {
 	if !ok {
 		return false
 	}
-	return filepath.Clean(home) == filepath.Clean(want)
+	homeReal, err := resolveReal(home)
+	if err != nil {
+		return false
+	}
+	wantReal, err := resolveReal(want)
+	if err != nil {
+		return false
+	}
+	return homeReal == wantReal
 }
 
 // underInvokerHome reports whether abs sits inside the HOME sudo preserved.
 // Uses a cleaned path-segment comparison rather than a string prefix, so
-// /Users/alice-other is not mistaken for a child of /Users/alice.
+// /Users/alice-other is not mistaken for a child of /Users/alice, and compares
+// REAL paths: a path that is lexically under HOME but reaches somewhere else
+// through a link is not inside it.
 func underInvokerHome(abs string) bool {
 	home, err := os.UserHomeDir()
 	if err != nil || home == "" {
 		return false
 	}
-	homeAbs, err := filepath.Abs(home)
+	homeReal, err := resolveReal(home)
 	if err != nil {
 		return false
 	}
-	rel, err := filepath.Rel(homeAbs, abs)
+	real, err := resolveReal(abs)
+	if err != nil {
+		return false
+	}
+	rel, err := filepath.Rel(homeReal, real)
 	if err != nil {
 		return false
 	}

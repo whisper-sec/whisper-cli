@@ -88,6 +88,9 @@ const (
 // existing file before hardening is safe in the same way: the old content is
 // already gone when the DACL lands.
 func WriteFile(path string, data []byte) error {
+	if privileged() {
+		return writeFileNoFollow(path, data)
+	}
 	f, err := OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_TRUNC)
 	if err != nil {
 		return err
@@ -117,6 +120,9 @@ func WriteFile(path string, data []byte) error {
 // there is an instant between the create and the DACL landing. Nothing secret
 // is in the file during that instant, because the write has not happened yet.
 func OpenFile(path string, flag int) (*os.File, error) {
+	if privileged() {
+		return openPrivateNoFollow(path, flag)
+	}
 	f, err := os.OpenFile(path, flag, FileMode)
 	if err != nil {
 		return nil, err
@@ -145,6 +151,10 @@ func OpenFile(path string, flag int) (*os.File, error) {
 // reads them. The hardening still lands before the bytes do, as in
 // WriteFile.
 func WriteMachineFile(path string, data []byte) error {
+	if privileged() {
+		// Unix only (privileged is never true on Windows), where HardenMachine is Harden.
+		return writeFileNoFollow(path, data)
+	}
 	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, FileMode)
 	if err != nil {
 		return err
@@ -165,6 +175,9 @@ func WriteMachineFile(path string, data []byte) error {
 // MkdirAllMachine is MkdirAll for the directory of a file a machine-wide
 // service reads, with the same "only when this call created it" rule.
 func MkdirAllMachine(path string) error {
+	if privileged() {
+		return mkdirAllNoFollow(path)
+	}
 	_, statErr := os.Stat(path)
 	if err := os.MkdirAll(path, DirMode); err != nil {
 		return err
@@ -193,9 +206,16 @@ func MkdirAllMachine(path string) error {
 // is defense in depth: it keeps a newly created credential directory unlistable
 // and, on Windows, gives what lands inside an owner-only starting point.
 //
+// Running as root, every component is walked without following a symlink a user could have
+// planted, every directory the call creates (not only the leaf) is made private, and each one
+// created inside the sudo user's home is handed back to them (see nofollow_unix.go).
+//
 // Only the leaf is hardened, never a parent. A credential directory under
 // %ProgramData% or under ~/.config has parents whose policy is not ours.
 func MkdirAll(path string) error {
+	if privileged() {
+		return mkdirAllNoFollow(path)
+	}
 	_, statErr := os.Stat(path)
 	if err := os.MkdirAll(path, DirMode); err != nil {
 		return err
@@ -259,20 +279,41 @@ func SecureDir(path string) error {
 // A crash leaves either the old file or the new one, never a truncated mix, and a reader that
 // parses a prefix of an address can never read a sibling address out of it.
 //
+// Running as root it never follows a symlink a user could have planted, at the leaf or in any
+// parent, and creates and renames through a descriptor on the verified directory (see
+// nofollow_unix.go).
+//
 // The temp file is hardened before a byte is written, exactly as OpenFile does, so the DACL or
 // mode travels with the rename. replaceFile is per platform: on unix the rename is followed by
 // a sync of the directory so the new name survives power loss; on Windows the move is written
 // through.
 func WriteFileAtomic(path string, data []byte) error {
+	return WriteFileAtomicMode(path, data, FileMode)
+}
+
+// WriteFileAtomicMode is WriteFileAtomic for a file that is not a secret and keeps a wider mode
+// (a .gitignore at 0644, a session record its readers share): the same temp-then-rename, the same
+// refusal to follow a planted link as root, and mode set on the temp file's descriptor before the
+// bytes land. Only FileMode gets the private DACL on Windows.
+func WriteFileAtomicMode(path string, data []byte, mode os.FileMode) error {
+	if privileged() {
+		return writeFileAtomicNoFollow(path, data, mode)
+	}
 	dir := filepath.Dir(path)
 	tmp, err := os.CreateTemp(dir, "."+filepath.Base(path)+".tmp-*")
 	if err != nil {
 		return err
 	}
 	name := tmp.Name()
-	_ = tmp.Close()
-	f, err := OpenFile(name, os.O_WRONLY|os.O_TRUNC)
-	if err != nil {
+	f := tmp
+	if mode == FileMode {
+		_ = tmp.Close()
+		if f, err = OpenFile(name, os.O_WRONLY|os.O_TRUNC); err != nil {
+			_ = os.Remove(name)
+			return err
+		}
+	} else if err := tmp.Chmod(mode); err != nil {
+		_ = tmp.Close()
 		_ = os.Remove(name)
 		return err
 	}
@@ -290,3 +331,65 @@ func WriteFileAtomic(path string, data []byte) error {
 	ReownForSudo(path)
 	return nil
 }
+
+// ActingAsRoot reports whether this package is walking paths without following user links,
+// that is, whether the process is root on unix. A caller that keeps a plain os call for an
+// ordinary user (writing through the user's own link is harmless) asks this to know when not to.
+func ActingAsRoot() bool { return privileged() }
+
+// ReadFile is os.ReadFile that, running as root, never follows a symlink a user could have
+// planted and refuses a second name for a file, so a root process cannot be made to read a
+// root-only file back into something the user sees.
+func ReadFile(path string) ([]byte, error) {
+	if privileged() {
+		return readFileNoFollow(path)
+	}
+	return os.ReadFile(path)
+}
+
+// Rename, Link and Remove are their os counterparts that, running as root, reach both ends
+// without following a symlink a user could have planted on the way. None of them follows the
+// final name, as the path forms do not either.
+func Rename(oldpath, newpath string) error {
+	if privileged() {
+		return renameNoFollow(oldpath, newpath)
+	}
+	return os.Rename(oldpath, newpath)
+}
+
+// Link is os.Link with the root walk; see Rename.
+func Link(oldname, newname string) error {
+	if privileged() {
+		return linkNoFollow(oldname, newname)
+	}
+	return os.Link(oldname, newname)
+}
+
+// Remove is os.Remove with the root walk; see Rename.
+func Remove(path string) error {
+	if privileged() {
+		return removeNoFollow(path)
+	}
+	return os.Remove(path)
+}
+
+// SyncDir makes a new entry in dir durable, best effort: a directory that cannot be opened for
+// the sync only weakens a guarantee and never fails a write that already happened.
+func SyncDir(dir string) {
+	if privileged() {
+		syncDirNoFollow(dir)
+		return
+	}
+	if d, err := os.Open(dir); err == nil {
+		_ = d.Sync()
+		_ = d.Close()
+	}
+}
+
+// KeepOwner hands a file root just rewrote back to the owner it had before, for a file that is
+// not a secret (a project's .whisper/config): a root install must not take a user's own config
+// away from them. before is an os.Lstat taken before the rewrite, and only a regular file with
+// one name owned by someone other than root counts, so a link planted at the name before the stat
+// cannot steer the chown; the chown itself walks without following links. A no-op when not root,
+// and on Windows, where secfile's DACL already names the right principals.
+func KeepOwner(path string, before os.FileInfo) { keepOwner(path, before) }
