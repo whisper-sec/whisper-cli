@@ -55,6 +55,9 @@ type natBind struct {
 	// authentication tag flipped): handed to the device, which cannot count them. A blackhole, for the
 	// control that a test can tell one from silence.
 	mangle map[string]bool
+	// droppedAt is each drop counted in dropped, per source, with its time and type, so a test can
+	// place what this NAT refused inside a window as it places what it let through (recvd),.
+	droppedAt map[string][]sentKind
 }
 
 // sentKind is one send: when, the WireGuard message type in its first byte, and its length on the wire.
@@ -95,7 +98,7 @@ func newNatBind(life time.Duration) *natBind {
 		Bind: conn.NewDefaultBind(), life: life,
 		sentTo: map[string]time.Time{}, sends: map[string][]time.Time{}, dropped: map[string]int{},
 		cut: map[string]bool{}, kinds: map[string][]sentKind{}, recvd: map[string][]sentKind{},
-		mangle: map[string]bool{},
+		mangle: map[string]bool{}, droppedAt: map[string][]sentKind{},
 	}
 }
 
@@ -136,6 +139,11 @@ func (n *natBind) Open(port uint16) ([]conn.ReceiveFunc, uint16, error) {
 			for j := 0; j < cnt; j++ {
 				src := eps[j].DstToString()
 				if last, ok := n.sentTo[src]; !ok || now.Sub(last) > n.life || n.cut[src] {
+					var typ byte
+					if sizes[j] > 0 {
+						typ = packets[j][0]
+					}
+					n.droppedAt[src] = append(n.droppedAt[src], sentKind{at: now, typ: typ, size: sizes[j]})
 					sizes[j] = 0
 					n.dropped[src]++
 				} else if sizes[j] > 0 {

@@ -572,6 +572,36 @@ func (p *sharedPair) judgeWithdrawal(t *testing.T, n, far *natNode) (blackhole b
 		"falls back on", n.addr, demotes, far.addr, sent)
 }
 
+// withdrawalEvidenceAt says whether the records judgeWithdrawal reads already hold its evidence for a withdrawal
+// made at now: far sent n an initiation or transport packet, or sent one somewhere that is neither n nor its box,
+// in the first half of the dead window before now, and if any went to n, n's NAT has disposed of at least one
+// initiation or transport packet from far (let it through or dropped it) in that half. One is enough: a packet
+// let through decides a blackhole, and in silence the NAT drops them all. Every term is a recorded event. It holds for silence and
+// for both blackholes alike, so a test that makes the deciding pass wait on it lets the judge read what the
+// fault did, not what the scheduler let happen: on a starved box the far end's own sends, or this end's
+// receive loop, can stall for the whole half, and a judge handed an empty half rightly calls it silence.
+func (p *sharedPair) withdrawalEvidenceAt(t *testing.T, n, far *natNode, now time.Time, dead time.Duration) bool {
+	t.Helper()
+	from, until := now.Add(-dead), now.Add(-dead/2)
+	near := n.endpoint(t)
+	src := far.endpoint(t)
+	box := netip.AddrPortFrom(netip.IPv6Loopback(), uint16(p.box.udpPort)).String()
+	far.nat.mu.Lock()
+	atNear, elsewhere := countKinds(far.nat.kinds[near], from, until, 1, 4), 0
+	for dst, log := range far.nat.kinds {
+		if dst != near && dst != box {
+			elsewhere += countKinds(log, from, until, 1, 4)
+		}
+	}
+	far.nat.mu.Unlock()
+	if atNear == 0 {
+		return elsewhere > 0
+	}
+	n.nat.mu.Lock()
+	defer n.nat.mu.Unlock()
+	return countKinds(n.nat.recvd[src], from, until, 1, 4)+countKinds(n.nat.droppedAt[src], from, until, 1, 4) > 0
+}
+
 // settledDirect waits until the pair routes each other directly AND each end has heard the other since its
 // promotion: the path has carried traffic both ways, so a check that follows measures a path that is up,
 // not one a moment from its first keepalive. It waits on that state rather than for a time.
@@ -1006,11 +1036,14 @@ func TestOneWay_AWithdrawalIsJudgedSilenceOrBlackhole(t *testing.T) {
 				return o
 			}
 			p := startSharedPairWith(t, idle)
+			passOne := func(n *natNode, now time.Time) {
+				if read, ok := n.tun.readPeers(); ok {
+					n.tun.directPass(now, read)
+				}
+			}
 			pass := func(now time.Time) {
 				for _, n := range []*natNode{p.a, p.b} {
-					if read, ok := n.tun.readPeers(); ok {
-						n.tun.directPass(now, read)
-					}
+					passOne(n, now)
 				}
 			}
 			if err := p.a.tun.SetDirectPeers([]Peer{directRowTo(t, p.b)}); err != nil {
@@ -1026,6 +1059,7 @@ func TestOneWay_AWithdrawalIsJudgedSilenceOrBlackhole(t *testing.T) {
 			from := p.b.endpoint(t)
 			// elsewhere: b's sends go to a port nobody holds, and b stops hearing a, so it cannot roam back.
 			elsewhere := ""
+			damaged := time.Now() // the fault starts here; nothing recorded before it is evidence about it
 			switch tc.name {
 			case "silence":
 				p.a.nat.cutFrom(from)
@@ -1057,12 +1091,32 @@ func TestOneWay_AWithdrawalIsJudgedSilenceOrBlackhole(t *testing.T) {
 			}()
 			dead := orDur(p.a.tun.directDead, directDeadAfter)
 			began := time.Now()
-			if !waitFor(dead+10*time.Second, func() bool {
-				pass(time.Now())
+			// a's deciding pass waits until the records hold what the judge reads for a withdrawal at that
+			// moment (withdrawalEvidenceAt), over a window that starts after the damage: a pass that cannot
+			// withdraw yet runs as it comes; one that could is held while the half the judge reads is empty or
+			// reaches back before the fault, so a starved sender or receive loop delays the verdict and never
+			// decides it, and a packet b sent before the cut (one a loaded device handed on and did not count)
+			// is never read as this fault's evidence. The bound is liveness: b sends every fifth of a
+			// second.
+			held := 0
+			if !waitFor(dead+30*time.Second, func() bool {
+				now := time.Now()
+				passOne(p.b, now)
+				_, _, _, last := peerTimes(p.a, p.b)
+				if (!last.IsZero() && now.Sub(last) < dead) ||
+					(!now.Add(-dead).Before(damaged) && p.withdrawalEvidenceAt(t, p.a, p.b, now, dead)) {
+					passOne(p.a, now)
+				} else {
+					held++
+				}
 				demotes, _, _, _ := peerTimes(p.a, p.b)
 				return demotes > 0
 			}) {
-				t.Fatalf("a never withdrew a path it could not hear: %s", p.devices(t))
+				t.Fatalf("a never withdrew a path it could not hear (%d deciding passes held for want of evidence): %s",
+					held, p.devices(t))
+			}
+			if held > 0 {
+				t.Logf("%d deciding pass(es) held until the judged half held a record", held)
 			}
 			close(stop)
 			<-sent
@@ -1343,9 +1397,16 @@ func TestOneWay_AShortLivedPathWaitsForItsWindowItDoesNotGiveUp(t *testing.T) {
 // every packet it receives, so an end whose timer keeps losing the race to the far end's keepalives sends
 // nothing on an idle path, and the far end, which keeps the path on what it hears, withdraws a path that
 // works. Here b's keepalive is switched off over and over, which is that end as the far end sees it, and the
-// pair is left idle for three dead-path windows: b must still be heard (keepHeard), no gap between b's sends
-// may exceed kickEvery and a tick, and neither end may withdraw. Once with the fast test tick, and once at
-// production's ratio, where the tick is a keepalive interval and a send can be seen a whole tick late.
+// pair is left idle for three dead-path windows: b must still be heard (keepHeard), neither end may withdraw,
+// and every kick b's monitor makes must come on the pass its rule names, with a send on the wire for each.
+// Once with the fast test tick, and once at production's ratio, where the tick is a keepalive interval and a
+// send can be seen a whole tick late.
+//
+// The kick rule is judged on b's own passes, recorded by the keepHeardTrace seam, not on the wall-clock gap
+// between two sends: that gap is kickEvery plus however late b's monitor ticked plus however long the
+// kick took to reach the socket, and a starved runner stretched it to 6.07 s against a bound of 4.95 s while
+// every decision was on time. judgeKicks replays the rule over the recorded passes, so a kick made a pass late,
+// or one made early, fails on any machine, and a slow machine fails nothing.
 func TestOneWay_AnEndWhoseKeepaliveNeverFiresIsStillHeard(t *testing.T) {
 	if testing.Short() {
 		t.Skip("skipping the real-device one-way failure test in -short")
@@ -1367,6 +1428,18 @@ func TestOneWay_AnEndWhoseKeepaliveNeverFiresIsStillHeard(t *testing.T) {
 			p := startSharedPairWith(t, tc.opts)
 			p.goDirectWith(t, directRowTo(t, p.b), directRowTo(t, p.a))
 			o := tc.opts("")
+			var trMu sync.Mutex
+			var trace []keepHeardPass
+			p.b.tun.mu.Lock()
+			p.b.tun.keepHeardTrace = func(key string, now time.Time, grew, kicked bool) {
+				if key != p.a.pubHex {
+					return
+				}
+				trMu.Lock()
+				trace = append(trace, keepHeardPass{now: now, grew: grew, kicked: kicked})
+				trMu.Unlock()
+			}
+			p.b.tun.mu.Unlock()
 			stop := make(chan struct{})
 			done := make(chan struct{})
 			go func() {
@@ -1383,20 +1456,46 @@ func TestOneWay_AnEndWhoseKeepaliveNeverFiresIsStillHeard(t *testing.T) {
 			defer func() { close(stop); <-done }()
 			began := time.Now()
 			until := began.Add(3 * o.DirectDeadAfter)
-			for time.Now().Before(until) {
+			// The path is held for three windows AND until the records hold the evidence the judgments below
+			// read (three traced kicks, four transport sends to a): on a starved box b's monitor makes fewer
+			// passes in three windows, so the evidence is waited for, never assumed from the time.
+			// The liveness bound only stops a monitor that never kicks from hanging the test.
+			giveUp := began.Add(12 * o.DirectDeadAfter)
+			for time.Now().Before(until) || !p.keepaliveEvidence(t, &trMu, &trace, began) {
 				if !p.directEverywhere(t) {
 					t.Fatalf("%v in, a path whose one end is never sent a keepalive by its own timer was withdrawn: %s",
 						time.Since(began).Round(time.Millisecond), p.describe(t))
 				}
+				if time.Now().After(giveUp) {
+					break // the count check below names what is missing
+				}
 				time.Sleep(100 * time.Millisecond)
 			}
+			p.b.tun.mu.Lock()
 			every := p.b.tun.kickEvery()
+			p.b.tun.keepHeardTrace = nil
+			p.b.tun.mu.Unlock()
+			trMu.Lock()
+			passes := append([]keepHeardPass(nil), trace...)
+			trMu.Unlock()
 			var gaps []time.Duration
-			var last time.Time
+			var last, firstKick time.Time
+			kicks, sentAfter := 0, 0
+			for _, q := range passes {
+				if q.kicked {
+					kicks++
+					if firstKick.IsZero() {
+						firstKick = q.now
+					}
+				}
+			}
 			p.b.nat.mu.Lock()
 			for _, k := range p.b.nat.kinds[p.a.endpoint(t)] {
 				if k.typ != 4 || k.at.Before(began.Add(time.Second)) {
 					continue
+				}
+				if !firstKick.IsZero() && !k.at.Before(firstKick) {
+					sentAfter++
 				}
 				if !last.IsZero() {
 					gaps = append(gaps, k.at.Sub(last))
@@ -1404,17 +1503,25 @@ func TestOneWay_AnEndWhoseKeepaliveNeverFiresIsStillHeard(t *testing.T) {
 				last = k.at
 			}
 			p.b.nat.mu.Unlock()
-			if len(gaps) < 3 {
-				t.Fatalf("b sent a only %d times in three windows, so a stayed promoted on something else", len(gaps)+1)
+			if len(gaps) < 3 || kicks < 3 {
+				t.Fatalf("b sent a %d times and kicked %d times in %v, so a stayed promoted on something else",
+					len(gaps)+1, kicks, time.Since(began).Round(time.Millisecond))
 			}
 			lo, hi := gaps[0], gaps[0]
 			for _, g := range gaps {
 				lo, hi = min(lo, g), max(hi, g)
 			}
-			t.Logf("b's sends to a: %d, %v to %v apart (kickEvery %v, tick %v, window %v)", len(gaps)+1, lo.Round(time.Millisecond),
-				hi.Round(time.Millisecond), every, o.HealthInterval, o.DirectDeadAfter)
-			if hi > every+o.HealthInterval+time.Second {
-				t.Fatalf("b went %v without sending to a, more than kickEvery (%v) and a tick", hi.Round(time.Millisecond), every)
+			// the wall-clock gaps are reported, never judged: the kick rule is judged on b's own passes
+			t.Logf("b's sends to a: %d, %v to %v apart; %d passes, %d kicks (kickEvery %v, tick %v, window %v)",
+				len(gaps)+1, lo.Round(time.Millisecond), hi.Round(time.Millisecond), len(passes), kicks, every,
+				o.HealthInterval, o.DirectDeadAfter)
+			if err := judgeKicks(passes, every); err != nil {
+				t.Fatalf("b's monitor broke the kick rule: %v", err)
+			}
+			// every kick but the last, whose packet may still be on its way, reached the wire
+			if sentAfter < kicks-1 {
+				t.Fatalf("b's monitor kicked %d times and only %d transport packets left for a from the first kick on",
+					kicks, sentAfter)
 			}
 			// The control, from the send record rather than a racing read: with the fast tick, kickEvery is
 			// well over b's own keepalive interval, so sends never closer than about kickEvery mean b's own
@@ -1424,6 +1531,82 @@ func TestOneWay_AnEndWhoseKeepaliveNeverFiresIsStillHeard(t *testing.T) {
 			}
 		})
 	}
+}
+
+// keepHeardPass is one keepHeard decision for one peer, as the keepHeardTrace seam reports it.
+type keepHeardPass struct {
+	now          time.Time
+	grew, kicked bool
+}
+
+// keepaliveEvidence says whether the keepalive test's records already hold what it judges: three passes of b's
+// monitor that kicked a, and four transport packets b sent a from a second after the test began.
+func (p *sharedPair) keepaliveEvidence(t *testing.T, mu *sync.Mutex, trace *[]keepHeardPass, began time.Time) bool {
+	t.Helper()
+	kicks := 0
+	mu.Lock()
+	for _, q := range *trace {
+		if q.kicked {
+			kicks++
+		}
+	}
+	mu.Unlock()
+	if kicks < 3 {
+		return false
+	}
+	sent := 0
+	ep := p.a.endpoint(t)
+	p.b.nat.mu.Lock()
+	defer p.b.nat.mu.Unlock()
+	for _, k := range p.b.nat.kinds[ep] {
+		if k.typ == 4 && !k.at.Before(began.Add(time.Second)) {
+			sent++
+		}
+	}
+	return sent >= 4
+}
+
+// judgeKicks replays keepHeard's rule over the passes a monitor made for one routed, promoted peer, from the
+// passes alone: a send is counted from the read before the one that saw it (the earliest it can have left), the
+// growth that follows a kick is the kick's own and moves nothing, and a pass kicks exactly when kickEvery has
+// passed since the count began. A pass that saw growth never kicks. Judging begins at the first traced kick, so
+// the passes before it are not judged. Every term is a recorded pass, so a starved scheduler can make
+// the passes late but can never make this fail; a kick made a pass early or a pass late fails it on any machine.
+func judgeKicks(passes []keepHeardPass, every time.Duration) error {
+	// Judging starts at the first traced kick. The trace is installed on a pair that is already direct, so
+	// production's anchor before then (its last read, or a kick from before the trace) is not in the trace;
+	// a kick is the one pass whose anchor is unambiguous: the count restarts at the kick's own clock.
+	var anchor, prev time.Time
+	started, kicked := false, false
+	for i, q := range passes {
+		if q.grew && q.kicked {
+			return fmt.Errorf("pass %d at %v both saw growth and kicked", i, q.now)
+		}
+		switch {
+		case !started:
+			if q.kicked {
+				anchor, kicked, started = q.now, true, true
+			}
+		case q.grew:
+			// growth counts from the read before it, unless a kick is outstanding: then it is the kick's
+			// own bytes arriving and the count stays where the kick put it
+			if !kicked {
+				anchor = prev
+			}
+			kicked = false
+		case q.kicked && q.now.Sub(anchor) < every:
+			return fmt.Errorf("pass %d kicked %v after the count began, before kickEvery (%v)", i, q.now.Sub(anchor), every)
+		case !q.kicked && q.now.Sub(anchor) >= every:
+			return fmt.Errorf("pass %d did not kick %v after the count began, past kickEvery (%v)", i, q.now.Sub(anchor), every)
+		case q.kicked:
+			anchor, kicked = q.now, true
+		}
+		prev = q.now
+	}
+	if !started {
+		return fmt.Errorf("no traced pass kicked in %d passes", len(passes))
+	}
+	return nil
 }
 
 // TestOneWay_AFarEndThatKeepsInitiatingCannotHoldAPathOpen is the backstop. The far end here does not go

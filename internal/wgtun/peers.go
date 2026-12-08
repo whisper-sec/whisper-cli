@@ -798,11 +798,18 @@ func (t *Tunnel) keepHeard(now time.Time, sent map[string]uint64) {
 				}
 			}
 			d.kicked = false // the growth that follows a kick is the kick's: the count runs from the kick
+			if t.keepHeardTrace != nil {
+				t.keepHeardTrace(key, now, true, false)
+			}
 			continue
 		}
-		if d.promoted && d.routed && now.Sub(d.txAt) >= every {
+		kicked := d.promoted && d.routed && now.Sub(d.txAt) >= every
+		if kicked {
 			d.txAt, d.kicked = now, true
 			kicks = append(kicks, kick{d.peer, d})
+		}
+		if t.keepHeardTrace != nil {
+			t.keepHeardTrace(key, now, false, kicked)
 		}
 	}
 	t.mu.Unlock()

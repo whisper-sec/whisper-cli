@@ -219,6 +219,11 @@ type Tunnel struct {
 	// monitorExit, when set, runs as the monitor exits and before its own record cleanup. A test seam:
 	// it lets a test hold the monitor's cleanup back and see that Stop itself removed the record first.
 	monitorExit func()
+	// keepHeardTrace, when set, is told every keepHeard decision for a peer it read: the pass's now, whether the
+	// read saw this end's sent bytes grow, and whether the pass kicked. A test seam, read and called under mu, so a
+	// test sets it under mu: it lets a test judge the kick rule on the monitor's own passes rather than on a
+	// wall-clock gap a starved scheduler stretches. Nil in production.
+	keepHeardTrace func(key string, now time.Time, grew, kicked bool)
 
 	// peerWrite serialises SetDirectPeers with itself. The map above is guarded by mu, but the
 	// device writes that follow a reconcile happen OUTSIDE it (an IpcSet must not be made under a
