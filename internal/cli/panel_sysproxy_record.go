@@ -10,6 +10,8 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+
+	"github.com/whisper-sec/whisper-cli/internal/secfile"
 )
 
 // panel_sysproxy_record.go is the memory behind the switch, and the watchdog that uses it.
@@ -86,17 +88,19 @@ func writeSysProxyRecord(rec sysProxyRecord) {
 	if err != nil {
 		return
 	}
+	// secfile, not the os calls: a root run of the panel may still have the user's HOME, and
+	// must never follow a link planted at this name or in a parent directory.
 	path := sysProxyRecordPath()
-	if os.MkdirAll(filepath.Dir(path), 0o700) != nil {
+	if secfile.MkdirAllFor(path) != nil {
 		return
 	}
-	_ = os.WriteFile(path, raw, 0o600)
+	_ = secfile.WriteFileAtomic(path, raw)
 }
 
 // readSysProxyRecord returns the record, or ok=false when there is none we can read. An
 // unreadable record is treated as no record, which makes the reaper decline rather than guess.
 func readSysProxyRecord() (sysProxyRecord, bool) {
-	raw, err := os.ReadFile(sysProxyRecordPath())
+	raw, err := secfile.ReadFileTrusted(sysProxyRecordPath())
 	if err != nil {
 		return sysProxyRecord{}, false
 	}
@@ -111,7 +115,7 @@ func readSysProxyRecord() (sysProxyRecord, bool) {
 // means on disk. Called when the switch is turned off, when a revert has been carried out, and
 // when a write failed and was rolled back.
 func removeSysProxyRecord() {
-	_ = os.Remove(sysProxyRecordPath())
+	_ = secfile.Remove(sysProxyRecordPath())
 }
 
 // sysProxyPreviousToRestore is the state a revert must put back, which is NOT always the state

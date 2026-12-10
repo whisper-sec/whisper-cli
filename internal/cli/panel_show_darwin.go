@@ -7,11 +7,11 @@ package cli
 
 import (
 	"context"
-	"os/exec"
 	"strings"
 	"time"
 
 	"github.com/whisper-sec/whisper-cli/internal/client"
+	"github.com/whisper-sec/whisper-cli/internal/sysexec"
 )
 
 // panel_show_darwin.go is the exec half of `whisper panel show`, and nothing else. The
@@ -38,7 +38,7 @@ var panelOpenTimeout = 15 * time.Second
 var openPanelApp = func(argv []string) error {
 	cx, cancel := context.WithTimeout(context.Background(), panelOpenTimeout)
 	defer cancel()
-	out, err := exec.CommandContext(cx, argv[0], argv[1:]...).CombinedOutput()
+	out, err := sysexec.CommandContext(cx, argv[0], argv[1:]...).CombinedOutput()
 	if err == nil {
 		return nil
 	}

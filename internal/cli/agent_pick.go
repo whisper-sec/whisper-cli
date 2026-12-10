@@ -184,13 +184,13 @@ func pickAgent(c *client.Client, o agentPickOpts) (agentPick, error) {
 			return mintForPick(c, o, nm, choices, false, false)
 		}
 		// --name alone, naming no agent: it is the name an agent created at rung 7 gets. A saved
-		// agent or a project still wins, as it always has (an installer that passes --name on every
+		// agent or a project still wins (an installer that passes --name on every
 		// run must not mint a second identity beside the host's saved one), and says so.
 		listed, pendingName = choices, d.name
 	}
 
 	// 3. The project's .whisper/config. It applies only when no --agent-file was given either,
-	// so a file override still means "this file", as it always has.
+	// so a file override always means "this file".
 	if o.useProject && strings.TrimSpace(o.agentFile) == "" {
 		root, cfg, derr := discoverProjectConfig()
 		switch {
@@ -204,7 +204,11 @@ func pickAgent(c *client.Client, o agentPickOpts) (agentPick, error) {
 				}
 				p := agentPick{sel: sel, name: agentNameFor(v, sel), source: pickProject, projectTier: cfg.Tier,
 					projectRoot: root, projectAgent: v}
-				switch saved := client.ReadAgentFile(o.agentFile); {
+				saved, serr := client.ReadAgentFileChecked(o.agentFile)
+				if serr != nil {
+					return agentPick{}, serr // elevated, a refused saved agent is not "none"
+				}
+				switch {
 				case saved != "" && (sameIP(saved, sel) || saved == sel):
 					p.source = pickFile // the project names this host's own saved agent: not a takeover
 				case !projectTrusted(o.trustFile, root, v):
@@ -226,8 +230,15 @@ func pickAgent(c *client.Client, o agentPickOpts) (agentPick, error) {
 	}
 
 	// 4. This host's saved agent.
+	//
+	// Elevated, a saved agent the guarded read refused stops the run with the reason: read as
+	// "no saved agent" it would fall through to rung 7 and mint a new identity.
 	gone := false
-	if saved := client.ReadAgentFile(o.agentFile); saved != "" {
+	saved, serr := client.ReadAgentFileChecked(o.agentFile)
+	if serr != nil {
+		return agentPick{}, serr
+	}
+	if saved != "" {
 		sel, savedName, err := resolveSavedAgent(c, saved, o.agentFile)
 		if err != nil {
 			return agentPick{}, err
@@ -516,7 +527,7 @@ func mintForPick(c *client.Client, o agentPickOpts, name string, choices []agent
 	saved := false
 	// Saved when this host had no agent, or its saved one was proven gone: a stale file left in
 	// place would be refused by the very next command.
-	if !o.noSave && (savedGone || client.ReadAgentFile(o.agentFile) == "") {
+	if !o.noSave && (savedGone || savedAgentAbsent(o.agentFile)) {
 		if serr := client.SaveAgent(o.agentFile, sel); serr != nil {
 			debugf("could not save the agent selector (%v); the next command will not know this host's agent", serr)
 		} else {
@@ -658,4 +669,11 @@ func agentNameFor(typed, sel string) string {
 		return ""
 	}
 	return typed
+}
+
+// savedAgentAbsent reports that no agent is saved at path, so a new pin may be written there.
+// A saved agent the guarded read refused (elevated) is not absent: it is never written over.
+func savedAgentAbsent(path string) bool {
+	v, err := client.ReadAgentFileChecked(path)
+	return err == nil && v == ""
 }

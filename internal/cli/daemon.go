@@ -19,6 +19,7 @@ import (
 	"github.com/whisper-sec/whisper-cli/internal/client"
 	"github.com/whisper-sec/whisper-cli/internal/idkey"
 	"github.com/whisper-sec/whisper-cli/internal/projcfg"
+	"github.com/whisper-sec/whisper-cli/internal/secfile"
 	"github.com/whisper-sec/whisper-cli/internal/wgtun"
 )
 
@@ -236,7 +237,7 @@ var runConnectDaemon = func(p projcfg.Paths, cfg projcfg.Config, supervised bool
 
 	// Refresh the pidfile with OUR pid (the spawn wrote the parent-observed child pid; this is
 	// the authoritative one and lets `whisper status` / teardown find the live daemon).
-	_ = os.WriteFile(p.PIDFile, []byte(strconv.Itoa(os.Getpid())+"\n"), 0o600)
+	_ = writePIDFile(p.PIDFile, os.Getpid())
 
 	holdDaemonUntilSignal(p, sess)
 	return nil
@@ -305,13 +306,48 @@ func holdDaemonUntilSignalLive(p projcfg.Paths, sess *egressSession) {
 // removeOwnPIDFile removes the pidfile only while it still names this process. A daemon that
 // stood down for a replacement must not take the replacement's pidfile with it.
 func removeOwnPIDFile(path string) {
-	b, err := os.ReadFile(path)
+	b, err := secfile.ReadFileTrusted(path)
 	if err != nil {
 		return
 	}
 	if pid, perr := strconv.Atoi(strings.TrimSpace(string(b))); perr == nil && pid == os.Getpid() {
+		if secfile.Elevated() {
+			_ = secfile.Remove(path)
+			return
+		}
 		_ = os.Remove(path)
 	}
+}
+
+// writePIDFile records pid in the project's pidfile, creating .whisper/ when it is missing.
+//
+// The pidfile lives in the project, a tree an ordinary user owns, and a root run (`sudo whisper
+// connect --ensure`, or the daemon it spawns) must never follow a link planted at the pidfile's
+// name or at .whisper itself, nor rewrite a second name for another file. Acting as root it goes
+// through secfile, which walks without following links and writes by temp file and rename; for
+// an ordinary user the plain calls stay, because writing through the user's own link is harmless.
+func writePIDFile(path string, pid int) error {
+	data := []byte(strconv.Itoa(pid) + "\n")
+	if secfile.Elevated() {
+		if err := secfile.MkdirAllFor(path); err != nil {
+			return err
+		}
+		return secfile.WriteFileAtomicMode(path, data, 0o600)
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		return err
+	}
+	return os.WriteFile(path, data, 0o600)
+}
+
+// removeRootSafe is os.Remove that, running as root, reaches the name without following a link a
+// user could have planted above it, so a directory swapped for a link cannot send the unlink to a
+// file of the same name elsewhere. An ordinary user, and Windows, keep the plain call.
+func removeRootSafe(path string) error {
+	if secfile.ActingAsRoot() {
+		return secfile.Remove(path)
+	}
+	return os.Remove(path)
 }
 
 // onEgressSession is an optional observer of live daemon-held egress sessions. Nil
@@ -462,6 +498,11 @@ func holdDown(addr string, port int, err error) (stopped bool) {
 }
 
 func holdState(addr string, port int, state, reason string, wait time.Duration) (stopped bool) {
+	// Both stop paths are taken before the record is visible, as the serving holders do: a stop
+	// that lands after the publish must reach this holder, not a channel it never saw.
+	stopping := holdsStopping()
+	sigs, stopSigs := superviseSignals()
+	defer stopSigs()
 	now := time.Now()
 	path := publishHolderRecord(addr, port, state, reason, now, now.Add(wait))
 	defer func() {
@@ -469,9 +510,7 @@ func holdState(addr string, port int, state, reason string, wait time.Duration) 
 			removeSessionRecordAt(path)
 		}
 	}()
-	stopping := holdsStopping()
-	sigs, stopSigs := superviseSignals()
-	defer stopSigs()
+	holderPublished()
 	t := time.NewTimer(wait)
 	defer t.Stop()
 	select {
@@ -483,6 +522,10 @@ func holdState(addr string, port int, state, reason string, wait time.Duration) 
 		return false
 	}
 }
+
+// holderPublished runs once a holder's record is visible. A no-op; tests use it to land a stop in
+// the window between the publish and the wait.
+var holderPublished = func() {}
 
 // publishHolderRecord writes the record of a supervised holder that serves nothing yet: refused,
 // or down on a transient fault. Alive (its pid), between sessions (no proxy), and when it asks
@@ -512,7 +555,7 @@ func publishHolderRecord(addr string, port int, state, reason string, since, nex
 		dsts[0], dsts[1] = dsts[1], dsts[0]
 	}
 	for _, d := range dsts {
-		if strings.TrimSpace(d.dir) == "" || os.MkdirAll(d.dir, d.dirMode) != nil || hardenSessionsDir(d.dir, d.machine) != nil {
+		if strings.TrimSpace(d.dir) == "" || makeSessionsDir(d.dir, d.dirMode) != nil || hardenSessionsDir(d.dir, d.machine) != nil {
 			continue
 		}
 		path := filepath.Join(d.dir, name)

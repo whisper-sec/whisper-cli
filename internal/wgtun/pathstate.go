@@ -15,6 +15,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/whisper-sec/whisper-cli/internal/secfile"
 )
 
 // pathstate.go is how the truth about a path leaves the process that knows it.
@@ -200,7 +202,10 @@ func ReadPathStates(dir string) []PathStateRecord {
 		if e.IsDir() || !strings.HasSuffix(e.Name(), ".json") {
 			continue
 		}
-		b, rerr := os.ReadFile(filepath.Join(dir, e.Name()))
+		// Read and swept through secfile: as root (a sudo connect that kept the user's HOME) a link
+		// at the record or above it is never followed and a fifo named *.json is refused rather
+		// than opened, so the sweep reads and removes only records in this directory.
+		b, rerr := secfile.ReadFile(filepath.Join(dir, e.Name()))
 		if rerr != nil {
 			continue
 		}
@@ -211,7 +216,7 @@ func ReadPathStates(dir string) []PathStateRecord {
 		if rec.PID > 0 && !processIsAlive(rec.PID) {
 			// The holder is gone, so its claim about a live path describes nothing. Sweep it,
 			// the way the session registry sweeps a record whose probe failed.
-			_ = os.Remove(filepath.Join(dir, e.Name()))
+			_ = secfile.Remove(filepath.Join(dir, e.Name()))
 			continue
 		}
 		out = append(out, rec)
@@ -315,7 +320,9 @@ func (t *Tunnel) publishPaths() bool {
 	if err != nil {
 		return false
 	}
-	if err := os.MkdirAll(dir, 0o700); err != nil {
+	// secfile, not os: as root the directory is reached without following a link a user could
+	// have planted in ~/.config/whisper, and any directory this creates there is handed back.
+	if err := secfile.MkdirAll(dir); err != nil {
 		return false
 	}
 	if err := writeRecordFile(pathRecordPath(dir, rec.Address), append(b, '\n')); err != nil {
@@ -341,8 +348,8 @@ func (t *Tunnel) dropPaths() {
 	// failed was about to take a route away, and a record still claiming it is worse than a missing one.
 	if dir := t.pathStateDir(); dir != "" {
 		path := pathRecordPath(dir, t.cfg.Address.String())
-		if _, err := os.ReadFile(path); err != nil && !os.IsNotExist(err) {
-			_ = os.Remove(path)
+		if _, err := secfile.ReadFile(path); err != nil && !os.IsNotExist(err) {
+			_ = secfile.Remove(path)
 		}
 	}
 	t.mu.Lock()
@@ -380,27 +387,14 @@ func (t *Tunnel) retirePaths() {
 // and rename something torn into place, which is the defect this function exists to remove.
 // The cost is that a process killed between the create and the rename leaves one small file
 // behind; readers never see it, because they only read *.json.
+//
+// secfile.WriteFileAtomic is exactly that shape (a unique private temp file beside the record,
+// flushed, then renamed over it), at the 0600 the record always had. It also does the one thing
+// os.CreateTemp and os.Rename by name could not: as root, which a sudo connect that kept the
+// user's HOME is, it never follows a link a user could have planted at paths/ or above it, so
+// the record lands only in the directory that was checked.
 func writePathRecord(path string, b []byte) error {
-	f, err := os.CreateTemp(filepath.Dir(path), ".paths-*.tmp")
-	if err != nil {
-		return err
-	}
-	tmp := f.Name()
-	defer func() { _ = os.Remove(tmp) }() // a no-op once the rename below has taken it
-	if _, err := f.Write(b); err != nil {
-		_ = f.Close()
-		return err
-	}
-	// Sync before the rename: the rename orders the DIRECTORY entry, not the data behind it, so
-	// without this a crash can leave the new name pointing at a file with nothing in it yet.
-	if err := f.Sync(); err != nil {
-		_ = f.Close()
-		return err
-	}
-	if err := f.Close(); err != nil {
-		return err
-	}
-	return os.Rename(tmp, path)
+	return secfile.WriteFileAtomic(path, b)
 }
 
 // clearPaths removes this node's record. Called when the monitor exits, which is when the tunnel
@@ -426,7 +420,7 @@ func (t *Tunnel) removeOwnRecord() {
 		return
 	}
 	path := pathRecordPath(dir, t.cfg.Address.String())
-	b, err := os.ReadFile(path)
+	b, err := secfile.ReadFile(path)
 	if err != nil {
 		return
 	}
@@ -442,7 +436,7 @@ func (t *Tunnel) removeOwnRecord() {
 	if rec.Instance != "" && rec.Instance != t.instance {
 		return
 	}
-	_ = os.Remove(path)
+	_ = secfile.Remove(path)
 }
 
 // pathFingerprint is the part of a record that a reader would notice changing: which peers there

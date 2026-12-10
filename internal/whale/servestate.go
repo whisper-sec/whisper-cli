@@ -12,6 +12,8 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+
+	"github.com/whisper-sec/whisper-cli/internal/secfile"
 )
 
 // servestate.go is the one place that records what this host is currently serving, and to
@@ -70,6 +72,11 @@ type ServeState struct {
 	Since           time.Time  `json:"since"`          // when it started
 	IdentityHeaders bool       `json:"identity_headers"`
 	CompatHeaders   bool       `json:"compat_headers"`
+	// Exe and Started say which process PID is: the holder's executable and start time, read
+	// by the holder itself when it writes the record (procident.go). The stop signals the pid
+	// only while they still match.
+	Exe     string `json:"exe,omitempty"`
+	Started string `json:"started,omitempty"`
 }
 
 // URL is the address a caller dials, as a person would paste it.
@@ -112,22 +119,30 @@ func WriteServeState(dir string, st ServeState) error {
 	if !st.Scope.Valid() {
 		return errors.New("refusing to record a serve with an unknown scope")
 	}
+	if st.PID == os.Getpid() && st.Started == "" {
+		if id, ok := selfIdentity(); ok {
+			st.Exe, st.Started = id.Exe, id.Start
+		}
+	}
 	b, err := json.MarshalIndent(st, "", "  ")
 	if err != nil {
 		return err
 	}
 	path := serveStateFile(dir)
-	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+	// secfile, not os: under a sudo that kept the user's HOME this runs as root in a directory
+	// the user controls, and a link at serve.json or above it must never steer root's write. The
+	// atomic write also means a reader in another shell never catches a half-written record.
+	if err := secfile.MkdirAllFor(path); err != nil {
 		return err
 	}
-	return os.WriteFile(path, append(b, '\n'), 0o600)
+	return secfile.WriteFileAtomic(path, append(b, '\n'))
 }
 
 // ReadServeState returns the recorded serve, and whether there is one at all. A file that
 // is missing, unreadable, malformed, carries an unknown scope, or names a process that has
 // gone is reported as NO serve: an exposure claim we cannot stand behind is not made.
 func ReadServeState(dir string) (ServeState, bool) {
-	b, err := os.ReadFile(serveStateFile(dir))
+	b, err := secfile.ReadFile(serveStateFile(dir))
 	if err != nil {
 		return ServeState{}, false
 	}
@@ -144,7 +159,7 @@ func ReadServeState(dir string) (ServeState, bool) {
 // ReadServeStateRaw returns the record exactly as written, live or not, so `off` can clean
 // up after a crashed holder and a diagnostic can show what was there.
 func ReadServeStateRaw(dir string) (ServeState, bool) {
-	b, err := os.ReadFile(serveStateFile(dir))
+	b, err := secfile.ReadFile(serveStateFile(dir))
 	if err != nil {
 		return ServeState{}, false
 	}
@@ -159,30 +174,41 @@ func ReadServeStateRaw(dir string) (ServeState, bool) {
 // because a person reaching for it is trying to make something stop, and telling them it
 // was already stopped as if it were an error helps nobody.
 func ClearServeState(dir string) error {
-	err := os.Remove(serveStateFile(dir))
-	if err != nil && os.IsNotExist(err) {
+	err := secfile.Remove(serveStateFile(dir))
+	if err != nil && errors.Is(err, os.ErrNotExist) {
 		return nil
 	}
 	return err
 }
 
 // StopServeState stops the recorded holder and clears the record. It reports what it found
-// so the caller can print the truth rather than a guess.
+// so the caller can print the truth rather than a guess. The pid is signalled only while it is
+// still the process that wrote the record, and an elevated stop signals only the record owner's
+// own holder (holderCheck in procident.go); otherwise nothing is signalled and the reason is
+// returned.
 func StopServeState(dir string) (stopped ServeState, wasRunning bool, err error) {
-	st, ok := ReadServeStateRaw(dir)
-	if !ok {
+	b, fi, rerr := secfile.ReadFileInfo(serveStateFile(dir))
+	var st ServeState
+	if rerr != nil || json.Unmarshal(b, &st) != nil {
 		return ServeState{}, false, ClearServeState(dir)
 	}
-	if st.Live() {
-		if serr := stopProcess(st.PID); serr != nil {
-			return st, true, fmt.Errorf("could not stop the process holding %s (pid %d): %w",
-				strings.TrimSpace(string(st.Scope)), st.PID, serr)
-		}
-		// Give the holder a moment to unwind its own listener and clear the record itself.
-		for i := 0; i < 40 && processAlive(st.PID); i++ {
-			time.Sleep(25 * time.Millisecond)
-		}
-		return st, true, ClearServeState(dir)
+	if !st.Live() {
+		return st, false, ClearServeState(dir)
 	}
-	return st, false, ClearServeState(dir)
+	stale, herr := holderCheck(st, recordOwner(fi), elevatedFn(), recordIsCallers(fi))
+	if herr != nil {
+		return st, true, herr
+	}
+	if stale {
+		return st, false, ClearServeState(dir)
+	}
+	if serr := stopProcess(st.PID); serr != nil {
+		return st, true, fmt.Errorf("could not stop the process holding %s (pid %d): %w",
+			strings.TrimSpace(string(st.Scope)), st.PID, serr)
+	}
+	// Give the holder a moment to unwind its own listener and clear the record itself.
+	for i := 0; i < 40 && processAlive(st.PID); i++ {
+		time.Sleep(25 * time.Millisecond)
+	}
+	return st, true, ClearServeState(dir)
 }

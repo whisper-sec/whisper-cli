@@ -9,6 +9,8 @@ import (
 	"io"
 	"os"
 	"syscall"
+
+	"github.com/whisper-sec/whisper-cli/internal/secfile"
 )
 
 // readTrustedRecord reads a record file only if recordOwnerTrusted allows it. One open, no symlink
@@ -49,3 +51,18 @@ func pidAlive(pid int) bool {
 // hardenSessionsDir is a no-op where MkdirAll's mode already restricts the directory; the Windows
 // half sets a protected DACL.
 func hardenSessionsDir(string, bool) error { return nil }
+
+// makeSessionsDir creates a session registry directory and its parents.
+//
+// A login's own registry (mode 0700) can be under a HOME a sudo kept, which that login controls.
+// Running as root it is made through secfile, which creates each missing component without
+// following a link planted above it, makes what it creates private and hands it back to the sudo
+// user inside their home. The machine registry (a wider mode) is under /run or /var/run, which
+// only the system can change (root, and on macOS the daemon group, whose only member is root),
+// so the plain call there follows nothing a user put down.
+func makeSessionsDir(dir string, mode os.FileMode) error {
+	if secfile.ActingAsRoot() && mode.Perm()&0o077 == 0 {
+		return secfile.MkdirAll(dir)
+	}
+	return os.MkdirAll(dir, mode)
+}

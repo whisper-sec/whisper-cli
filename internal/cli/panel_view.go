@@ -16,6 +16,7 @@ import (
 
 	"github.com/whisper-sec/whisper-cli/internal/client"
 	"github.com/whisper-sec/whisper-cli/internal/observed"
+	"github.com/whisper-sec/whisper-cli/internal/secfile"
 	"github.com/whisper-sec/whisper-cli/internal/wgtun"
 )
 
@@ -829,7 +830,7 @@ func panelReachCachePath() string {
 // an unreadable file, an unparseable timestamp or an age past the TTL all mean "measure again";
 // none of them is fatal, because a miss costs two requests and never a wrong answer.
 func readPanelReachCache(sess statusSession) (panelReach, bool) {
-	raw, err := os.ReadFile(panelReachCachePath())
+	raw, err := secfile.ReadFileTrusted(panelReachCachePath())
 	if err != nil {
 		return panelReach{}, false
 	}
@@ -868,11 +869,13 @@ func writePanelReachCache(sess statusSession, r panelReach) {
 	if err != nil {
 		return
 	}
+	// secfile, not the os calls: a root run of the panel may still have the user's HOME, and
+	// must never follow a link planted at this name or in a parent directory.
 	path := panelReachCachePath()
-	if os.MkdirAll(filepath.Dir(path), 0o700) != nil {
+	if secfile.MkdirAllFor(path) != nil {
 		return
 	}
-	_ = os.WriteFile(path, raw, 0o600)
+	_ = secfile.WriteFileAtomic(path, raw)
 }
 
 // panelSystemAppsLeg answers the half of the egress story `whisper connect` never could: what
@@ -1107,7 +1110,9 @@ var observedCandidates = func() []string { return nil }
 func panelObservedLeg() panelObserved {
 	var lastErr string
 	for _, path := range observedCandidates() {
-		body, err := os.ReadFile(path)
+		// secfile.ReadFileTrusted: under sudo a candidate can sit in a HOME the user kept, and a root
+		// read there must not follow their link or block on a fifo left at the name.
+		body, err := secfile.ReadFileTrusted(path)
 		if err != nil {
 			if !os.IsNotExist(err) {
 				lastErr = friendly(err)

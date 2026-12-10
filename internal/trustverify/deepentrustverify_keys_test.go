@@ -4,7 +4,7 @@
 package trustverify
 
 // (deepen-trustverify): the DNS-anchored key parsers and the DANE pin
-// extraction edge branches. These records come out of DNS answers an attacker can shape, so
+// extraction edge branches. These records come out of DNS answers anyone on the path can shape, so
 // every skip/reject branch is a security property: a malformed record must be DROPPED (never
 // half-trusted), and only an exact whisper1 p256/ed25519 SPKI record may mint a key.
 

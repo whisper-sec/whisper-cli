@@ -12,6 +12,8 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+
+	"github.com/whisper-sec/whisper-cli/internal/secfile"
 )
 
 // panel_sysproxy_deadman.go is the half of the revert that does not need this process to survive.
@@ -137,9 +139,12 @@ func buildSysProxyDeadManCmd() (*exec.Cmd, io.Closer, error) {
 	cmd.Stdin = nil
 	cmd.Stdout, cmd.Stderr = nil, nil
 	logPath := sysProxyDeadManLogPath()
-	_ = os.MkdirAll(filepath.Dir(logPath), 0o700)
+	// secfile, not the os calls: run as root the log is opened without following a link
+	// planted at its name or in a parent, and is truncated only once it is known to be a
+	// regular file with one name that this run may write.
+	_ = secfile.MkdirAllFor(logPath)
 	var closer io.Closer
-	if log, lerr := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600); lerr == nil {
+	if log, lerr := secfile.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC); lerr == nil {
 		cmd.Stdout, cmd.Stderr = log, log
 		closer = log
 	}

@@ -5,6 +5,7 @@ package client
 
 import (
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -38,15 +39,45 @@ func DefaultAgentFile() string {
 // absent/empty/unreadable. Liberal + fail-soft: a missing agent file is NOT an error - it
 // simply means "no pinned agent", and the caller falls back to the most-recent default.
 // When path is empty, DefaultAgentFile() is used.
+//
+// It is for a caller that only SHOWS the pin. A caller about to act on it (connect, enroll,
+// the pickers that decide whether to save a new pin) uses ReadAgentFileChecked, because an
+// elevated read the guard refused is not "no pin": treating it as one connects as another
+// agent or pins a new one over the file the refusal protected.
 func ReadAgentFile(path string) string {
+	v, _ := ReadAgentFileChecked(path)
+	return v
+}
+
+// ReadAgentFileChecked is ReadAgentFile that reports a refusal. A missing or empty file is
+// still "" and no error. Elevated (root on unix, an elevated token or LocalSystem on
+// Windows), a file that exists but that the guarded read refused (a link or junction on the
+// path, an owner the guard does not trust, a directory others can change) is an error naming
+// the path and the reason, the same rule the key read in ResolveCredential follows. An
+// ordinary user's unreadable file stays fail-soft, as before.
+func ReadAgentFileChecked(path string) (string, error) {
 	if path == "" {
 		path = DefaultAgentFile()
 	}
-	b, err := os.ReadFile(path)
+	b, err := secfile.ReadFileTrusted(path)
 	if err != nil {
-		return ""
+		return "", elevatedRefusal("agent", path, err)
 	}
-	return strings.TrimSpace(string(b))
+	return strings.TrimSpace(string(b)), nil
+}
+
+// elevatedRefusal turns a failed read of one of the identity files into the error an
+// elevated caller must see, or nil when the failure means "absent" (the file is not there,
+// or the process is not elevated and keeps the fail-soft read). The error names the file and
+// the reason and never its content.
+func elevatedRefusal(what, path string, err error) error {
+	if err == nil || errors.Is(err, os.ErrNotExist) || !secfile.Elevated() {
+		return nil
+	}
+	if secfile.ActingAsRoot() {
+		return fmt.Errorf("could not read the %s file %s as root: %w (move the real file into place, or run without sudo)", what, path, err)
+	}
+	return fmt.Errorf("could not read the %s file %s while elevated: %w (move the real file into place, or run without elevation)", what, path, err)
 }
 
 // SaveAgent writes the chosen agent id to an owner-only file in an owner-only directory,
@@ -63,7 +94,7 @@ func SaveAgent(path, agent string) error {
 	agent = strings.TrimSpace(agent)
 	if agent == "" {
 		// No pin to persist: remove any stale file so the most-recent default takes over.
-		if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
+		if err := secfile.Remove(path); err != nil && !os.IsNotExist(err) {
 			return err
 		}
 		return nil
@@ -150,10 +181,20 @@ func ResolveCredential(opts KeyLadderOptions) (Credential, error) {
 		if path == "" {
 			path = DefaultKeyFile()
 		}
-		if b, err := os.ReadFile(path); err == nil {
+		b, err := secfile.ReadFileTrusted(path)
+		if err == nil {
 			if v := strings.TrimSpace(string(b)); v != "" {
 				return Credential{Value: v, Source: SourceFile}, nil
 			}
+		} else if secfile.Elevated() && !errors.Is(err, os.ErrNotExist) {
+			// Acting as root the key file is read without following a link and only as a
+			// regular file with one name; elevated on Windows, through secfile's closed chain
+			// (see secfile.ReadFileTrusted). A refusal is reported, never passed over in silence:
+			// falling through would hide the reason and send the run off without its key.
+			if secfile.ActingAsRoot() {
+				return Credential{}, fmt.Errorf("could not read the key file %s as root: %w (point --key-file at the real file, or run without sudo)", path, err)
+			}
+			return Credential{}, fmt.Errorf("could not read the key file %s while elevated: %w (point --key-file at the real file, or run without elevation)", path, err)
 		}
 	}
 	// 6. interactive prompt (last resort).

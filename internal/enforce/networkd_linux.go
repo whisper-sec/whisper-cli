@@ -27,6 +27,8 @@ import (
 	"unsafe"
 
 	"golang.org/x/sys/unix"
+
+	"github.com/whisper-sec/whisper-cli/internal/sysexec"
 )
 
 // networkd_linux.go is the half of the placed-device check (networkd.go) that reads the host: every
@@ -1749,7 +1751,7 @@ func systemctlShow(unit string, props ...string) (map[string]string, bool) {
 		for _, p := range props {
 			args = append(args, "-p", p)
 		}
-		out, err := exec.CommandContext(ctx, bin, append(args, "--", unit)...).Output()
+		out, err := sysexec.CommandContext(ctx, bin, append(args, "--", unit)...).Output()
 		cancel()
 		if err != nil {
 			return nil, false

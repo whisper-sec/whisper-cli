@@ -81,7 +81,7 @@ func Start(cfg Config, opts Options) (_ *Tunnel, err error) {
 	// about and nothing could have taken it in between. The device is never given a listen_port
 	// by number: whenever it opens its bind, the netstack's own up event or the Up below, it takes
 	// over sockets that are already open. A tunnel that declared nothing is handed no hold and
-	// binds a port the kernel picks, as it always did.
+	// binds a port the kernel picks.
 	var bind conn.Bind = conn.NewDefaultBind()
 	if opts.Listen != nil {
 		bind = opts.Listen

@@ -213,7 +213,7 @@ func bindBirthFor(c *client.Client, args map[string]any, kp *idkey.Keypair) {
 
 // dropUnreadSeed answers a service older than bound births, which refuses key_event_nonce_seed as
 // an argument it does not read: the statement's nonce is still a well-formed one, so the same
-// signed birth goes again without the seed and that service reads it as it always has. Reports
+// signed birth goes again without the seed and that service reads it unchanged. Reports
 // whether there was a seed to drop.
 func dropUnreadSeed(perr error, args map[string]any) bool {
 	pe, ok := client.AsProblem(perr)

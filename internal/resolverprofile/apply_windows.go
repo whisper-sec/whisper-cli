@@ -8,7 +8,6 @@ package resolverprofile
 import (
 	"errors"
 	"fmt"
-	"os"
 	"os/exec"
 	"strings"
 )
@@ -101,24 +100,14 @@ func verifyTail(out string) string {
 	return ""
 }
 
-// realWinRunScript executes a PowerShell script via a private temp file - the
-// DoH template inside is a resolve-only credential, and a file keeps it out
-// of the process command line (visible to every local process).
+// realWinRunScript executes a PowerShell script fed on standard input (see winStdinBootstrap):
+// no file stands between writing the script and running it, so nothing another process can
+// rewrite in that moment is ever executed elevated, and the DoH template inside, a resolve-only
+// credential, stays off the process command line that every local process can read.
 func realWinRunScript(script string) (string, int, error) {
-	f, err := os.CreateTemp("", "whisper-resolver-*.ps1")
-	if err != nil {
-		return "", -1, fmt.Errorf("could not stage the script: %w", err)
-	}
-	path := f.Name()
-	defer os.Remove(path)
-	if _, err := f.WriteString(script); err != nil {
-		f.Close()
-		return "", -1, fmt.Errorf("could not write the script: %w", err)
-	}
-	if err := f.Close(); err != nil {
-		return "", -1, fmt.Errorf("could not write the script: %w", err)
-	}
-	cmd := exec.Command("powershell", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", path)
+	argv := winPowerShellArgv()
+	cmd := exec.Command(argv[0], argv[1:]...)
+	cmd.Stdin = strings.NewReader(script)
 	b, err := cmd.CombinedOutput()
 	out := string(b)
 	var xe *exec.ExitError

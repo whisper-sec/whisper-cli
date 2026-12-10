@@ -9,9 +9,9 @@ import (
 	"testing"
 )
 
-// The seam must be WIRED to the real device, or the escalation is a mechanism that can never run.
+// The seam must be WIRED to the real device, or the rebind is a mechanism that can never run.
 //
-// escalateIfStuck is deliberately testable through a func field, and that same indirection is
+// rebindIfStuck is deliberately testable through a func field, and that same indirection is
 // what would let the whole fix ship as dead code: every test above would still pass with a
 // production path that never assigns rebindUDP, because they all supply their own. This reads the
 // source and requires the assignment to exist.
@@ -33,15 +33,15 @@ func TestTheRebindSeamIsWiredToTheRealDevice(t *testing.T) {
 	}
 }
 
-// The monitor must actually CALL the escalation. A seam that is wired and never invoked fails the
+// The monitor must actually CALL the rebind. A seam that is wired and never invoked fails the
 // same way, and the loop is not reachable from a unit test without a live device.
-func TestTheMonitorCallsTheEscalation(t *testing.T) {
+func TestTheMonitorCallsTheRebind(t *testing.T) {
 	src, err := os.ReadFile("health.go")
 	if err != nil {
 		t.Fatalf("read health.go: %v", err)
 	}
-	if !hasLiveStatement(string(src), "escalateIfStuck(sinceRebind, rebindAfter)") {
-		t.Fatal("the monitor no longer calls escalateIfStuck, so a dead UDP socket is never re-opened")
+	if !hasLiveStatement(string(src), "rebindIfStuck(sinceRebind, rebindAfter)") {
+		t.Fatal("the monitor no longer calls rebindIfStuck, so a dead UDP socket is never re-opened")
 	}
 }
 

@@ -154,9 +154,8 @@ type Tunnel struct {
 	logf        func(format string, args ...any)
 
 	// rebindUDP re-opens the device's UDP sockets. A seam rather than a direct call so the
-	// escalation in the health monitor can be OBSERVED by a test: without it the only proof
-	// that a dead socket is ever re-opened would be reading the code and believing it, and
-	// the defect this exists for was itself invisible for two hours.
+	// rebind in the health monitor can be OBSERVED by a test: without it the only proof
+	// that a dead socket is ever re-opened would be reading the code and believing it.
 	rebindUDP func() error
 
 	// names is what this tunnel settled on for the NAT64 prefix and the in-tunnel resolver

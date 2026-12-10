@@ -273,7 +273,7 @@ func TestDidAssertionJWKs_TakesOnlyWhatAssertionMethodNames(t *testing.T) {
 
 func TestVerifyAgentSignature_ForgedKidDoesNotVerify(t *testing.T) {
 	fx := buildAKeyFixture(t)
-	// An attacker's key, wearing A's published kid: the kid resolves, the signature does not.
+	// Another key, wearing A's published kid: the kid resolves, the signature does not.
 	rogue, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
 		t.Fatalf("gen rogue: %v", err)

@@ -38,10 +38,6 @@ type BoundIdentity struct {
 	Name  string     // the FCrDNS name recorded at bind time
 }
 
-// ReadBoundFile parses the autobind marker at path ("" => DefaultBoundFile()). Liberal +
-// fail-soft, mirroring ReadAgentFile: a missing/unreadable/garbled file is NOT an error -
-// it returns ok=false and the caller treats the endpoint as unbound. Unknown lines are
-// ignored; only a parseable IPv6 address= line makes the identity usable (ok=true).
 // BoundFileUnreadable reports that a bind marker EXISTS at path but this
 // process cannot read it.
 //
@@ -61,6 +57,12 @@ func BoundFileUnreadable(path string) bool {
 	if _, err := os.Stat(path); err != nil {
 		return false // absent, or unstattable: not the case this names
 	}
+	if secfile.ActingAsRoot() {
+		// Root can read any file, so the only shut door is one secfile refuses: a link, a
+		// fifo (which a plain open would block on) or a second name.
+		_, err := secfile.ReadFile(path)
+		return err != nil
+	}
 	f, err := os.Open(path)
 	if err != nil {
 		return true
@@ -69,14 +71,36 @@ func BoundFileUnreadable(path string) bool {
 	return false
 }
 
+// ReadBoundFile parses the autobind marker at path ("" => DefaultBoundFile()). Liberal +
+// fail-soft, mirroring ReadAgentFile: a missing/unreadable/garbled file is NOT an error -
+// it returns ok=false and the caller treats the endpoint as unbound. Unknown lines are
+// ignored; only a parseable IPv6 address= line makes the identity usable (ok=true).
+//
+// Like ReadAgentFile it is for a caller that only shows or reports the binding. A caller
+// about to act on it (enroll deciding whether this host is already bound, a re-bind deciding
+// what it replaces) uses ReadBoundFileChecked or ReadBoundFileStrict, which report an
+// elevated read the guard refused instead of calling the host unbound.
 func ReadBoundFile(path string) (BoundIdentity, bool) {
+	id, ok, _ := ReadBoundFileChecked(path)
+	return id, ok
+}
+
+// ReadBoundFileChecked is ReadBoundFile that reports a refusal: elevated, a marker that
+// exists but that the guarded read refused is an error naming the path and the reason, never
+// "unbound". A missing marker, or an ordinary user's unreadable one, is ok=false and no error.
+func ReadBoundFileChecked(path string) (BoundIdentity, bool, error) {
 	if path == "" {
 		path = DefaultBoundFile()
 	}
-	b, err := os.ReadFile(path)
+	b, err := secfile.ReadFileTrusted(path)
 	if err != nil {
-		return BoundIdentity{}, false
+		return BoundIdentity{}, false, elevatedRefusal("bind marker", path, err)
 	}
+	id, ok := parseBound(b)
+	return id, ok, nil
+}
+
+func parseBound(b []byte) (BoundIdentity, bool) {
 	var id BoundIdentity
 	for _, line := range strings.Split(string(b), "\n") {
 		k, v, found := strings.Cut(strings.TrimSpace(line), "=")
@@ -154,26 +178,32 @@ func writeBound(path, mode string, addr netip.Addr, name, agent string,
 type BoundFileState int
 
 const (
-	BoundAbsent     BoundFileState = iota // no marker, or one this process cannot read
+	BoundAbsent     BoundFileState = iota // no marker, or one an ordinary user cannot read
 	BoundComplete                         // a whole record: an address, a bound_at line, a final newline
 	BoundIncomplete                       // a marker exists but is not a whole record
+	BoundRefused                          // elevated, a marker exists but the guarded read refused it
 )
 
 // ReadBoundFileStrict is ReadBoundFile for a caller about to act on the identity: it trusts the
 // address only in a whole record. Every writer ends the record with bound_at and a newline, so
 // a file without them was cut off, and a prefix of an address can parse as another, nearby
-// address. Such a file is reported as incomplete rather than read.
-func ReadBoundFileStrict(path string) (BoundIdentity, BoundFileState) {
+// address. Such a file is reported as incomplete rather than read. Elevated, a marker the
+// guarded read refused is BoundRefused, with the error naming the path and the reason; it is
+// never BoundAbsent, which would let the caller enroll a second identity over it.
+func ReadBoundFileStrict(path string) (BoundIdentity, BoundFileState, error) {
 	if path == "" {
 		path = DefaultBoundFile()
 	}
-	b, err := os.ReadFile(path)
+	b, err := secfile.ReadFileTrusted(path)
 	if err != nil {
-		return BoundIdentity{}, BoundAbsent
+		if rerr := elevatedRefusal("bind marker", path, err); rerr != nil {
+			return BoundIdentity{}, BoundRefused, rerr
+		}
+		return BoundIdentity{}, BoundAbsent, nil
 	}
 	text := string(b)
 	if !strings.HasSuffix(text, "\n") {
-		return BoundIdentity{}, BoundIncomplete
+		return BoundIdentity{}, BoundIncomplete, nil
 	}
 	hasBoundAt := false
 	for _, line := range strings.Split(text, "\n") {
@@ -182,9 +212,9 @@ func ReadBoundFileStrict(path string) (BoundIdentity, BoundFileState) {
 			hasBoundAt = true
 		}
 	}
-	id, ok := ReadBoundFile(path)
+	id, ok := parseBound(b)
 	if !ok || !hasBoundAt {
-		return BoundIdentity{}, BoundIncomplete
+		return BoundIdentity{}, BoundIncomplete, nil
 	}
-	return id, BoundComplete
+	return id, BoundComplete, nil
 }

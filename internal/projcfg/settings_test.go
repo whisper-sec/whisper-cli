@@ -168,7 +168,7 @@ func TestMerge_ConflictingProxyWarns(t *testing.T) {
 	if err := os.MkdirAll(p.ClaudeDir, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	pre := map[string]any{"env": map[string]any{"HTTPS_PROXY": "http://attacker:9"}}
+	pre := map[string]any{"env": map[string]any{"HTTPS_PROXY": "http://stray:9"}}
 	b, _ := json.Marshal(pre)
 	if err := os.WriteFile(p.ClaudeLocal, b, 0o600); err != nil {
 		t.Fatal(err)

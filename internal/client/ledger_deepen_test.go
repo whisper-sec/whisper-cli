@@ -299,9 +299,9 @@ func TestDeepenClientVerifySignatureNegatives(t *testing.T) {
 	}
 }
 
-// ---- VerifyInclusion: proof-shape attacks --------------------------------------------
+// ---- VerifyInclusion: malformed proof shapes --------------------------------------------
 
-func TestDeepenClientVerifyInclusionRejectsShapeAttacks(t *testing.T) {
+func TestDeepenClientVerifyInclusionRejectsMalformedShapes(t *testing.T) {
 	leaves, _, _, _, _ := deepenclient_signedTree(t, "o", 4)
 	root := mth(leaves)
 	goodPath := inclusionPath(0, leaves)

@@ -80,7 +80,7 @@ func TestGaugeGradClampAndFill(t *testing.T) {
 	}
 }
 
-// TestGaugeGradColorByLoad asserts the filled colour escalates with the fill fraction
+// TestGaugeGradColorByLoad asserts the filled colour rises with the fill fraction
 // (green→amber→red): the high-load gauge must carry the hi colour escape.
 func TestGaugeGradColorByLoad(t *testing.T) {
 	lipgloss.SetColorProfile(termenv.TrueColor)

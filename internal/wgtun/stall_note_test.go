@@ -18,7 +18,7 @@ func TestStallTrackerSaysNothingBeforeTheThreshold(t *testing.T) {
 	var s stallTracker
 	for i := 1; i < stallNoteAfter; i++ {
 		if note, ok := s.attemptFailed(); ok {
-			t.Fatalf("attempt %d escalated before the threshold: %q", i, note)
+			t.Fatalf("attempt %d stepped up before the threshold: %q", i, note)
 		}
 	}
 }

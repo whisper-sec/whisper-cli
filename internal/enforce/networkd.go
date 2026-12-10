@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	slashpath "path"
@@ -191,8 +192,7 @@ func readUnderPortable(root, path string) ([]byte, fs.FileInfo, error) {
 			if fi.Size() > maxConfFile {
 				return nil, fi, fmt.Errorf("%s is larger than %d bytes", path, maxConfFile)
 			}
-			b, err := os.ReadFile(filepath.Join(root, p))
-			return b, fi, err
+			return readLooked(filepath.Join(root, p), path, fi)
 		}
 		if hops >= 32 {
 			return nil, nil, nil // ELOOP, which networkd cannot open either
@@ -207,6 +207,46 @@ func readUnderPortable(root, path string) ([]byte, fs.FileInfo, error) {
 			p = slashpath.Join(slashpath.Dir(p), t)
 		}
 	}
+}
+
+// portableOpenHook, when a test sets it, runs between the look at a file and its open; production
+// never sets it.
+var portableOpenHook func(name string)
+
+// readLooked reads name, which a moment ago was the regular file fi, and only if it still is: the
+// open never waits (O_NONBLOCK, so a FIFO swapped in is opened and then refused rather than
+// blocking), the open file must be the very file that was looked at, and the read is bounded, as
+// the openat2 reader's is.
+func readLooked(name, shown string, fi fs.FileInfo) ([]byte, fs.FileInfo, error) {
+	if portableOpenHook != nil {
+		portableOpenHook(name)
+	}
+	f, err := os.OpenFile(name, os.O_RDONLY|openNonblock, 0)
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.ENOTDIR) {
+			return nil, nil, nil
+		}
+		return nil, nil, err
+	}
+	defer f.Close()
+	got, err := f.Stat()
+	if err != nil {
+		return nil, nil, err
+	}
+	if !got.Mode().IsRegular() {
+		return nil, got, nil
+	}
+	if !os.SameFile(fi, got) {
+		return nil, nil, fmt.Errorf("%s changed while it was being read", shown)
+	}
+	b, err := io.ReadAll(io.LimitReader(f, maxConfFile+1))
+	if err != nil {
+		return nil, nil, err
+	}
+	if len(b) > maxConfFile {
+		return nil, got, fmt.Errorf("%s is larger than %d bytes", shown, maxConfFile)
+	}
+	return b, got, nil
 }
 
 func listUnderPortable(root, path string) ([]string, []fs.FileInfo, error) {

@@ -442,7 +442,7 @@ func TestT2Resolver_OSOverridePrintsOtherOS(t *testing.T) {
 	if err != nil {
 		t.Fatalf("--print --os macos errored: %v", err)
 	}
-	if !strings.Contains(stdout, "open whisper-dns.mobileconfig") {
+	if !strings.Contains(stdout, `open "$stage/whisper-dns.mobileconfig"`) {
 		t.Fatalf("--os macos must render the darwin staging plan:\n%s", stdout)
 	}
 }

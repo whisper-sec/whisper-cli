@@ -171,17 +171,17 @@ func TestASymlinkInPlaceOfTheLockIsRefusedNotFollowed(t *testing.T) {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	victim := filepath.Join(t.TempDir(), "victim")
-	if err := os.WriteFile(victim, []byte("keep\n"), 0o644); err != nil {
+	outside := filepath.Join(t.TempDir(), "outside-file")
+	if err := os.WriteFile(outside, []byte("keep\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Symlink(victim, filepath.Join(dir, lockName(lockAgent))); err != nil {
+	if err := os.Symlink(outside, filepath.Join(dir, lockName(lockAgent))); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := LockExclusive(lockAgent); err == nil {
 		t.Fatal("a symlinked lock file must be refused")
 	}
-	if b, _ := os.ReadFile(victim); string(b) != "keep\n" {
+	if b, _ := os.ReadFile(outside); string(b) != "keep\n" {
 		t.Fatalf("the symlink target was written: %q", b)
 	}
 }
@@ -351,7 +351,7 @@ func TestAHolderIsWrittenToTheCheckedDirectoryNotOneSwappedIn(t *testing.T) {
 	}
 }
 
-// A parent that others can write could swap the lock directory itself, so it is refused.
+// A parent that others can write can replace the lock directory itself, so it is refused.
 func TestAParentOthersCanWriteIsNotTrusted(t *testing.T) {
 	dir := useTempLockDir(t)
 	if err := os.MkdirAll(dir, 0o755); err != nil {

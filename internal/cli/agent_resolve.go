@@ -49,15 +49,20 @@ import (
 // --agent flag. Provenance is what gates the stale-file refusal: an explicit
 // flag that does not resolve stays a hard, clear error (never a silent connect
 // to some other agent), and a stale file is refused with the account's agents
-// named.
-func resolveAgentSelectorSource(flagAgent, agentFile string) (sel string, fromFile bool) {
+// named. Elevated, a saved agent the guarded read refused is an error naming the file and
+// the reason, never "no saved agent", which would connect as a new agent.
+func resolveAgentSelectorSource(flagAgent, agentFile string) (sel string, fromFile bool, err error) {
 	if v := strings.TrimSpace(flagAgent); v != "" {
-		return v, false
+		return v, false, nil
 	}
-	if v := client.ReadAgentFile(agentFile); v != "" {
-		return v, true
+	v, rerr := client.ReadAgentFileChecked(agentFile)
+	if rerr != nil {
+		return "", false, rerr
 	}
-	return "", false
+	if v != "" {
+		return v, true, nil
+	}
+	return "", false, nil
 }
 
 // resolveAgentArg turns a raw selector into what op:connect understands - a

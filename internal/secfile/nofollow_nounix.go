@@ -20,10 +20,10 @@ import (
 // elevated account's own profile, there is no SUDO_UID to hand a file back to (ReownForSudo is a
 // no-op), and secfile's private files get an explicit protected DACL rather than mode bits.
 // js/wasm and wasip1 have no users at all (os.Geteuid is -1 there). So privileged is false and
-// the no-follow paths below are never reached; they exist so the shared code compiles. Elevated
-// writes through reparse points under %ProgramData% are a different question with a different
-// mechanism (opening with FILE_FLAG_OPEN_REPARSE_POINT and setting the DACL on the handle),
-// tracked separately rather than half-done here.
+// the no-follow paths below are never reached; they exist so the shared code compiles. An elevated
+// Windows process has its own guard with a different mechanism (opening with
+// FILE_FLAG_OPEN_REPARSE_POINT, reading the handle's final path back, and owning and locking the
+// directories it writes in under %ProgramData%), in machine_windows.go.
 
 var privileged = func() bool { return false }
 
@@ -45,3 +45,6 @@ func keepOwner(string, os.FileInfo) {}
 
 // reownNoFollow has nothing to do here, where no file changes hands.
 func reownNoFollow(string) {}
+
+func openReadNoFollow(string) (*os.File, error)      { return nil, errNoFollowUnreachable }
+func removeIfSameNoFollow(string, os.FileInfo) error { return errNoFollowUnreachable }

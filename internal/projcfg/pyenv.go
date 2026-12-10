@@ -8,6 +8,8 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+
+	"github.com/whisper-sec/whisper-cli/internal/secfile"
 )
 
 // pyenv.go writes the ONE wholly-Whisper-owned dotenv file that `whisper init python` emits:
@@ -38,7 +40,7 @@ type PyEnvResult struct {
 func WriteProxyEnv(p Paths, port int) (PyEnvResult, error) {
 	var res PyEnvResult
 
-	if err := os.MkdirAll(p.WhisperDir, 0o700); err != nil {
+	if err := mkdirProject(p.WhisperDir, 0o700); err != nil {
 		return res, fmt.Errorf("could not create %s: %w", p.WhisperDir, err)
 	}
 
@@ -62,7 +64,9 @@ func WriteProxyEnv(p Paths, port int) (PyEnvResult, error) {
 	// Best-effort - a failure here is never fatal (gitignore hygiene is a courtesy).
 	selfIgnore := filepath.Join(p.WhisperDir, ".gitignore")
 	if fi, err := os.Lstat(selfIgnore); os.IsNotExist(err) {
-		_ = os.WriteFile(selfIgnore, []byte("# whisper - keep machine-local agent state out of VCS\n*\n"), 0o600)
+		// The same temp file and rename as every other write here, never a plain create: a
+		// link planted at this name after the Lstat is replaced, not written through.
+		_ = writeFileAtomic(selfIgnore, []byte("# whisper - keep machine-local agent state out of VCS\n*\n"), 0o600)
 	} else if err == nil && fi.Mode()&os.ModeSymlink != 0 {
 		// A symlinked .whisper/.gitignore could redirect the write outside the namespace - skip it
 		// (best-effort hygiene file; never fatal).
@@ -112,6 +116,19 @@ func proxyEnvContent(port int) []byte {
 // os.Rename, so a crash mid-write can never leave a truncated/empty file and the rename replaces
 // the target name atomically (on the same volume). The temp file carries the final perms.
 func writeFileAtomic(path string, data []byte, perm os.FileMode) error {
+	if secfile.ActingAsRoot() {
+		// The Lstat checks every caller makes first are the clear error, not the guard: run as
+		// root, .whisper (or a leaf) may become a link after them, and a path based temp file
+		// and rename would follow it. secfile walks fd-relative without following a
+		// link at any level, creates the temp file and renames it through the verified
+		// directory, and KeepOwner hands a file the user owned back to them.
+		before, _ := os.Lstat(path)
+		if err := secfile.WriteFileAtomicMode(path, data, perm); err != nil {
+			return fmt.Errorf("could not write %s: %w", path, err)
+		}
+		secfile.KeepOwner(path, before)
+		return nil
+	}
 	dir := filepath.Dir(path)
 	tmp, err := os.CreateTemp(dir, "."+filepath.Base(path)+".tmp*")
 	if err != nil {
@@ -138,7 +155,7 @@ func writeFileAtomic(path string, data []byte, perm os.FileMode) error {
 	return nil
 }
 
-// refuseSymlink returns a clear error if path exists and is a symlink - so an attacker-planted
+// refuseSymlink returns a clear error if path exists and is a symlink - so a symlinked
 // `.whisper/proxy.env -> ../.env` can never turn our "namespaced" write into a clobber of a
 // user file. A non-existent path (or a regular file) is fine.
 func refuseSymlink(path string) error {
@@ -150,4 +167,27 @@ func refuseSymlink(path string) error {
 		return fmt.Errorf("%s is a symlink - refusing to write through it (remove it and re-run)", path)
 	}
 	return nil
+}
+
+// mkdirProject is os.MkdirAll for a directory in the user's project. Run as root it goes through
+// secfile, which creates each missing component without following a link a user could have
+// planted above it; for the user themselves it is the plain call.
+func mkdirProject(dir string, perm os.FileMode) error {
+	if secfile.ActingAsRoot() {
+		return secfile.MkdirAll(dir)
+	}
+	return os.MkdirAll(dir, perm)
+}
+
+// EnsureProjectDir creates dir (a directory inside the project at root, such as .cursor) with
+// perm, refusing a dir that is a link or resolves outside the project, both before it is created
+// and after. Running as root the creation itself never follows a link either.
+func EnsureProjectDir(dir, root string, perm os.FileMode) error {
+	if err := refuseUnsafeDir(dir, root); err != nil {
+		return err
+	}
+	if err := mkdirProject(dir, perm); err != nil {
+		return fmt.Errorf("could not create %s: %w", dir, err)
+	}
+	return refuseUnsafeDir(dir, root)
 }

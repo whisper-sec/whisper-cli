@@ -13,6 +13,8 @@ import (
 	"sort"
 	"strings"
 	"time"
+
+	"github.com/whisper-sec/whisper-cli/internal/secfile"
 )
 
 // migrateplan.go is the plan file: the artifact that stands between reading their tailnet
@@ -335,6 +337,15 @@ func SavePlan(path string, p *Plan) error {
 		return fmt.Errorf("serialising the plan: %w", err)
 	}
 	b = append(b, '\n')
+	if secfile.ActingAsRoot() {
+		// Nothing here needs root, but a sudo run in a directory another user controls must not
+		// follow a link they planted at the plan's name or above it: secfile walks without
+		// following one, creates the temp file and renames it through the verified directory.
+		if err := secfile.WriteFileAtomicMode(path, b, 0o600); err != nil {
+			return fmt.Errorf("writing the plan at %s: %w", path, err)
+		}
+		return nil
+	}
 	dir := filepath.Dir(path)
 	tmp, err := os.CreateTemp(dir, ".whalenet-plan-*")
 	if err != nil {
@@ -365,7 +376,7 @@ func SavePlan(path string, p *Plan) error {
 
 // LoadPlan reads a plan and refuses one it cannot fully understand.
 func LoadPlan(path string) (*Plan, error) {
-	b, err := os.ReadFile(path)
+	b, err := readOperatorFile(path)
 	if err != nil {
 		if os.IsNotExist(err) {
 			return nil, fmt.Errorf("no plan at %s: run `whisper whale migrate plan --tailnet <name> -o %s` first",
@@ -404,4 +415,14 @@ func sortedKeys[V any](m map[string]V) []string {
 	}
 	sort.Strings(out)
 	return out
+}
+
+// readOperatorFile reads a file the operator named. Running as root (a sudo run in a directory
+// another user controls) it follows no link at any level and never blocks on a fifo at the name;
+// an ordinary user keeps os.ReadFile.
+func readOperatorFile(path string) ([]byte, error) {
+	if secfile.ActingAsRoot() {
+		return secfile.ReadFile(path)
+	}
+	return os.ReadFile(path)
 }

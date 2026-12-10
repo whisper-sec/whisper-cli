@@ -562,8 +562,7 @@ func initBackbone(opts initOptions) (projcfg.Paths, projcfg.Config, error) {
 	existing, _ := projcfg.Load(p)
 	if existing != nil && opts.force {
 		// --force: drop the old config so the agent selection below starts clean.
-		_ = os.Remove(p.ConfigFile)
-		_ = os.Remove(projectAgentFile)
+		dropProjectSetup(p.ConfigFile, projectAgentFile)
 		existing = nil
 	}
 
@@ -893,4 +892,12 @@ func printInitEnvToolSummary(p projcfg.Paths, cfg projcfg.Config, pres projcfg.P
 
 	// Verify-after: give the user a one-liner to confirm egress really works.
 	fmt.Fprintf(w, "\nverify your egress:\n  whisper run curl -s https://api64.ipify.org\n  → should print %s\n", cfg.Agent)
+}
+
+// dropProjectSetup removes a project's config and agent file for `init --force`. As root the
+// project is a tree its owner controls, and the namespace check before it is a look, not a hold:
+// removeRootSafe walks without following a link they swap in after it.
+func dropProjectSetup(configFile, agentFile string) {
+	_ = removeRootSafe(configFile)
+	_ = removeRootSafe(agentFile)
 }

@@ -15,7 +15,8 @@
 #
 # Mirrors install.sh: get the right whisper.exe onto disk (sha256-VERIFIED, atomic,
 # and PGP-checked against the pinned AS219419 release key when gpg is present; "the
-# PGP layer" below says what each level proves), put it on the USER PATH (no admin), then run
+# PGP layer" below says what each level proves), put it on the USER PATH (no admin; elevated,
+# the machine Path), then run
 # `whisper` (the guided flow owns the rest). On ANY failure it prints ONE friendly
 # sentence - never a PowerShell stack trace. Requires nothing but PowerShell 5+.
 #
@@ -141,14 +142,65 @@ function Import-WhisperPinnedKey {
     return $null
 }
 
+# Find-WhisperGpg: the gpg this run may execute, or $null with the reason in
+# $script:WhisperGpgWhy.
+#
+# Unelevated, gpg comes from PATH: the process runs as the user, so a gpg on the user's own PATH
+# runs with nothing the user did not already have.
+#
+# Elevated it never comes from PATH, because every user Path carries
+# %LOCALAPPDATA%\Microsoft\WindowsApps, which the unelevated half of the account can write.
+# Only the fixed install places of GnuPG/Gpg4win and of Git for
+# Windows are looked at, under the Program Files known folders (read from the system, not from
+# the environment the user can set), and one is used only when gpg.exe and every directory above
+# it are owned by SYSTEM, Administrators or TrustedInstaller and its own directory lets nobody
+# else add a file to it (gpg loads its DLLs from there). $Candidates is for the tests.
+function Find-WhisperGpg {
+    param([switch]$Elevated, [string[]]$Candidates)
+    $script:WhisperGpgWhy = 'gpg is not installed'
+    if (-not $Elevated) {
+        $cmd = Get-Command gpg -ErrorAction SilentlyContinue
+        if ($cmd) { return $cmd.Source }
+        return $null
+    }
+    if (-not $Candidates) {
+        $Candidates = @()
+        foreach ($pf in @([Environment]::GetFolderPath('ProgramFiles'), [Environment]::GetFolderPath('ProgramFilesX86')) | Where-Object { $_ } | Select-Object -Unique) {
+            $Candidates += @((Join-Path $pf 'GnuPG\bin\gpg.exe'), (Join-Path $pf 'Gpg4win\bin\gpg.exe'), (Join-Path $pf 'Git\usr\bin\gpg.exe'))
+        }
+    }
+    $seen = @()
+    foreach ($c in $Candidates) {
+        if (-not (Test-Path -LiteralPath $c -PathType Leaf)) { continue }
+        $dir = Split-Path -Parent $c
+        $why = $null
+        if (-not (Test-WhisperMachineOwnedPath $dir)) { $why = "a directory above it is not owned by SYSTEM or Administrators, or is a link" }
+        if (-not $why) { $why = Test-WhisperDirLocked $dir }
+        if (-not $why) { $why = Get-WhisperEntryVerdict $c }
+        if (-not $why) { return $c }
+        $seen += "$c $why"
+    }
+    if ($seen) {
+        $script:WhisperGpgWhy = 'no gpg an administrator can trust was found (' + ($seen -join '; ') + ')'
+    } else {
+        $script:WhisperGpgWhy = 'gpg is not installed where an elevated run may use it (Program Files\GnuPG, Gpg4win or Git)'
+    }
+    return $null
+}
+
 # Invoke-WhisperPgpCheck: the PGP layer for one downloaded file. Returns normally when the
 # signature verified or could not be checked (one line says which); throws when a signature that
 # could be checked is not the one good signature we expect.
+#
+# The keyrings live in a fresh directory under $HomeRoot, removed afterwards. Unelevated that is
+# the user's TEMP. Elevated it is the protected install directory, and the keyring directory is
+# made there with an Administrators owner and a protected DACL, so an elevated gpg reads no
+# gpg.conf from the user's own TEMP.
 function Invoke-WhisperPgpCheck {
-    param([string]$File, [string]$Url, [string]$Fpr, [string]$KeyUrl, [string]$KeyFallback)
-    $gpg = Get-Command gpg -ErrorAction SilentlyContinue
-    if (-not $gpg) {
-        Say 'verified the sha256 checksum only: gpg is not installed, so the PGP signature was not checked'
+    param([string]$File, [string]$Url, [string]$Fpr, [string]$KeyUrl, [string]$KeyFallback, [switch]$Elevated, [string]$HomeRoot)
+    $gpgExe = Find-WhisperGpg -Elevated:$Elevated
+    if (-not $gpgExe) {
+        Say "verified the sha256 checksum only: $($script:WhisperGpgWhy), so the PGP signature was not checked"
         return
     }
     $asc = "$File.asc"
@@ -157,20 +209,22 @@ function Invoke-WhisperPgpCheck {
         Say 'verified the sha256 checksum only: the PGP signature could not be fetched, so it was not checked'
         return
     }
-    $root = Join-Path ([System.IO.Path]::GetTempPath()) ("whisper-gpg-" + [System.Guid]::NewGuid().ToString('N'))
+    if (-not $HomeRoot) { $HomeRoot = [System.IO.Path]::GetTempPath() }
+    $root = Join-Path $HomeRoot ("whisper-gpg-" + [System.Guid]::NewGuid().ToString('N'))
     try {
+        if ($Elevated) { New-WhisperMachineDir -Path $root -Root $root }
         $gpgHome = Join-Path $root 'primary'
-        $why = Import-WhisperPinnedKey -Gpg $gpg.Source -GnupgHome $gpgHome -Url $KeyUrl -Fpr $Fpr
+        $why = Import-WhisperPinnedKey -Gpg $gpgExe -GnupgHome $gpgHome -Url $KeyUrl -Fpr $Fpr
         if ($why -and $KeyFallback) {
             $gpgHome = Join-Path $root 'fallback'
-            $why2 = Import-WhisperPinnedKey -Gpg $gpg.Source -GnupgHome $gpgHome -Url $KeyFallback -Fpr $Fpr
+            $why2 = Import-WhisperPinnedKey -Gpg $gpgExe -GnupgHome $gpgHome -Url $KeyFallback -Fpr $Fpr
             if ($why2) { $why = "$why; $why2" } else { $why = $null }
         }
         if ($why) {
             Say "verified the sha256 checksum only: $why, so the PGP signature was not checked"
             return
         }
-        $status = Invoke-WhisperGpg -Gpg $gpg.Source -GnupgHome $gpgHome -GpgArgs @('--batch', '--status-fd', '1', '--verify', $asc, $File)
+        $status = Invoke-WhisperGpg -Gpg $gpgExe -GnupgHome $gpgHome -GpgArgs @('--batch', '--status-fd', '1', '--verify', $asc, $File)
         $why = Test-WhisperPgpStatus -Lines $status -ExitCode $script:WhisperGpgExit -Fpr $Fpr
         if ($why) {
             Remove-Item -Force $File -ErrorAction SilentlyContinue
@@ -194,10 +248,15 @@ function Invoke-WhisperPgpCheck {
 # trailing ';' after our entry, which is what lets uninstall.ps1 restore it exactly.
 # Returns 'added', 'present', 'foreign' (the value is not text, so we leave it alone) or
 # 'unsupported' (not Windows). $SubKey is under HKCU; the tests point it at a scratch key.
+# -Machine writes the machine Path under HKLM instead, the same way: an elevated install puts
+# %ProgramFiles%\Whisper there, ahead of every user Path, and leaves the user Path of whoever
+# runs it (SYSTEM, under an RMM) alone.
 function Add-WhisperUserPath {
-    param([string]$Dir, [string]$SubKey = 'Environment')
+    param([string]$Dir, [string]$SubKey, [switch]$Machine)
     if ([Environment]::OSVersion.Platform -ne [PlatformID]::Win32NT) { return 'unsupported' }
-    $key = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey($SubKey)
+    if (-not $SubKey) { $SubKey = if ($Machine) { 'SYSTEM\CurrentControlSet\Control\Session Manager\Environment' } else { 'Environment' } }
+    $hive = if ($Machine) { [Microsoft.Win32.Registry]::LocalMachine } else { [Microsoft.Win32.Registry]::CurrentUser }
+    $key = $hive.CreateSubKey($SubKey)
     try {
         $kind = [Microsoft.Win32.RegistryValueKind]::ExpandString
         $raw  = ''
@@ -220,8 +279,309 @@ function Add-WhisperUserPath {
     }
 }
 
+# Get-WhisperUserCopy: the per-user whisper an elevated install would leave behind: the binary in
+# $Dir (%LOCALAPPDATA%\Whisper\bin) when it is there, else $Dir itself when the user Path still
+# names it, else $null. It only looks; nothing in the profile is touched.
+function Get-WhisperUserCopy {
+    param([string]$Dir, [string]$SubKey = 'Environment')
+    if (-not $Dir) { return $null }
+    $exe = Join-Path $Dir 'whisper.exe'
+    if (Test-Path -LiteralPath $exe -PathType Leaf) { return $exe }
+    if ([Environment]::OSVersion.Platform -ne [PlatformID]::Win32NT) { return $null }
+    $key = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey($SubKey)
+    if (-not $key) { return $null }
+    try {
+        if (-not ($key.GetValueNames() -contains 'Path')) { return $null }
+        $raw = [string]$key.GetValue('Path', '', [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+        $want = $Dir.TrimEnd('\')
+        foreach ($p in ($raw -split ';')) {
+            if ($p -ne '' -and ($p.TrimEnd('\') -ieq $want -or [Environment]::ExpandEnvironmentVariables($p).TrimEnd('\') -ieq $want)) { return $Dir }
+        }
+        return $null
+    } finally { $key.Close() }
+}
+
+# Save-WhisperKey: hand $Key to `whisper login -`, which reads the key from stdin, so it never
+# sits on a command line, where process-creation auditing (event 4688), Sysmon and EDR tools
+# record it. Returns $null when the CLI saved it, otherwise the CLI's own last line, so the one
+# line we print says why.
+function Save-WhisperKey([string]$Exe, [string]$Key) {
+    $ErrorActionPreference = 'Continue'
+    try {
+        $out = @($Key | & $Exe login - 2>&1 | ForEach-Object { ([string]$_).Trim() } | Where-Object { $_ })
+        if ($LASTEXITCODE -eq 0) { return $null }
+        $line = if ($out.Count) { [string]$out[$out.Count - 1] } else { "whisper login exited $LASTEXITCODE" }
+        return ($line -replace '^whisper:\s*', '')
+    } catch {
+        return [string]$_.Exception.Message
+    }
+}
+
+# >>> protected-dir
+# AN ELEVATED SESSION NEVER FOLLOWS A PATH ANOTHER ACCOUNT CONTROLS. Elevated, this script can
+# write where its user cannot, but the same user's unelevated processes still own its profile
+# (%LOCALAPPDATA%, %USERPROFILE%), and any user can create a directory under %ProgramData% first
+# and own it. An elevated write, delete or exec does not pass through a junction or symlink on
+# such a path. So an elevated run only writes, deletes and runs in
+# directories owned by SYSTEM, Administrators or TrustedInstaller, with no reparse point on the
+# way, and makes its own with a protected DACL. Anything else it leaves alone and says so.
+#
+# The owner rule is strict: SYSTEM, Administrators or TrustedInstaller, never the running
+# account, because on a UAC client the same user SID also runs unelevated, and an owner can
+# always rewrite a DACL. What an elevated run makes is therefore owned by Administrators
+# outright (Set-WhisperOwnerAdmins), whatever owner the token would have given it.
+#
+# A file owned by the running account (which an earlier run or the CLI may have made) is
+# re-owned to Administrators and kept, not set aside, but only inside a directory that was
+# ALREADY locked when this run found it: owned by SYSTEM, Administrators or TrustedInstaller,
+# with a DACL that lets nobody else create, change or delete anything in it (Test-WhisperDirLocked,
+# the same "already locked" test the CLI's own guard uses). Nobody but an administrator could
+# have put a file there, so its owner is an artefact of the token. A link, or a file
+# with a second name, is never adopted. A directory that was open to others until this run, or
+# is owned by any other account (the running one included), proves nothing about what is inside
+# it: such a directory is set aside and made again, and in a directory that was open, an entry
+# owned outside the three trusted accounts is set aside too, the running account's included.
+
+function Test-WhisperElevated {
+    if ([Environment]::OSVersion.Platform -ne [PlatformID]::Win32NT) { return $false }
+    $p = New-Object Security.Principal.WindowsPrincipal([Security.Principal.WindowsIdentity]::GetCurrent())
+    return $p.IsInRole([Security.Principal.WindowsBuiltinRole]::Administrator)
+}
+
+# Test-WhisperTrustedSid: SYSTEM, Administrators or TrustedInstaller, the accounts an elevated
+# writer may share a directory with.
+function Test-WhisperTrustedSid([Security.Principal.SecurityIdentifier]$Sid) {
+    if (-not $Sid) { return $false }
+    return ($Sid.IsWellKnown([Security.Principal.WellKnownSidType]::LocalSystemSid) -or
+            $Sid.IsWellKnown([Security.Principal.WellKnownSidType]::BuiltinAdministratorsSid) -or
+            $Sid.Value -eq 'S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464')
+}
+
+# Test-WhisperEntry: is there an entry at $Path at all? Unlike Test-Path, true for a link whose
+# target is gone, which is still a name somebody put there.
+function Test-WhisperEntry([string]$Path) {
+    try { $null = [IO.File]::GetAttributes($Path); return $true } catch { return $false }
+}
+
+# Use-WhisperAclApi: on pwsh 7 the ACL calls below live in an assembly that is not always loaded
+# yet; on Windows PowerShell 5.1 they are methods of the .NET Framework types and this is a no-op.
+function Use-WhisperAclApi {
+    if (-not ('System.IO.FileSystemAclExtensions' -as [type])) {
+        try { Add-Type -AssemblyName System.IO.FileSystem.AccessControl -ErrorAction Stop } catch { }
+    }
+}
+
+# Set-WhisperDirDacl: give an existing directory the protected DACL, and nothing else (owner and
+# group are left as they are). Windows PowerShell 5.1 and pwsh 7 reach the same call by
+# different names.
+function Set-WhisperDirDacl([string]$Path, [string]$Sddl) {
+    Use-WhisperAclApi
+    $di = New-Object IO.DirectoryInfo $Path
+    $sec = Get-Acl -LiteralPath $Path
+    $sec.SetSecurityDescriptorSddlForm($Sddl, [Security.AccessControl.AccessControlSections]::Access)
+    if ('System.IO.FileSystemAclExtensions' -as [type]) { [System.IO.FileSystemAclExtensions]::SetAccessControl($di, $sec) } else { $di.SetAccessControl($sec) }
+}
+
+# Get-WhisperEntryVerdict: $null when the entry at $Path is a real file or directory a trusted
+# account owns, otherwise why not. A reparse point (symlink, junction, mount point) is judged
+# by its attributes alone and never opened through.
+function Get-WhisperEntryVerdict([string]$Path) {
+    $attr = [IO.File]::GetAttributes($Path)
+    if ($attr -band [IO.FileAttributes]::ReparsePoint) { return 'is a symlink or junction' }
+    $owner = (Get-Acl -LiteralPath $Path).GetOwner([Security.Principal.SecurityIdentifier])
+    if (-not (Test-WhisperTrustedSid $owner)) {
+        $name = try { $owner.Translate([Security.Principal.NTAccount]).Value } catch { [string]$owner }
+        return "is owned by $name, not by SYSTEM or Administrators"
+    }
+    return $null
+}
+
+# Set-WhisperOwnerAdmins: make Administrators the owner of the file or directory at $Path, and
+# change nothing else. A fresh security object carries only the owner, so only the owner is
+# written. An elevated token holds Administrators as a group it may assign as owner.
+function Set-WhisperOwnerAdmins([string]$Path) {
+    Use-WhisperAclApi
+    $ba = New-Object Security.Principal.SecurityIdentifier([Security.Principal.WellKnownSidType]::BuiltinAdministratorsSid, $null)
+    if ([IO.File]::GetAttributes($Path) -band [IO.FileAttributes]::Directory) {
+        $info = New-Object IO.DirectoryInfo $Path; $sec = New-Object Security.AccessControl.DirectorySecurity
+    } else {
+        $info = New-Object IO.FileInfo $Path; $sec = New-Object Security.AccessControl.FileSecurity
+    }
+    $sec.SetOwner($ba)
+    if ('System.IO.FileSystemAclExtensions' -as [type]) { [System.IO.FileSystemAclExtensions]::SetAccessControl($info, $sec) } else { $info.SetAccessControl($sec) }
+}
+
+# Test-WhisperDirLocked: $null when the directory at $Path is a real directory a trusted account
+# owns and nobody else may create, change or delete anything in, otherwise why not. Only ACEs
+# that apply to the directory itself count; an inherit-only one (CREATOR OWNER, say) grants
+# nothing here.
+function Test-WhisperDirLocked([string]$Path) {
+    $why = Get-WhisperEntryVerdict $Path
+    if ($why) { return $why }
+    $acl = Get-Acl -LiteralPath $Path
+    # write data or add a file, append or add a subdirectory, delete a child, delete, change the
+    # DACL, take ownership, generic all, generic write
+    $writeMask = 0x500d0046
+    foreach ($r in @($acl.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier]))) {
+        if ($r.AccessControlType -ne [Security.AccessControl.AccessControlType]::Allow) { continue }
+        if ($r.PropagationFlags -band [Security.AccessControl.PropagationFlags]::InheritOnly) { continue }
+        if (-not ([int]$r.FileSystemRights -band $writeMask)) { continue }
+        if (Test-WhisperTrustedSid $r.IdentityReference) { continue }
+        $name = try { $r.IdentityReference.Translate([Security.Principal.NTAccount]).Value } catch { [string]$r.IdentityReference }
+        return "lets $name change what it holds"
+    }
+    return $null
+}
+
+# Get-WhisperLinkCount: how many names the file at $Path has. A second name could sit in a
+# directory another account controls, so such a file is never adopted.
+function Get-WhisperLinkCount([string]$Path) {
+    if (-not ('WhisperNative.FileInfo' -as [type])) {
+        Add-Type -Namespace WhisperNative -Name FileInfo -MemberDefinition @'
+// A FILETIME is two DWORDs, so Pack = 4: with 8-byte packing every field after Attributes moves
+// 4 bytes and Links reads the file index instead.
+[System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Sequential, Pack = 4)]
+public struct BY_HANDLE_FILE_INFORMATION {
+    public uint Attributes; public long Created; public long Accessed; public long Written;
+    public uint Volume; public uint SizeHigh; public uint SizeLow; public uint Links; public uint IndexHigh; public uint IndexLow;
+}
+[System.Runtime.InteropServices.DllImport("kernel32.dll", SetLastError = true)]
+public static extern bool GetFileInformationByHandle(Microsoft.Win32.SafeHandles.SafeFileHandle h, out BY_HANDLE_FILE_INFORMATION info);
+'@
+    }
+    $fs = [IO.File]::Open($Path, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete)
+    try {
+        $info = New-Object WhisperNative.FileInfo+BY_HANDLE_FILE_INFORMATION
+        if (-not [WhisperNative.FileInfo]::GetFileInformationByHandle($fs.SafeFileHandle, [ref]$info)) { return 0 }
+        return [int]$info.Links
+    } finally { $fs.Dispose() }
+}
+
+# Resolve-WhisperOwnEntry: Get-WhisperEntryVerdict for an entry of one of whisper's own
+# directories. When that directory was already locked ($DirLocked) and the entry is a real
+# directory, or a file with one name, owned by the running account, it is re-owned to
+# Administrators and kept (see the owner rule above). Everything else is judged as before.
+function Resolve-WhisperOwnEntry([string]$Path, [bool]$DirLocked) {
+    $why = Get-WhisperEntryVerdict $Path
+    if (-not $why -or -not $DirLocked) { return $why }
+    $attr = [IO.File]::GetAttributes($Path)
+    if ($attr -band [IO.FileAttributes]::ReparsePoint) { return $why }
+    $owner = (Get-Acl -LiteralPath $Path).GetOwner([Security.Principal.SecurityIdentifier])
+    if ($owner -ne [Security.Principal.WindowsIdentity]::GetCurrent().User) { return $why }
+    if (-not ($attr -band [IO.FileAttributes]::Directory)) {
+        $links = try { Get-WhisperLinkCount $Path } catch { 0 }
+        if ($links -ne 1) { return "$why, and has $links names" }
+    }
+    Set-WhisperOwnerAdmins $Path
+    return (Get-WhisperEntryVerdict $Path)
+}
+
+# Test-WhisperMachineOwnedPath: is every existing directory from the volume root down to $Path
+# a real directory owned by a trusted account? The test an elevated run applies before it
+# touches a path it did not create, such as a profile directory.
+function Test-WhisperMachineOwnedPath([string]$Path) {
+    $full = [IO.Path]::GetFullPath($Path)
+    $cur = [IO.Path]::GetPathRoot($full)
+    foreach ($c in ($full.Substring($cur.Length) -split '\\' | Where-Object { $_ -ne '' })) {
+        $cur = Join-Path $cur $c
+        if (-not (Test-WhisperEntry $cur)) { return $true }
+        if (Get-WhisperEntryVerdict $cur) { return $false }
+    }
+    return $true
+}
+
+# Move-WhisperAside: rename an entry we cannot trust out of the way, in its own directory. A
+# rename moves the entry itself, link or not, never what a link points at.
+function Move-WhisperAside([string]$Path, [string]$Why) {
+    $aside = "$Path.untrusted-" + [DateTime]::UtcNow.ToString('yyyyMMddTHHmmssfffffff')
+    if ([IO.File]::GetAttributes($Path) -band [IO.FileAttributes]::Directory) { [IO.Directory]::Move($Path, $aside) } else { [IO.File]::Move($Path, $aside) }
+    [Console]::Error.WriteLine("whisper: $Path $Why; moved it to $aside")
+}
+
+# New-WhisperMachineDir: make $Path, below the directory $Root that is ours, safe for an
+# elevated run to write in and run from. Above $Root nothing is moved: a reparse point or an
+# untrusted owner there is refused. From $Root down, a directory another account made, or a
+# link at its name, is set aside and made again; a missing one is created with the protected
+# DACL already in place (SYSTEM and Administrators full control, Users read and execute, the
+# same one the CLI gives its own machine directories); an existing trusted one gets that DACL,
+# and anything an untrusted account left in it is set aside, except what the owner rule above
+# re-owns and keeps.
+function New-WhisperMachineDir([string]$Path, [string]$Root) {
+    Use-WhisperAclApi
+    # The CLI's machine DACL, OWNER RIGHTS included: READ_CONTROL only, so whoever owns an entry
+    # gains no implicit right to rewrite its DACL.
+    $sddl = 'D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1200a9;;;BU)(A;OICI;RC;;;OW)'
+    $full = [IO.Path]::GetFullPath($Path).TrimEnd('\')
+    $rootFull = [IO.Path]::GetFullPath($Root).TrimEnd('\')
+    if ($full -ine $rootFull -and -not $full.StartsWith("$rootFull\", [StringComparison]::OrdinalIgnoreCase)) {
+        throw "$Path is not under $Root"
+    }
+    for ($attempt = 0; $attempt -lt 3; $attempt++) {
+        $redo = $false
+        $cur = [IO.Path]::GetPathRoot($full)
+        foreach ($c in ($full.Substring($cur.Length) -split '\\' | Where-Object { $_ -ne '' })) {
+            $cur = Join-Path $cur $c
+            $ours = ($cur -ieq $rootFull) -or $cur.StartsWith("$rootFull\", [StringComparison]::OrdinalIgnoreCase)
+            if (Test-WhisperEntry $cur) {
+                $why = Get-WhisperEntryVerdict $cur
+                if ($why -and -not $ours) { throw "refusing to write under $cur as an administrator: it $why" }
+                if ($why) { Move-WhisperAside $cur $why; $redo = $true; break }
+                if ($ours) {
+                    # Judged before the DACL below closes it: was it locked when we found it?
+                    $locked = -not (Test-WhisperDirLocked $cur)
+                    if (-not $locked) { Set-WhisperOwnerAdmins $cur }
+                    Set-WhisperDirDacl $cur $sddl
+                    foreach ($e in @(Get-ChildItem -LiteralPath $cur -Force -ErrorAction SilentlyContinue)) {
+                        if ($e.Name -like '*.untrusted-*') { continue }
+                        $ewhy = Resolve-WhisperOwnEntry $e.FullName $locked
+                        if ($ewhy) { Move-WhisperAside $e.FullName $ewhy }
+                    }
+                }
+                continue
+            }
+            if (-not $ours) { throw "$cur does not exist" }
+            # Owned by Administrators from the first instant where the token allows it (an elevated
+            # token does), so it never depends on what the account's default owner happens to be.
+            $made = $false
+            foreach ($form in @("O:BA$sddl", $sddl)) {
+                $sec = New-Object Security.AccessControl.DirectorySecurity
+                $sec.SetSecurityDescriptorSddlForm($form)
+                try {
+                    if ('System.IO.FileSystemAclExtensions' -as [type]) {
+                        [void][System.IO.FileSystemAclExtensions]::Create((New-Object IO.DirectoryInfo $cur), $sec)
+                    } else {
+                        [void][IO.Directory]::CreateDirectory($cur, $sec)
+                    }
+                    $made = $true; break
+                } catch { if (Test-WhisperEntry $cur) { $made = $true; break } }
+            }
+            if (-not $made) { throw "couldn't create $cur" }
+            # CreateDirectory succeeds on a directory that already exists, so whoever won the race
+            # to make it is checked like any other.
+            $why = Get-WhisperEntryVerdict $cur
+            if ($why) { Move-WhisperAside $cur $why; $redo = $true; break }
+        }
+        if (-not $redo) { return }
+    }
+    throw "refusing to write under $Path as an administrator: another account keeps making its directories"
+}
+# <<< protected-dir
+
 try {
     Say 'installing…'
+
+    # Elevated, the process environment comes from the user's own registry hive, so the three
+    # overrides that pick the download and the signing key are not read from it: they are cleared
+    # for the defaults below, put back straight after, and one line says they were ignored.
+    $elevated = Test-WhisperElevated
+    $heldEnv = @{}
+    if ($elevated) {
+        foreach ($n in @('WHISPER_CLI_BASE', 'WHISPER_PGP_FPR', 'WHISPER_INSTALL_UNSAFE_KEY')) {
+            $v = [Environment]::GetEnvironmentVariable($n, 'Process')
+            if ($v) { $heldEnv[$n] = $v; [Environment]::SetEnvironmentVariable($n, $null, 'Process') }
+        }
+        if ($heldEnv.Count) { Say "ignoring $(@($heldEnv.Keys | Sort-Object) -join ', '): an elevated run does not take these from the environment" }
+    }
 
     # --- defaults (overridable via env; zero-config by default) ------------------
     # DEFAULT = our own /dl. GitHub "latest" only moves when a person pushes a
@@ -255,7 +615,20 @@ try {
         }
         Say "WARNING: running with an UNPINNED release key ($pgpFpr, from WHISPER_PGP_FPR): a passing signature check proves only that this key signed the download, not that Whisper did."
     }
-    $destDir = Join-Path $env:LOCALAPPDATA 'Whisper\bin'
+    foreach ($n in $heldEnv.Keys) { [Environment]::SetEnvironmentVariable($n, $heldEnv[$n], 'Process') }
+    # Where the binary lands. Unelevated: %LOCALAPPDATA%\Whisper\bin, the user's own, no admin.
+    # Elevated (an RMM, or WHISPER_SENSOR=1, which needs it): %ProgramFiles%\Whisper, the same
+    # place the sensor installer uses. An elevated run goes on to RUN the binary, and the
+    # sensor service it installs runs it as LocalSystem for good, so it must sit where only
+    # administrators can change it, not in %LOCALAPPDATA%, which the user's unelevated processes
+    # own (see "protected-dir").
+    # %ProgramFiles% is read from the system, never from the environment.
+    if ($elevated) {
+        $destDir = Join-Path ([Environment]::GetFolderPath('ProgramFiles')) 'Whisper'
+        New-WhisperMachineDir -Path $destDir -Root $destDir
+    } else {
+        $destDir = Join-Path $env:LOCALAPPDATA 'Whisper\bin'
+    }
     $dest    = Join-Path $destDir 'whisper.exe'
 
     # --- arch detect (mirrors platforms.txt: windows-amd64 / windows-arm64) ------
@@ -276,7 +649,7 @@ try {
     } else {
         "$cliBase/windows-$arch/whisper.exe"
     }
-    New-Item -ItemType Directory -Force -Path $destDir | Out-Null
+    if (-not $elevated) { New-Item -ItemType Directory -Force -Path $destDir | Out-Null }
     $tmp = Join-Path $destDir ("whisper.exe.tmp." + [System.Guid]::NewGuid().ToString('N'))
     try {
         Invoke-WebRequest -Uri $url -OutFile $tmp -UseBasicParsing
@@ -302,20 +675,39 @@ try {
     # --- the PGP layer (see "the PGP layer" at the top): sha256 above is the HARD gate;
     # this checks the detached signature against the pinned key when it can, says so in one
     # line when it cannot, and refuses when a signature it could check is not the good one.
-    Invoke-WhisperPgpCheck -File $tmp -Url $url -Fpr $pgpFpr -KeyUrl $pgpKeyUrl -KeyFallback $pgpKeyFallback
+    $gpgHomeRoot = if ($elevated) { $destDir } else { $null }
+    Invoke-WhisperPgpCheck -File $tmp -Url $url -Fpr $pgpFpr -KeyUrl $pgpKeyUrl -KeyFallback $pgpKeyFallback -Elevated:$elevated -HomeRoot $gpgHomeRoot
 
+    # An upgrade over a running sensor: the service holds whisper.exe open, so it is stopped
+    # first (the `service install --now` below starts it again).
+    if ($elevated -and (Test-Path -LiteralPath $dest)) {
+        $svc = Get-Service 'whisper-sensor' -ErrorAction SilentlyContinue
+        if ($svc -and $svc.Status -ne 'Stopped') {
+            Stop-Service 'whisper-sensor' -Force -ErrorAction SilentlyContinue
+            for ($i = 0; $i -lt 20 -and (Get-Service 'whisper-sensor' -ErrorAction SilentlyContinue).Status -ne 'Stopped'; $i++) { Start-Sleep -Milliseconds 300 }
+        }
+    }
     # Atomic-ish replace: Move-Item -Force over the destination.
     Move-Item -Force -Path $tmp -Destination $dest
+    # Owned by Administrators whatever owner the token would give a new file, so a later run
+    # (and the CLI) finds a binary it can trust (see "protected-dir").
+    if ($elevated) { Set-WhisperOwnerAdmins $dest }
     # Clear the Mark-of-the-Web so SmartScreen doesn't block first run.
     Unblock-File -Path $dest -ErrorAction SilentlyContinue
 
     # --- key handoff: a server-injected $env:WHISPER_KEY -> the key file the BINARY reads.
     # That file is $HOME\.config\whisper\key on EVERY platform: client.DefaultKeyFile() is
     # os.UserHomeDir() + .config/whisper/key with no Windows branch, and os.UserHomeDir() on
-    # Windows is %USERPROFILE%. This used to write %APPDATA%\whisper-ns\key, which nothing has
-    # ever read - wrong base AND the pre-2026-08 directory name - so the zero-prompt install
-    # asked a Windows user to log in anyway, with their key already on disk.
-    if ($env:WHISPER_KEY) {
+    # Windows is %USERPROFILE%.
+    #
+    # Elevated, the key is handed to the binary (`whisper login`) instead: the CLI writes it
+    # through its own guarded path, which refuses a junction or link in the profile; this
+    # script's plain write does not make that check.
+    # The key goes in on stdin, never as an argument (Save-WhisperKey).
+    if ($env:WHISPER_KEY -and $elevated) {
+        $keyWhy = Save-WhisperKey -Exe $dest -Key $env:WHISPER_KEY
+        if ($keyWhy) { Say "couldn't save your key ($keyWhy) - run: whisper login" }
+    } elseif ($env:WHISPER_KEY) {
         $home_ = if ($env:USERPROFILE) { $env:USERPROFILE } else { $HOME }
         $keyDir = Join-Path (Join-Path $home_ '.config') 'whisper'
         New-Item -ItemType Directory -Force -Path $keyDir | Out-Null
@@ -327,11 +719,22 @@ try {
     # (no admin), idempotently + deduped; broadcast WM_SETTINGCHANGE so NEW processes
     # see it; set the CURRENT process Path so the immediate `whisper` below works.
     # The value keeps its registry kind and its unexpanded %VARS% (Add-WhisperUserPath).
-    $pathEdit = try { Add-WhisperUserPath -Dir $destDir } catch { 'failed' }
+    # Elevated, %ProgramFiles%\Whisper goes on the MACHINE Path instead. Windows puts the
+    # machine Path before the user Path, so an older %LOCALAPPDATA%\Whisper\bin no longer wins,
+    # and under SYSTEM (an RMM) nobody's user Path is edited at all.
+    $pathScope = if ($elevated) { 'machine' } else { 'user' }
+    $pathEdit = try { Add-WhisperUserPath -Dir $destDir -Machine:$elevated } catch { 'failed' }
     if ($pathEdit -eq 'foreign') {
-        Say "your user PATH is not a text value, so it was left as it is - add $destDir to it by hand"
+        Say "the $pathScope PATH is not a text value, so it was left as it is - add $destDir to it by hand"
     } elseif ($pathEdit -eq 'failed') {
-        Say "couldn't update your user PATH - add $destDir to it by hand, or run whisper by its full path"
+        Say "couldn't update the $pathScope PATH - add $destDir to it by hand, or run whisper by its full path"
+    }
+    if ($elevated) {
+        $userBinDir = if ($env:LOCALAPPDATA) { Join-Path $env:LOCALAPPDATA 'Whisper\bin' } else { $null }
+        $userCopy = try { Get-WhisperUserCopy -Dir $userBinDir } catch { $null }
+        if ($userCopy) {
+            Say "an older per-user whisper is still at $userCopy (the machine copy now comes first on PATH); to remove it, from a normal PowerShell: Remove-Item -Recurse -LiteralPath '$userBinDir'"
+        }
     }
     if ($pathEdit -eq 'added') {
         # Broadcast the environment change so already-open Explorer/new shells pick it up.
@@ -351,7 +754,9 @@ public static extern System.IntPtr SendMessageTimeout(System.IntPtr hWnd, uint M
         }
     }
     # Make THIS process see it now so the `whisper` call below resolves.
-    if (($env:Path -split ';') -notcontains $destDir) { $env:Path = "$env:Path;$destDir" }
+    if (($env:Path -split ';') -notcontains $destDir) {
+        if ($elevated) { $env:Path = "$destDir;$env:Path" } else { $env:Path = "$env:Path;$destDir" }
+    }
 
     Say 'installed ✓  (run: whisper)'
 

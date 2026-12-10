@@ -72,3 +72,36 @@ func TestRecordOwnedByTheCallerIsTrustedAndTheRuleRefusesStrangers(t *testing.T)
 		t.Fatal("an unreadable owner is never trusted")
 	}
 }
+
+// TestRecordIsJudgedOnTheHandleItIsReadFrom: a link at the record's name is never read, whatever
+// its target holds, and the owner the rule judges is read from the open handle: the caller's own
+// record still reads through that path.
+func TestRecordIsJudgedOnTheHandleItIsReadFrom(t *testing.T) {
+	dir := t.TempDir()
+	real := filepath.Join(t.TempDir(), "elsewhere.json")
+	if err := os.WriteFile(real, []byte(`{"addr":"planted"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(dir, "rec.json")
+	if err := os.Symlink(real, link); err != nil {
+		t.Skipf("cannot create a symlink on this runner: %v", err)
+	}
+	if b, ok := readTrustedRecord(dir, link); ok {
+		t.Fatalf("a record reached through a link was read: %q", b)
+	}
+	own := filepath.Join(dir, "own.json")
+	if err := os.WriteFile(own, []byte(`{"addr":"mine"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	f, err := os.Open(own)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	if sid, err := handleOwnerSID(windows.Handle(f.Fd())); err != nil || !windowsOwnerTrusted(sid, currentUserSID(), nil) {
+		t.Fatalf("the handle's owner %v (err %v) should be the caller", sid, err)
+	}
+	if b, ok := readTrustedRecord(dir, own); !ok || string(b) != `{"addr":"mine"}` {
+		t.Fatalf("the caller's own record must read: ok=%v %q", ok, b)
+	}
+}

@@ -10,10 +10,11 @@ import (
 	"fmt"
 	"net"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"time"
+
+	"github.com/whisper-sec/whisper-cli/internal/sysexec"
 )
 
 // The Linux applier: executes the rendered plan natively (systemd-resolved
@@ -29,7 +30,7 @@ import (
 // fakes replace all of these, mirroring the sessionsDirFn pattern).
 var (
 	linuxGeteuid  = os.Geteuid
-	linuxLookPath = exec.LookPath
+	linuxLookPath = sysexec.LookPath
 	linuxRunCmd   = realRunCmd
 	linuxRunOut   = realRunOut
 	linuxWrite    = os.WriteFile
@@ -337,7 +338,7 @@ func realRunOut(argv []string) (string, error) {
 	if len(argv) == 0 {
 		return "", nil
 	}
-	out, err := exec.Command(argv[0], argv[1:]...).Output()
+	out, err := sysexec.Command(argv[0], argv[1:]...).Output()
 	return string(out), err
 }
 
@@ -347,7 +348,7 @@ func realRunCmd(argv []string) error {
 	if len(argv) == 0 {
 		return nil
 	}
-	cmd := exec.Command(argv[0], argv[1:]...)
+	cmd := sysexec.Command(argv[0], argv[1:]...)
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
 	if err := cmd.Run(); err != nil {

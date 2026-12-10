@@ -295,8 +295,8 @@ func TestVerifyBindsToTheCallersSubjectNeverTheFile(t *testing.T) {
 		!strings.Contains(rep.Reason, "is not the identity's name") {
 		t.Fatalf("a name that only points at an address is not that identity: %+v", rep)
 	}
-	d.addrOf["attacker.example"] = netip.MustParseAddr(c.Subject.Address) // pointed at the victim's /128
-	if rep := verifyHistory(context.Background(), pages, "attacker.example", ""); rep.Verified ||
+	d.addrOf["other.example"] = netip.MustParseAddr(c.Subject.Address) // pointed at the agent's /128
+	if rep := verifyHistory(context.Background(), pages, "other.example", ""); rep.Verified ||
 		!strings.Contains(rep.Reason, "is not the identity's name") {
 		t.Fatalf("--for a name the identity does not prove for itself is refused: %+v", rep)
 	}

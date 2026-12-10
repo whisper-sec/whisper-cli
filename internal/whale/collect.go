@@ -13,6 +13,9 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+
+	"github.com/whisper-sec/whisper-cli/internal/secfile"
+	"github.com/whisper-sec/whisper-cli/internal/sysexec"
 )
 
 // collect.go is the node-side half of the migration, and it exists because of a gap in
@@ -35,7 +38,7 @@ type CommandRunner func(ctx context.Context, name string, args ...string) ([]byt
 
 // ExecRunner is the real one.
 func ExecRunner(ctx context.Context, name string, args ...string) ([]byte, error) {
-	cmd := exec.CommandContext(ctx, name, args...)
+	cmd := sysexec.CommandContext(ctx, name, args...)
 	out, err := cmd.Output()
 	if err != nil {
 		var ee *exec.ExitError
@@ -133,6 +136,10 @@ func SaveCollected(path string, c *Collected) error {
 		return fmt.Errorf("serialising the collected state: %w", err)
 	}
 	b = append(b, '\n')
+	if secfile.ActingAsRoot() {
+		// As SavePlan: a sudo run follows no link planted at the name or above it.
+		return secfile.WriteFileAtomicMode(path, b, 0o600)
+	}
 	tmp, err := os.CreateTemp(filepath.Dir(path), ".whalenet-collect-*")
 	if err != nil {
 		return fmt.Errorf("writing next to %s: %w", path, err)

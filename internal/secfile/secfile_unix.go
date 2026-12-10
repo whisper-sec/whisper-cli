@@ -130,3 +130,47 @@ func replaceFile(from, to string) error {
 	}
 	return nil
 }
+
+// openFor is the open every private-file writer in secfile.go takes when the root walk does not
+// apply: a process that is not root, which may follow its own user's links.
+func openFor(path string, flag int) (*os.File, error) { return os.OpenFile(path, flag, FileMode) }
+
+// guardDir has nothing to do on unix: root is covered by the walk, and anyone else can only
+// reach what their user could.
+func guardDir(string) error { return nil }
+
+// EnsureMachineDir creates dir, a directory a machine-wide service writes in, and every missing
+// parent. On unix that is MkdirAllMachine, which running as root is the no-follow walk.
+func EnsureMachineDir(dir string) error { return MkdirAllMachine(dir) }
+
+// createTemp is os.CreateTemp for WriteFileAtomicMode's temp file.
+func createTemp(dir, prefix string) (*os.File, error) { return os.CreateTemp(dir, prefix+"*") }
+
+// guardNamed is a no-op here: running as root, Rename, Link and Remove take the
+// no-follow walk instead, and any other process acts only with its own reach.
+func guardNamed(string) error { return nil }
+
+// renameGuarded and removeGuarded are the name operations Rename and Remove do after
+// guardNamed; on unix they are the os forms (root takes the no-follow walk before this).
+func renameGuarded(oldpath, newpath string) error { return os.Rename(oldpath, newpath) }
+func removeGuarded(path string) error             { return os.Remove(path) }
+
+// Elevated reports whether this process writes with more than its user's own
+// reach. On unix that is running as root, ActingAsRoot.
+func Elevated() bool { return privileged() }
+
+// OpenReadTrusted is OpenRead here. Running as root that is the no-follow read (no link at the
+// file or above it, no fifo, one name); who may own what root reads is the caller's rule, read
+// from the descriptor's uid, because a unix owner is a number the caller can compare itself.
+// ownerDir is Windows' only (see machine_windows.go) and is ignored.
+func OpenReadTrusted(path, _ string) (*os.File, error) { return OpenRead(path) }
+
+// RemoveTreeNoReparse is os.RemoveAll here. On unix it already walks relative to each open
+// directory and unlinks a symlink instead of following it, so it never leaves the tree; the
+// elevated Windows walk in machine_windows.go is what brings Windows to the same place.
+func RemoveTreeNoReparse(path string) error { return os.RemoveAll(path) }
+
+// ReadMachineFile is os.ReadFile here: the machine configuration lives under /etc/whisper,
+// which only root can write. The elevated Windows read in machine_windows.go judges
+// %ProgramData%, which ordinary accounts could once write to.
+func ReadMachineFile(path string) ([]byte, error) { return os.ReadFile(path) }

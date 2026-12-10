@@ -450,7 +450,7 @@ func newIdentityHistoryCmd() *cobra.Command {
 				return err
 			}
 			if export != "" {
-				if err := os.WriteFile(export, []byte(strings.Join(raw, "\n")+"\n"), 0o644); err != nil {
+				if err := writeNamedOutput(export, []byte(strings.Join(raw, "\n")+"\n")); err != nil {
 					return err
 				}
 				if !g.quiet {

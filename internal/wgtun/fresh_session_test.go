@@ -35,7 +35,7 @@ func stalled(age time.Duration) *Tunnel {
 
 func TestASilenceShorterThanTheReapWindowDoesNotAskForAFreshSession(t *testing.T) {
 	tun := stalled(renewAfterSilence - 30*time.Second)
-	_ = tun.escalateIfStuck(rebindAfterAttempts, rebindAfterAttempts) // one socket re-open
+	_ = tun.rebindIfStuck(rebindAfterAttempts, rebindAfterAttempts) // one socket re-open
 	for n := 1; n <= 20; n++ {
 		tun.noteFruitless(n, freshNow)
 	}
@@ -48,7 +48,7 @@ func TestASilenceShorterThanTheReapWindowDoesNotAskForAFreshSession(t *testing.T
 func TestASilencePastTheReapWindowAsksOnceASocketReopenHasBeenTried(t *testing.T) {
 	tun := stalled(renewAfterSilence + time.Second)
 	tun.noteFruitless(1, freshNow)
-	_ = tun.escalateIfStuck(rebindAfterAttempts, rebindAfterAttempts)
+	_ = tun.rebindIfStuck(rebindAfterAttempts, rebindAfterAttempts)
 	tun.noteFruitless(2, freshNow) // the re-open came in this same attempt: not yet tried
 	if tun.NeedsFreshSession() {
 		t.Fatal("asked for a fresh session in the same attempt as the socket re-open, before it could help")
@@ -90,7 +90,7 @@ func TestAHostWakingFromSleepAsksWithinSecondsNotMinutes(t *testing.T) {
 	tun := stalled(2 * time.Hour)
 	sinceRebind := 0
 	for n := 1; n <= rebindAfterAttempts+2; n++ {
-		sinceRebind = tun.escalateIfStuck(sinceRebind, rebindAfterAttempts)
+		sinceRebind = tun.rebindIfStuck(sinceRebind, rebindAfterAttempts)
 		tun.noteFruitless(n, freshNow)
 	}
 	if !tun.NeedsFreshSession() {
@@ -100,7 +100,7 @@ func TestAHostWakingFromSleepAsksWithinSecondsNotMinutes(t *testing.T) {
 
 func TestAHandshakeClearsTheRequestAndTheStall(t *testing.T) {
 	tun := stalled(time.Hour)
-	_ = tun.escalateIfStuck(rebindAfterAttempts, rebindAfterAttempts)
+	_ = tun.rebindIfStuck(rebindAfterAttempts, rebindAfterAttempts)
 	tun.noteFruitless(2, freshNow)
 	tun.noteFruitless(3, freshNow)
 	if !tun.NeedsFreshSession() {
@@ -122,7 +122,7 @@ func TestTheRebindCounterGrowsOnEveryReopen(t *testing.T) {
 	tun := &Tunnel{}
 	n := 0
 	for i := 0; i < 3*(rebindAfterAttempts+1); i++ {
-		n = tun.escalateIfStuck(n, rebindAfterAttempts)
+		n = tun.rebindIfStuck(n, rebindAfterAttempts)
 	}
 	if got := tun.Rebinds(); got != 3 {
 		t.Fatalf("Rebinds() = %d after three re-opens", got)
@@ -181,7 +181,7 @@ func TestTheMonitorFeedsTheFreshSessionLatch(t *testing.T) {
 			t.Fatalf("the monitor no longer calls %s, so a tunnel the box has dropped is re-handshaked forever", want)
 		}
 	}
-	if strings.Count(string(src), "escalateIfStuck(sinceRebind, rebindAfter)") != 1 {
+	if strings.Count(string(src), "rebindIfStuck(sinceRebind, rebindAfter)") != 1 {
 		t.Fatal("the socket re-open rung is no longer driven from the monitor")
 	}
 	dev, err := os.ReadFile("device.go")

@@ -110,7 +110,7 @@ func writePayload(path string, payload []byte) error {
 		}
 		return nil
 	}
-	if err := os.WriteFile(path, payload, 0o644); err != nil {
+	if err := writeNamedOutput(path, payload); err != nil {
 		return fmt.Errorf("write %s: %w", path, err)
 	}
 	fmt.Fprintf(os.Stderr, "whisper: verified payload -> %s\n", path)

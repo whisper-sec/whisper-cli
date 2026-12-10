@@ -30,7 +30,7 @@ import (
 //
 // testing.Testing() is the whole mechanism: the linker sets it only when building
 // a test binary, so a shipped `whisper` carries the check as a constant false and
-// dials exactly as it always did.
+// dials with no check at all.
 
 // AllowNetworkEnv opts one test run back into real network access, for the
 // deliberately-live suites (a release e2e, a live resolver probe). It is

@@ -20,12 +20,12 @@ import (
 
 func TestTheFirstFewFruitlessAttemptsDoNotRebind(t *testing.T) {
 	// Re-opening the socket is disruptive, and a single lost handshake is not evidence of a dead
-	// bind. The counter has to earn the escalation.
+	// bind. The counter has to earn the rebind.
 	calls := 0
 	tun := &Tunnel{rebindUDP: func() error { calls++; return nil }}
 	n := 0
 	for i := 0; i < 3; i++ {
-		n = tun.escalateIfStuck(n, 3)
+		n = tun.rebindIfStuck(n, 3)
 	}
 	if calls != 0 {
 		t.Fatalf("rebound after %d attempts; the threshold is meant to be earned", calls)
@@ -41,17 +41,17 @@ func TestOnceThresholdIsPassedTheSocketIsReopened(t *testing.T) {
 	tun := &Tunnel{rebindUDP: func() error { calls++; return nil }}
 	n := 0
 	for i := 0; i < 4; i++ {
-		n = tun.escalateIfStuck(n, 3)
+		n = tun.rebindIfStuck(n, 3)
 	}
 	if calls != 1 {
 		t.Fatalf("rebind called %d times over four fruitless attempts, want exactly 1", calls)
 	}
 	if n != 0 {
-		t.Fatalf("counter = %d, want a reset so the next escalation is another full run away", n)
+		t.Fatalf("counter = %d, want a reset so the next rebind is another full run away", n)
 	}
 }
 
-func TestItDoesNotRebindOnEveryTickAfterTheFirstEscalation(t *testing.T) {
+func TestItDoesNotRebindOnEveryTickAfterTheFirstRebind(t *testing.T) {
 	// A counter that failed to reset would re-open the socket every few seconds forever, which
 	// is a worse failure than the one being fixed: it would keep tearing down a link that might
 	// otherwise have recovered on its own.
@@ -59,7 +59,7 @@ func TestItDoesNotRebindOnEveryTickAfterTheFirstEscalation(t *testing.T) {
 	tun := &Tunnel{rebindUDP: func() error { calls++; return nil }}
 	n := 0
 	for i := 0; i < 12; i++ {
-		n = tun.escalateIfStuck(n, 3)
+		n = tun.rebindIfStuck(n, 3)
 	}
 	if calls != 3 {
 		t.Fatalf("rebind called %d times over twelve attempts, want 3 (one per full run of four)", calls)
@@ -75,7 +75,7 @@ func TestAFailingRebindIsReportedAndTheLoopKeepsGoing(t *testing.T) {
 	}
 	n := 0
 	for i := 0; i < 4; i++ {
-		n = tun.escalateIfStuck(n, 3)
+		n = tun.rebindIfStuck(n, 3)
 	}
 	if len(said) != 1 || !strings.Contains(said[0], "could not re-open") {
 		t.Fatalf("said %v, want one line saying the re-open failed", said)
@@ -86,11 +86,11 @@ func TestAFailingRebindIsReportedAndTheLoopKeepsGoing(t *testing.T) {
 }
 
 func TestATunnelWithNoSeamDoesNotPanic(t *testing.T) {
-	// The zero value turns up in unit tests of neighbouring code. The escalation must not be the
+	// The zero value turns up in unit tests of neighbouring code. The rebind must not be the
 	// reason one of them starts crashing.
 	tun := &Tunnel{}
 	n := 0
 	for i := 0; i < 8; i++ {
-		n = tun.escalateIfStuck(n, 3)
+		n = tun.rebindIfStuck(n, 3)
 	}
 }

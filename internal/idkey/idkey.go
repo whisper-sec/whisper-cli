@@ -297,17 +297,29 @@ func Unlink(handle string, kp *Keypair) error {
 		return errors.New("idkey: no key to unlink")
 	}
 	path := PathFor(handle)
-	cur, err := load(path)
+	// The compare and the removal are tied to one file: what was read is the file that is removed,
+	// and a different key that took the name in between is left where it is.
+	b, fi, err := secfile.ReadFileInfo(path)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return nil
 		}
 		return err
 	}
+	cur, err := parse(path, b)
+	if err != nil {
+		return err
+	}
 	if cur.MarshalSPKIBase64() != kp.MarshalSPKIBase64() {
 		return ErrLinkedElsewhere
 	}
-	if err := secfile.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+	if err := secfile.RemoveIfSame(path, fi); err != nil {
+		switch {
+		case errors.Is(err, os.ErrNotExist):
+			return nil
+		case errors.Is(err, secfile.ErrChangedUnderneath):
+			return ErrLinkedElsewhere
+		}
 		return err
 	}
 	return nil
@@ -319,6 +331,11 @@ func load(path string) (*Keypair, error) {
 	if err != nil {
 		return nil, err
 	}
+	return parse(path, b)
+}
+
+// parse reads a PEM EC PRIVATE KEY read from path.
+func parse(path string, b []byte) (*Keypair, error) {
 	block, _ := pem.Decode(b)
 	if block == nil || block.Type != "EC PRIVATE KEY" {
 		return nil, errors.New("idkey: not a PEM EC PRIVATE KEY")

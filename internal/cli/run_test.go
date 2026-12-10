@@ -19,8 +19,8 @@ import (
 func TestProxyInjectedEnv_SetsAllVarsAndOverrides(t *testing.T) {
 	base := []string{
 		"PATH=/usr/bin",
-		"ALL_PROXY=socks5h://stale:1",   // a pre-existing one that MUST be replaced
-		"https_proxy=http://attacker:9", // and a hostile lower-case one
+		"ALL_PROXY=socks5h://stale:1", // a pre-existing one that MUST be replaced
+		"https_proxy=http://stray:9",  // and a hostile lower-case one
 		"HOME=/home/x",
 	}
 	endpoint := "socks5h://127.0.0.1:54321"
@@ -50,7 +50,7 @@ func TestProxyInjectedEnv_SetsAllVarsAndOverrides(t *testing.T) {
 	if strings.Count(strings.Join(out, "\n"), "ALL_PROXY=") != 1 {
 		t.Fatalf("ALL_PROXY must appear exactly once (replaced), env=%v", out)
 	}
-	if got["ALL_PROXY"] == "socks5h://stale:1" || got["https_proxy"] == "http://attacker:9" {
+	if got["ALL_PROXY"] == "socks5h://stale:1" || got["https_proxy"] == "http://stray:9" {
 		t.Fatalf("a pre-existing proxy var was NOT overridden: %v", got)
 	}
 	// Unrelated vars are preserved.

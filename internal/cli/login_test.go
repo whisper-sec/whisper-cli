@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -113,3 +114,36 @@ func TestLogin_WebAndManual_Conflict(t *testing.T) {
 type deviceErr struct{ msg string }
 
 func (e *deviceErr) Error() string { return e.msg }
+
+// `whisper login -` reads the key from stdin, so an installer can hand it over without the
+// key landing on a command line that process auditing records. Before this, "-" was
+// taken as the key itself and saved.
+func TestLogin_DashReadsTheKeyFromStdin(t *testing.T) {
+	var verified bool
+	srv := loginTestServer(t, &verified)
+	defer srv.Close()
+	keyFile := filepath.Join(t.TempDir(), "key")
+	restore := withGlobals(t, keyFile, srv.URL, func() (string, error) { t.Fatal("device flow must NOT run for login -"); return "", nil })
+	defer restore()
+
+	cmd := newLoginCmd()
+	cmd.SetArgs([]string{"-"})
+	cmd.SetIn(strings.NewReader("\r\n  whisper_live_stdinkey \r\n"))
+	if err := cmd.Execute(); err != nil {
+		t.Fatalf("login - errored: %v", err)
+	}
+	got, err := os.ReadFile(keyFile)
+	if err != nil || string(got) != "whisper_live_stdinkey" {
+		t.Fatalf("saved key = %q (%v), want whisper_live_stdinkey", got, err)
+	}
+	if !verified {
+		t.Fatal("expected the control plane to be hit for verification")
+	}
+
+	cmd = newLoginCmd()
+	cmd.SetArgs([]string{"-"})
+	cmd.SetIn(strings.NewReader("\n \n"))
+	if err := cmd.Execute(); err == nil || !strings.Contains(err.Error(), "no key on stdin") {
+		t.Fatalf("an empty stdin must be a clear error, got %v", err)
+	}
+}

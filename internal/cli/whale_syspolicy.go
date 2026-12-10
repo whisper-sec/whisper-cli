@@ -22,6 +22,7 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/whisper-sec/whisper-cli/internal/client"
+	"github.com/whisper-sec/whisper-cli/internal/sysexec"
 )
 
 // whale_syspolicy.go is `whisper whale syspolicy`: the settings a fleet
@@ -216,7 +217,7 @@ func sysPolicyStoreFor(goos string) sysPolicyStore {
 // test here and read nothing at all on the hardware it was written for.
 var applePlistToJSON = func(path string) ([]byte, error) {
 	bin, args := applePlistCommand(path)
-	out, err := exec.Command(bin, args...).Output()
+	out, err := sysexec.Command(bin, args...).Output()
 	if err != nil {
 		if ee, ok := err.(*exec.ExitError); ok && len(ee.Stderr) > 0 {
 			return nil, fmt.Errorf("plutil could not read %s: %s", path, strings.TrimSpace(string(ee.Stderr)))

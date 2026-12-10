@@ -9,12 +9,14 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/whisper-sec/whisper-cli/internal/client"
 	"github.com/whisper-sec/whisper-cli/internal/projcfg"
+	"github.com/whisper-sec/whisper-cli/internal/secfile"
 )
 
 // ensure.go is the IDEMPOTENT, detached-daemon backbone behind `whisper connect --ensure`
@@ -246,8 +248,7 @@ var spawnConnectDaemon = func(p projcfg.Paths) error {
 	if cmd.Process != nil {
 		pid = cmd.Process.Pid
 	}
-	_ = os.MkdirAll(p.WhisperDir, 0o700)
-	_ = os.WriteFile(p.PIDFile, []byte(strconv.Itoa(pid)+"\n"), 0o600)
+	_ = writePIDFile(p.PIDFile, pid)
 	// We deliberately do NOT Wait() the child - it is a detached daemon that must outlive us.
 	// Releasing it avoids leaving a zombie if the parent lingers.
 	if cmd.Process != nil {
@@ -315,7 +316,26 @@ func discoverProjectConfig() (string, projcfg.Config, error) {
 		return "", projcfg.Config{}, &client.ProblemError{Status: 500, Detail: "couldn't determine the working directory"}
 	}
 	dir := cwd
+	// Root on unix, elevated or LocalSystem on Windows (secfile.Elevated is both).
+	asRoot := secfile.Elevated()
 	for {
+		if asRoot && !projcfg.RootMayTrustDir(dir) {
+			// Acting as root, a config is adopted only from a directory that just root or the
+			// login that ran sudo can write. A shared directory such as /tmp, or one another
+			// login owns, ends the search: anyone who can write there could have left a
+			// .whisper/config for root to pick up. Elevated on Windows the rule is the same with
+			// SYSTEM, Administrators and the running account in root's place, so the search
+			// stops at the volume root, where any user may create C:\.whisper. --config names a
+			// file and is not searched.
+			if filepath.Dir(dir) == dir {
+				// Nothing was skipped but the root itself, which every Windows volume opens to
+				// all users: to the person reading, this is the ordinary "no config here".
+				return "", projcfg.Config{}, &client.ProblemError{Status: 404,
+					Detail: "no .whisper/config found here - run `whisper init claude` first"}
+			}
+			return "", projcfg.Config{}, &client.ProblemError{Status: 404,
+				Detail: fmt.Sprintf("no .whisper/config found in a directory only %s can write (the search stopped at %s, which other users can write to) - pass --config <path>, or run `whisper init claude` in the project", trustedWriters(runtime.GOOS), dir)}
+		}
 		p := projcfg.PathsFor(dir)
 		if cfg, lerr := projcfg.Load(p); lerr != nil {
 			return "", projcfg.Config{}, lerr
@@ -329,4 +349,14 @@ func discoverProjectConfig() (string, projcfg.Config, error) {
 		}
 		dir = parent
 	}
+}
+
+// trustedWriters names, for a message, who the config search trusts to have written a directory:
+// root on unix; on Windows there is no root, and the elevated search trusts SYSTEM, the
+// Administrators group and the running account.
+func trustedWriters(goos string) string {
+	if goos == "windows" {
+		return "you, SYSTEM or Administrators"
+	}
+	return "you or root"
 }

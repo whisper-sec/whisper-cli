@@ -25,7 +25,7 @@ import (
 // box, a --network=host container. Admission is now decided at accept, from the exact tuple of
 // the client's socket and before a byte is written back:
 //
-//   - the holder's own user is admitted, as it always was, with no credential;
+//   - the holder's own user is admitted with no credential;
 //   - a user on the session's share list (the host service's install-time list) is admitted the
 //     same way;
 //   - anyone else, and any client the kernel cannot name, must present this session's secret,

@@ -125,7 +125,7 @@ func heldKeyAgent(c *client.Client, o agentPickOpts, choices []agentChoice) (age
 	}
 	p := agentPick{sel: sel, name: m.ch.name, source: pickHeldKey}
 	saved := false
-	if !o.noSave && client.ReadAgentFile(o.agentFile) == "" {
+	if !o.noSave && savedAgentAbsent(o.agentFile) {
 		if serr := client.SaveAgent(o.agentFile, sel); serr != nil {
 			debugf("could not save the agent selector (%v); the next command will not know this host's agent", serr)
 		} else {

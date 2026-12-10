@@ -39,3 +39,6 @@ func syncDirNoFollow(string)                                    {}
 // keepOwner and reownNoFollow change no owner here: a chown by path is what the walk replaces.
 func keepOwner(string, os.FileInfo) {}
 func reownNoFollow(string)          {}
+
+func openReadNoFollow(string) (*os.File, error)      { return nil, errNoFollowUnsupported }
+func removeIfSameNoFollow(string, os.FileInfo) error { return errNoFollowUnsupported }

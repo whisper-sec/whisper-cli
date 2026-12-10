@@ -7,13 +7,15 @@ package resolverprofile
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"net"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"time"
+
+	"github.com/whisper-sec/whisper-cli/internal/sysexec"
 )
 
 // The macOS applier: executes the rendered plan natively, step by step, with
@@ -58,7 +60,21 @@ func (a darwinApplier) Apply(r Rendered) error {
 	if len(r.Apply) == 0 {
 		return nil
 	}
-	if err := a.runSteps(r.Apply); err != nil {
+	// A DoH plan writes or downloads the profile and opens it. Both happen at an absolute
+	// path in a fresh directory of the apply's own (see stageMobileconfig), never at the
+	// bare name in the directory the command was run from.
+	steps, stageDir, err := stageMobileconfig(r.Apply)
+	if err != nil {
+		return err
+	}
+	if err := a.runSteps(steps); err != nil {
+		var opened stagedOpenError
+		if stageDir != "" && !errors.As(err, &opened) {
+			// Nothing was staged for approval, so nothing in the directory is wanted. Once
+			// `open` has run, the directory stays: macOS reads the profile after open has
+			// returned, and on a headless session the error names the file to double-click.
+			_ = os.RemoveAll(stageDir)
+		}
 		if r.Mode == ModeDNS53 {
 			// A step that failed part way (a service networksetup refused, say)
 			// must not leave some services pointed at us and others not: put
@@ -122,7 +138,7 @@ func darwinStep(s Step) error {
 	if len(s.Cmd) > 0 && s.Cmd[0] == "open" && len(s.Cmd) > 1 {
 		// Headless session (ssh): the profile is staged and valid; the double-
 		// click plus the System Settings approval is all that remains.
-		return fmt.Errorf("could not open the staged profile (no GUI session?): %v; it is saved at %s - double-click it, then approve it under System Settings > General > VPN & Device Management", err, s.Cmd[len(s.Cmd)-1])
+		return stagedOpenError{fmt.Sprintf("could not open the staged profile (no GUI session?): %v; it is saved at %s - double-click it, then approve it under System Settings > General > VPN & Device Management", err, s.Cmd[len(s.Cmd)-1])}
 	}
 	return fmt.Errorf("step %q failed: %w", s.String(), err)
 }
@@ -141,15 +157,26 @@ func darwinGuardsPass(s Step) bool {
 	return true
 }
 
+// stagedOpenError is the failure of the step that opens a staged profile: the profile is on disk
+// and valid, so the apply keeps it (see Apply).
+type stagedOpenError struct{ msg string }
+
+func (e stagedOpenError) Error() string { return e.msg }
+
 func darwinWriteFile(f FileSpec) error {
+	mode := f.Mode
+	if mode == 0 {
+		mode = 0o644
+	}
+	if filepath.IsAbs(f.Path) && filepath.Base(f.Path) == darwinMobileconfigFile {
+		// The staged profile: a new file in the apply's own fresh directory, created
+		// O_EXCL with no link followed (writeStagedFile).
+		return writeStagedFile(f.Path, []byte(f.Content), mode)
+	}
 	if dir := filepath.Dir(f.Path); dir != "." && dir != "/" {
 		if err := darwinMkdirAll(dir, 0o755); err != nil {
 			return err
 		}
-	}
-	mode := f.Mode
-	if mode == 0 {
-		mode = 0o644
 	}
 	return darwinWrite(f.Path, []byte(f.Content), mode)
 }
@@ -203,7 +230,7 @@ func realDarwinRunCmd(argv []string) error {
 	if len(argv) == 0 {
 		return nil
 	}
-	cmd := exec.Command(argv[0], argv[1:]...)
+	cmd := sysexec.Command(argv[0], argv[1:]...)
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr

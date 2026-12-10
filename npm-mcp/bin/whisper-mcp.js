@@ -156,6 +156,51 @@ function cacheDir() {
   return path.join(base, 'whisper-mcp', VERSION);
 }
 
+/**
+ * Running as root, the cache must be root's alone, or the reason it is not.
+ *
+ * A sudo that keeps the invoking user's HOME (macOS by default, or `sudo -E`) points root's cache
+ * at a directory the user owns. Then the user can swap the cached binary between the moment it is
+ * hashed and the moment it is started, or leave a link where the digest stamp is written, and root
+ * runs or writes what the user chose. So every existing directory on the cache path, once its
+ * links are resolved, must be owned by root and writable by nobody else (a root-owned sticky
+ * directory such as /tmp is allowed: nobody can replace a root-owned entry in it). Anyone else
+ * gets null: an ordinary user's cache is theirs to manage.
+ */
+function rootCacheProblem(dir, uid) {
+  if (uid !== 0) return null;
+  let existing = dir;
+  while (!fs.existsSync(existing)) {
+    const up = path.dirname(existing);
+    if (up === existing) break;
+    existing = up;
+  }
+  let real;
+  try {
+    real = fs.realpathSync(existing);
+  } catch (e) {
+    return `${existing} cannot be resolved: ${e.message}`;
+  }
+  for (let d = real; ; d = path.dirname(d)) {
+    const st = fs.statSync(d);
+    const sticky = (st.mode & 0o1000) !== 0;
+    if (st.uid !== 0 || ((st.mode & 0o022) !== 0 && !sticky)) {
+      return `${d} is owned by uid ${st.uid} with mode ${(st.mode & 0o7777).toString(8)}`;
+    }
+    if (path.dirname(d) === d) return null;
+  }
+}
+
+/**
+ * Record the digest of the verified binary. A fresh random name with an exclusive create, then a
+ * rename over the stamp: a link left at the stamp's name is replaced, never written through.
+ */
+function writeStamp(stamp, digest) {
+  const tmp = path.join(path.dirname(stamp), `.whisper.${crypto.randomBytes(8).toString('hex')}.sha256.part`);
+  fs.writeFileSync(tmp, `${digest}\n`, { flag: 'wx', mode: 0o600 });
+  fs.renameSync(tmp, stamp);
+}
+
 function sha256(buf) {
   return crypto.createHash('sha256').update(buf).digest('hex');
 }
@@ -187,6 +232,16 @@ async function ensureBinary() {
   const dir = cacheDir();
   const exe = path.join(dir, process.platform === 'win32' ? 'whisper.exe' : 'whisper');
   const stamp = `${exe}.sha256`;
+
+  if (process.platform !== 'win32' && typeof process.getuid === 'function') {
+    const problem = rootCacheProblem(dir, process.getuid());
+    if (problem) {
+      die(
+        'running as root, the Whisper CLI cache must belong to root, and it does not.',
+        `  ${problem}\n  Run whisper-mcp as your own user, or with \`sudo -H\` so the cache is root's own.`
+      );
+    }
+  }
 
   // A cached binary is re-hashed against the digest we recorded when we verified it. Trusting
   // the cache because it exists would mean anyone who can write the cache path gets code
@@ -249,7 +304,7 @@ async function ensureBinary() {
   const tmp = path.join(dir, `.whisper.${crypto.randomBytes(8).toString('hex')}.part`);
   fs.writeFileSync(tmp, bin, { flag: 'wx', mode: 0o700 });
   fs.renameSync(tmp, exe);
-  fs.writeFileSync(stamp, `${got}\n`, { mode: 0o600 });
+  writeStamp(stamp, got);
   note(`verified sha256 ${got.slice(0, 16)}... and cached at ${exe}`);
   return exe;
 }
@@ -303,5 +358,5 @@ async function main() {
 if (require.main === module) {
   main().catch((e) => die(e && e.stack ? e.stack : String(e)));
 } else {
-  module.exports = { TARGETS, HEX64, cliArgs, judgePinned, parseSum, pinnedDigest };
+  module.exports = { TARGETS, HEX64, cliArgs, judgePinned, parseSum, pinnedDigest, rootCacheProblem, writeStamp };
 }

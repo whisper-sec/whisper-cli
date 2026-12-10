@@ -37,14 +37,14 @@ func (t *Tunnel) monitor() {
 	const maxBackoff = 60 * time.Second
 	backoff := baseBackoff
 	var nextReconnect time.Time // earliest time we may force the next reconnect
-	var stall stallTracker      // counts consecutive failed re-handshakes, so the note can escalate
+	var stall stallTracker      // counts consecutive failed re-handshakes, so the note can step up
 
 	// Consecutive forced reconnects that have not produced a handshake. Re-pointing the peer
 	// endpoint cannot fix a dead UDP SOCKET, and on a laptop that is the common case: sleep, or
 	// a change of network, leaves the device with sockets that will never carry another packet.
 	// Observed on 2026-09-03, a session reached re-handshake attempt 183 over two hours without
 	// once recovering, because every attempt was IpcSet(update_only) against the same dead bind.
-	// After rebindAfter fruitless attempts we escalate to BindUpdate, which closes and re-opens
+	// After rebindAfter fruitless attempts we step up to BindUpdate, which closes and re-opens
 	// the sockets and clears each peer's cached source address, then let the backoff continue.
 	const rebindAfter = rebindAfterAttempts
 	sinceRebind := 0
@@ -80,9 +80,9 @@ func (t *Tunnel) monitor() {
 			if !nextReconnect.IsZero() && now.Before(nextReconnect) {
 				continue
 			}
-			// Escalate before trying the same thing a fourth time. A re-pointed endpoint on a
+			// Step up before trying the same thing a fourth time. A re-pointed endpoint on a
 			// dead socket is the same non-answer however many times it is repeated.
-			sinceRebind = t.escalateIfStuck(sinceRebind, rebindAfter)
+			sinceRebind = t.rebindIfStuck(sinceRebind, rebindAfter)
 			if err := t.setPeerEndpoint(); err != nil {
 				t.note("whisper: WireGuard tunnel re-handshake failed, retrying…")
 			} else {
@@ -346,7 +346,7 @@ func (t *Tunnel) note(format string, args ...any) {
 const stallNoteAfter = 3
 
 // stallTracker turns a run of failed re-handshakes into ONE sentence, and it is separate from
-// the monitor loop so the escalation can be tested without a live WireGuard device.
+// the monitor loop so the rebind can be tested without a live WireGuard device.
 //
 // What a person saw when the tunnel could not come up was "WireGuard tunnel idle -
 // re-handshaking (attempt 1…2…3…)" and then, from the verify step, a line about their session
@@ -386,15 +386,15 @@ func (s *stallTracker) recovered() {
 	s.consecutive, s.said = 0, false
 }
 
-// escalateIfStuck counts one more fruitless forced reconnect and, once repeating the same
+// rebindIfStuck counts one more fruitless forced reconnect and, once repeating the same
 // re-point has clearly stopped helping, re-opens the device's UDP sockets. It returns the new
-// counter, reset to zero on the tick that escalated so the next escalation is another full run
+// counter, reset to zero on the tick that rebound so the next rebind is another full run
 // away rather than every tick.
 //
-// Separate from the monitor loop for the same reason stallTracker is: the escalation can then be
+// Separate from the monitor loop for the same reason stallTracker is: the rebind can then be
 // driven by a test without a live WireGuard device, which is the only way anyone can show it
 // actually fires. The defect it exists for went two hours and 183 attempts without firing at all.
-func (t *Tunnel) escalateIfStuck(sinceRebind, threshold int) int {
+func (t *Tunnel) rebindIfStuck(sinceRebind, threshold int) int {
 	sinceRebind++
 	if sinceRebind <= threshold {
 		return sinceRebind
@@ -516,7 +516,7 @@ func (t *Tunnel) Rebinds() int {
 
 // rebind re-opens the device's UDP sockets, through the seam so a test can observe it. A tunnel
 // built without one (a unit test's zero value) reports success and changes nothing, which keeps
-// the escalation from being the reason an unrelated test panics.
+// the rebind from being the reason an unrelated test panics.
 func (t *Tunnel) rebind() error {
 	if t.rebindUDP == nil {
 		return nil

@@ -145,8 +145,14 @@ func runMCPInstall(dir string) error {
 	}
 	var wrote []string
 	for _, t := range targets {
-		if err := os.MkdirAll(filepath.Dir(t.path), 0o755); err != nil {
-			return fmt.Errorf("could not create %s: %w", filepath.Dir(t.path), err)
+		if dir := filepath.Dir(t.path); filepath.Clean(dir) == filepath.Clean(root) {
+			if err := os.MkdirAll(dir, 0o755); err != nil {
+				return fmt.Errorf("could not create %s: %w", dir, err)
+			}
+		} else if err := projcfg.EnsureProjectDir(dir, root, 0o755); err != nil {
+			// A subdirectory such as .cursor gets the same guard as .whisper and .claude: it
+			// must be a real directory inside the project, never a link to somewhere else.
+			return err
 		}
 		res, err := projcfg.MergeJSONServer(t.path, "mcpServers", "whisper", mcpServerEntry())
 		if err != nil {

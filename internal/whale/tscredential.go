@@ -30,7 +30,7 @@ import (
 //
 // What the plan records is Fingerprint: the first 12 hex of the SHA-256 of the secret.
 // Twelve hex is 48 bits, which is plenty to catch "you ran apply with a different
-// credential than you planned with" and far too little to attack the key with.
+// credential than you planned with" and far too little to recover the key from.
 
 // CredentialKind names how the credential authenticates.
 type CredentialKind string

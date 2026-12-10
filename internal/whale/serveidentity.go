@@ -252,15 +252,15 @@ func (c *IdentityCache) evictLocked() {
 		addr netip.Addr
 		at   time.Time
 	}
-	victims := make([]aged, 0, len(c.entries))
+	oldest := make([]aged, 0, len(c.entries))
 	for addr, e := range c.entries {
 		if e.inflight != nil {
 			continue
 		}
-		victims = append(victims, aged{addr, e.at})
+		oldest = append(oldest, aged{addr, e.at})
 	}
-	sort.Slice(victims, func(i, j int) bool { return victims[i].at.Before(victims[j].at) })
-	for _, v := range victims {
+	sort.Slice(oldest, func(i, j int) bool { return oldest[i].at.Before(oldest[j].at) })
+	for _, v := range oldest {
 		if len(c.entries) <= c.opt.MaxEntries {
 			return
 		}

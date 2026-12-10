@@ -40,6 +40,13 @@ import (
 // daemon's. A run that ends leaving containment records or lock holders there fails, since what
 // they name was not undone.
 func TestMain(m *testing.M) {
+	// A suite started under sudo (the CI root legs, a developer's `sudo go test`) would otherwise
+	// hand every test the invoker's sudo identity, and the code reads it: a --user service under a
+	// sudo is refused, a sudo login is adopted, a session is granted to SUDO_UID. Each test that
+	// models a sudo sets these itself, so the suite starts as a plain root shell or a plain login.
+	for _, k := range []string{"SUDO_USER", "SUDO_UID", "SUDO_GID", "SUDO_COMMAND", "SUDO_HOME", "PKEXEC_UID"} {
+		_ = os.Unsetenv(k)
+	}
 	machine, err := os.MkdirTemp("", "whisper-cli-machine-sessions-")
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "TestMain: refusing to run: no scratch machine registry:", err)

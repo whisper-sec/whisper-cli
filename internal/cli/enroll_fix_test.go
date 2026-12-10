@@ -826,7 +826,7 @@ func TestMarkerAndSavedAgentWritesAreAtomic(t *testing.T) {
 			t.Fatalf("%s is not private: %v", p, err)
 		}
 	}
-	if _, st := client.ReadBoundFileStrict(""); st != client.BoundComplete {
+	if _, st, _ := client.ReadBoundFileStrict(""); st != client.BoundComplete {
 		t.Fatalf("the written marker is not a whole record: %v", st)
 	}
 }

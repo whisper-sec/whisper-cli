@@ -43,6 +43,100 @@ say()  { printf 'whisper: %s\n' "$*" >&2; }
 die()  { printf 'whisper: %s\n' "$*" >&2; exit 1; }
 vsay() { if [ "${VERBOSE:-0}" = "1" ]; then printf 'whisper: %s\n' "$*" >&2; fi; }
 
+# >>> privileged-paths
+# ROOT NEVER FOLLOWS A PATH SOMEBODY ELSE CONTROLS. Run as root (`curl ... | sudo sh`, an RMM
+# agent), this script works in places that can belong to another account: sudo keeps HOME on
+# macOS and under -E, and a Homebrew Mac hands /usr/local/bin to the console user. Root does not
+# write, read, delete or run through a path that account can change. So:
+#   - work under a path another account controls runs AS that account (as_owner), where a link
+#     leads only where they could already go and the kernel decides;
+#   - where we cannot become them, the path is left alone and the caller says what to run instead;
+#   - root runs only a binary that only root can change (uninstall.sh's root_exec_path; install.sh
+#     runs only the copy it just put in such a directory).
+# Not root: every helper runs the command directly, because the kernel already bounds us.
+
+# path_trust PATH -> "root", "user NAME" or "open", judged over every directory from PATH up to
+# /, twice: as written, each component as itself (so a link counts as its owner's), and as the
+# kernel resolves the part that exists. "user NAME" is the deepest component another account
+# owns. "open" means root owns them all but one can be changed by a group, or by everyone without
+# the sticky bit, so there is nobody to become and root has to stay out. "root" means only root
+# can change any of them; a directory writable only by group 0 (root on Linux, wheel on macOS)
+# counts as root's, because that group is root's own. A missing component is skipped: whoever controls the existing directory
+# above it decides what will appear there.
+path_trust() {
+  case "$1" in /*) _pt_a="$1" ;; *) _pt_a="$(pwd)/$1" ;; esac
+  _pt_e="$_pt_a"
+  while [ ! -d "$_pt_e" ] && [ "$_pt_e" != / ]; do _pt_e="$(dirname "$_pt_e")"; done
+  _pt_r="$(cd "$_pt_e" 2>/dev/null && pwd -P)" || _pt_r=""
+  _pt_user=""; _pt_open=0
+  for _pt_walk in written resolved; do
+    if [ "$_pt_walk" = written ]; then _pt_p="$_pt_a"; else _pt_p="$_pt_r"; fi
+    [ -n "$_pt_p" ] || { _pt_open=1; continue; }
+    while :; do
+      if [ -e "$_pt_p" ] || [ -L "$_pt_p" ]; then
+        _pt_i="$(ls -ldn "$_pt_p" 2>/dev/null | awk 'NR==1{print $1" "$3" "$4}')"
+        _pt_m="${_pt_i%% *}"; _pt_u="${_pt_i#* }"; _pt_g="${_pt_u#* }"; _pt_u="${_pt_u%% *}"
+        if [ -z "$_pt_i" ]; then
+          _pt_open=1
+        elif [ "$_pt_u" != 0 ]; then
+          [ -n "$_pt_user" ] || _pt_user="$(ls -ld "$_pt_p" 2>/dev/null | awk 'NR==1{print $3}')"
+        else
+          case "$_pt_m" in
+            l*) : ;;                              # a link's mode means nothing; its owner and target do
+            d????????[tT]*) : ;;                  # sticky: nobody else can rename what root owns in it
+            ????????w*) _pt_open=1 ;;
+            ?????w*) [ "$_pt_g" = 0 ] || _pt_open=1 ;;  # writable by group 0 (root, wheel) is still root's
+          esac
+        fi
+      fi
+      [ "$_pt_p" = / ] && break
+      _pt_p="$(dirname "$_pt_p")"
+    done
+  done
+  if [ -n "$_pt_user" ]; then printf 'user %s' "$_pt_user"
+  elif [ "$_pt_open" = 1 ]; then printf 'open'
+  else printf 'root'; fi
+}
+
+# as_owner PATH CMD... - run CMD with the reach of whoever controls PATH (see path_trust): as
+# ourselves when we are not root or only root controls it, otherwise as the account that does,
+# through sudo or runuser. Returns 125 WITHOUT running CMD when root must stay out and cannot
+# become anybody; the caller says what to run by hand. Every path CMD names is absolute: it runs
+# from /, because the account may not be able to enter our working directory.
+as_owner() {
+  _ao_path="$1"; shift
+  if [ "$(id -u 2>/dev/null)" != 0 ]; then "$@"; return; fi
+  _ao_t="$(path_trust "$_ao_path")"
+  case "$_ao_t" in
+    root)     "$@"; return ;;
+    "user "*) _ao_u="${_ao_t#user }" ;;
+    *)        return 125 ;;
+  esac
+  case "$_ao_u" in ''|*[!A-Za-z0-9._-]*) return 125 ;; esac
+  case "$_ao_u" in *[!0-9]*) _ao_s="$_ao_u" ;; *) _ao_s="#$_ao_u" ;; esac
+  if command -v sudo >/dev/null 2>&1 && sudo -n -u "$_ao_s" true >/dev/null 2>&1; then
+    (cd / && sudo -n -u "$_ao_s" -- "$@"); return
+  fi
+  if command -v runuser >/dev/null 2>&1 && runuser -u "$_ao_u" -- true >/dev/null 2>&1; then
+    (cd / && runuser -u "$_ao_u" -- "$@"); return
+  fi
+  return 125
+}
+
+# The writer every file in a home goes through, run as that home's owner: a fresh name from
+# mktemp beside the target (created exclusively), filled from stdin, then renamed over the
+# target. A rename replaces whatever sits at the name, link or not, and never writes through it.
+# $1 is the file, $2 the umask for it.
+PUT_FILE='umask "$2"; d=$(dirname "$1"); mkdir -p "$d" || exit 1
+t=$(mktemp "$1.XXXXXX") || exit 1
+if cat > "$t" && mv -f "$t" "$1"; then exit 0; fi
+rm -f "$t"; exit 1'
+# put_file FILE UMASK < content
+put_file() { as_owner "$(dirname "$1")" sh -c "$PUT_FILE" sh "$1" "$2"; }
+# get_file FILE: print FILE when it is a regular file, read with its owner's reach.
+get_file() { as_owner "$(dirname "$1")" sh -c '[ -f "$1" ] && cat "$1"' sh "$1" 2>/dev/null; }
+# <<< privileged-paths
+
 # --- defaults (all overridable; zero-config by default) --------------------------
 # CLI_BASE is where the binary + sha256 + asc live. DEFAULT = our own /dl, which comes
 # out of the same build as the service we run.
@@ -119,13 +213,40 @@ done
 # $HOME/.local/bin, which is right and writable for them. An explicit --dir or WHISPER_DIR still
 # wins for both, and if /usr/local/bin is somehow not writable we fall back rather than fail:
 # the door never refuses to open.
-if [ -z "$DEST_DIR" ]; then
-  _euid=$(id -u 2>/dev/null || echo 1)
-  if [ "$_euid" = 0 ] && mkdir -p /usr/local/bin 2>/dev/null && [ -w /usr/local/bin ]; then
-    DEST_DIR=/usr/local/bin
+#
+# Root also only installs where nobody else can change the directory, because root goes on to
+# RUN the binary it put down and runs only a file that only root can change. On a Homebrew Mac
+# /usr/local/bin belongs to the console user, so root installs to /opt/whisper/bin there (the
+# installer package's own directory), and the PATH fix below puts that on the user's PATH. An explicit --dir that
+# another account controls is refused rather than quietly moved.
+#
+# /opt/whisper/bin comes BEFORE root's own $HOME/.local/bin. A Debian /usr/local/bin is
+# root:staff 2775, which root must stay out of, and /root/.local/bin is a directory no other
+# account can even enter, so a binary there runs for root and nobody else.
+_euid=$(id -u 2>/dev/null || echo 1)
+ROOT_MOVED=0
+case "$DEST_DIR" in ''|/*) ;; *) DEST_DIR="$(pwd)/$DEST_DIR" ;; esac
+if [ "$_euid" = 0 ]; then
+  if [ -z "$DEST_DIR" ]; then
+    for _cand in /usr/local/bin /opt/whisper/bin "$HOME/.local/bin"; do
+      [ "$(path_trust "$_cand")" = root ] || continue
+      if ( umask 022; mkdir -p "$_cand" ) 2>/dev/null && [ -w "$_cand" ]; then DEST_DIR="$_cand"; break; fi
+    done
+    [ -n "$DEST_DIR" ] || die "found no directory only root can change to install into (tried /usr/local/bin, /opt/whisper/bin and $HOME/.local/bin) - pass one with --dir."
+    if [ "$DEST_DIR" != /usr/local/bin ] && [ "$(path_trust /usr/local/bin)" != root ]; then
+      ROOT_MOVED=1
+      say "installing to $DEST_DIR: another account can change /usr/local/bin, so root does not install there"
+    fi
   else
-    DEST_DIR="$HOME/.local/bin"
+    _trust="$(path_trust "$DEST_DIR")"
+    if [ "$_trust" != root ]; then
+      case "$_trust" in "user "*) _who="${_trust#user }" ;; *) _who="an account other than root" ;; esac
+      die "refusing to install into $DEST_DIR as root: $_who can change it, and root installs only where nobody else can. Pick a directory only root can change (the default, /usr/local/bin, usually is), or run the installer without sudo."
+    fi
+    ( umask 022; mkdir -p "$DEST_DIR" ) 2>/dev/null || die "couldn't create $DEST_DIR - pick another with --dir."
   fi
+elif [ -z "$DEST_DIR" ]; then
+  DEST_DIR="$HOME/.local/bin"
 fi
 
 DEST="$DEST_DIR/whisper"
@@ -373,8 +494,17 @@ pgp_verify() {
     say "verified the sha256 checksum only: the PGP signature could not be fetched, so it was not checked"
     return 0
   fi
-  _root="$(mktemp -d 2>/dev/null || echo "${TMPDIR:-/tmp}/whisper-gpg.$$")"
-  mkdir -p "$_root" 2>/dev/null || true
+  # The private keyring lives in a fresh directory from mktemp -d, and nowhere else: a guessable
+  # fallback name is one somebody can create first. Run as root, it goes under /tmp unless only
+  # root can change $TMPDIR, because whoever owns the directory a temp dir sits in can rename it
+  # away and put a link in its place.
+  _tbase="${TMPDIR:-/tmp}"
+  if [ "$(id -u 2>/dev/null)" = 0 ] && [ "$(path_trust "$_tbase")" != root ]; then _tbase=/tmp; fi
+  if ! _root="$(mktemp -d "${_tbase%/}/whisper-gpg.XXXXXX" 2>/dev/null)" || [ -z "$_root" ]; then
+    rm -f "$_asc" 2>/dev/null || true
+    say "verified the sha256 checksum only: couldn't create a private keyring, so the PGP signature was not checked"
+    return 0
+  fi
   chmod 700 "$_root" 2>/dev/null || true
   _home=""
   if pgp_import_pinned "$PGP_KEY_URL" "$_root/primary"; then
@@ -444,7 +574,9 @@ install_binary() {
   detect_platform
   url="$(asset_url "$OS" "$ARCH")"
   mkdir -p "$DEST_DIR" || die "couldn't create $DEST_DIR - pick another with --dir."
-  tmp="$DEST.tmp.$$"
+  # A fresh name made exclusively by mktemp, never a guessable one: a name somebody can predict
+  # is a name they can plant a link at first, and the download below opens it for writing.
+  tmp="$(mktemp "$DEST.tmp.XXXXXX" 2>/dev/null)" || die "couldn't create a temporary file in $DEST_DIR - pick another dir with --dir."
   vsay "downloading $url"
   # fetch_pinning, not fetch: this is the first of three files from the same origin, and
   # it pins the checksum + signature to whichever origin serves this one.
@@ -486,6 +618,40 @@ install_binary() {
   fi
 }
 
+# retire_stale_copy - the copy an older root install left in /usr/local/bin.
+#
+# An older install may have left a copy in /usr/local/bin. When root installs to
+# /opt/whisper/bin that real binary stays where it was, and it is
+# what every service, launchd job and cron entry that runs `whisper` by name finds first. So,
+# acting as the owner of /usr/local/bin (as_owner, so their reach and no more), a regular file
+# there that is a Whisper binary becomes a link to the one just installed, the layout the macOS
+# package uses. A link is left alone (it is that layout already, or the owner's choice), and so
+# is a file that is not ours: another tool is called whisper too. When the owner cannot be acted
+# as, one line names the copy and the command that removes it.
+retire_stale_copy() {
+  [ "$ROOT_MOVED" = 1 ] || return 0
+  _sl=/usr/local/bin/whisper
+  [ "$DEST" != "$_sl" ] || return 0
+  [ -f "$_sl" ] && [ ! -L "$_sl" ] || return 0
+  _st="$(path_trust /usr/local/bin)"
+  _as=""; case "$_st" in "user "*) _as=" as ${_st#user }" ;; esac
+  _src=0
+  as_owner /usr/local/bin grep -q 'security.whisper/cli' "$_sl" 2>/dev/null || _src=$?
+  case "$_src" in
+    0) ;;
+    1) say "left $_sl alone: it is not a Whisper binary, but services, launchd jobs and cron that run \`whisper\` by name find it before $DEST"; return 0 ;;
+    *) say "an older whisper at $_sl still runs for services, launchd jobs and cron; remove it$_as with: rm -f $_sl"; return 0 ;;
+  esac
+  _src=0
+  as_owner /usr/local/bin ln -sfn "$DEST" "$_sl" 2>/dev/null || _src=$?
+  if [ "$_src" = 0 ] && [ -L "$_sl" ] && [ "$(readlink "$_sl" 2>/dev/null)" = "$DEST" ]; then
+    say "replaced the older copy at $_sl with a link to $DEST"
+  else
+    say "an older whisper at $_sl still runs for services, launchd jobs and cron; remove it$_as with: rm -f $_sl"
+  fi
+  return 0
+}
+
 # =================================================================================
 # THE PATH FIX - never just print a tip.
 #   (a) future shells: edit the RIGHT rc files idempotently (removable marker block);
@@ -513,30 +679,39 @@ block_for() {
 # already present it is REPLACED (never a second appended); otherwise it is appended.
 # Creates the file (and its parent dir) if missing. Liberal: a read-only HOME just
 # warns and degrades - the live-PATH + exec path still works (the door never fails).
+#
+# The edit runs as whoever owns the file's directory (as_owner, under "privileged-paths"
+# above), so a run as root with somebody else's HOME edits their files with their reach and
+# no more. The replacement is written to a fresh mktemp name beside the file, given the
+# file's own mode, and renamed over it.
+RC_EDIT='umask 022; f=$1; d=$(dirname "$f")
+mkdir -p "$d" 2>/dev/null || exit 2
+# Only a regular file is edited: opening a FIFO or a device to append would block or write
+# somewhere that is not a shell file.
+if [ -e "$f" ] && [ ! -f "$f" ]; then exit 1; fi
+if [ -f "$f" ] && grep -qF "$2" "$f" 2>/dev/null; then
+  t=$(mktemp "$f.XXXXXX") || exit 1
+  cp -p "$f" "$t" 2>/dev/null || :
+  if awk -v b="$2" -v e="$3" -v repl="$4" '"'"'
+    $0==b {inb=1; print repl; next}
+    inb && $0==e {inb=0; next}
+    !inb {print}
+  '"'"' "$f" > "$t" && mv -f "$t" "$f"; then exit 0; fi
+  rm -f "$t"; exit 1
+fi
+{ printf "\n%s\n" "$4" >> "$f"; } 2>/dev/null'
 edit_rc() {
   _f="$1"
-  _dir="$(dirname "$_f")"
-  mkdir -p "$_dir" 2>/dev/null || { vsay "can't create $_dir - skipping $_f"; return 0; }
   _new="$(block_for "$_f")"
-  if [ -f "$_f" ] && grep -qF "$MARK_BEGIN" "$_f" 2>/dev/null; then
-    # Replace the existing block (between the markers, inclusive) with the fresh one.
-    _t="$_f.whisper.$$"
-    if awk -v b="$MARK_BEGIN" -v e="$MARK_END" -v repl="$_new" '
-      $0==b {inb=1; print repl; next}
-      inb && $0==e {inb=0; next}
-      !inb {print}
-    ' "$_f" > "$_t" 2>/dev/null && mv -f "$_t" "$_f" 2>/dev/null; then
-      EDITED="$EDITED $_f"
-    else
-      rm -f "$_t" 2>/dev/null || true; vsay "couldn't update $_f (read-only?) - skipping"
-    fi
-  else
-    if { printf '\n%s\n' "$_new" >> "$_f"; } 2>/dev/null; then
-      EDITED="$EDITED $_f"
-    else
-      vsay "couldn't write $_f (read-only?) - skipping"
-    fi
-  fi
+  _rc=0
+  as_owner "$(dirname "$_f")" sh -c "$RC_EDIT" sh "$_f" "$MARK_BEGIN" "$MARK_END" "$_new" 2>/dev/null || _rc=$?
+  case "$_rc" in
+    0)   EDITED="$EDITED $_f" ;;
+    2)   vsay "can't create $(dirname "$_f") - skipping $_f" ;;
+    125) RC_LEFT="$RC_LEFT $_f" ;;
+    *)   vsay "couldn't update $_f (read-only?) - skipping" ;;
+  esac
+  return 0
 }
 
 # login_shell_name → the user's login shell basename (sh/bash/zsh/fish/dash/…). Honors
@@ -560,6 +735,7 @@ zsh_dir() { printf '%s' "${ZDOTDIR:-$HOME}"; }
 # already exists), always including ~/.profile as a universal floor.
 fix_path() {
   EDITED=""
+  RC_LEFT=""
   [ "$NO_PATH" = "1" ] && { say "skipping PATH edits (--no-path)."; return 0; }
 
   # We deliberately do NOT short-circuit when DEST_DIR is already on the CURRENT PATH.
@@ -591,6 +767,9 @@ fix_path() {
     *)  _fishcfg="$HOME/.config/fish" ;;
   esac
   edit_rc "$_fishcfg/config.fish"
+  if [ -n "$RC_LEFT" ]; then
+    say "left your shell files alone: they belong to another account, and this run as root could not act as it. As that account, run: $(reactivation_line) (or re-run the installer without sudo)"
+  fi
   return 0
 }
 
@@ -606,25 +785,45 @@ reactivation_line() {
 # _probe SHELLPATH FLAG CMD - spawn the shell ENV-SCRUBBED (DEST_DIR removed from PATH)
 # as a fresh login+interactive shell and run CMD. Succeeds ONLY if the installer's rc
 # edits put whisper back - never via an inherited live PATH. $_scrub is set by self_verify.
+# The probe starts a login shell that sources the rc files in $HOME, so it runs as whoever owns
+# $HOME, never as root.
+# WHISPER_INSTALLED carries the path just installed into the probe as data, so the check below
+# compares files without quoting a path into a command line.
 _probe() {
   if [ -n "${ZDOTDIR:-}" ]; then
-    env -i HOME="$HOME" TERM="${TERM:-xterm}" ZDOTDIR="$ZDOTDIR" PATH="$_scrub" "$1" "$2" "$3" >/dev/null 2>&1
+    as_owner "$HOME" env -i HOME="$HOME" TERM="${TERM:-xterm}" ZDOTDIR="$ZDOTDIR" PATH="$_scrub" WHISPER_INSTALLED="$DEST" "$1" "$2" "$3" >/dev/null 2>&1
   else
-    env -i HOME="$HOME" TERM="${TERM:-xterm}" PATH="$_scrub" "$1" "$2" "$3" >/dev/null 2>&1
+    as_owner "$HOME" env -i HOME="$HOME" TERM="${TERM:-xterm}" PATH="$_scrub" WHISPER_INSTALLED="$DEST" "$1" "$2" "$3" >/dev/null 2>&1
   fi
 }
 
 # self_verify - spawn a FRESH login+interactive shell of each available type, with the
-# environment SCRUBBED of DEST_DIR, and assert `whisper` resolves. Returns 0 only if every
-# spawned shell finds it. (The env-scrub is essential: without it the probe inherits
-# main's live PATH and false-passes.)
+# environment SCRUBBED of DEST_DIR, and assert `whisper` resolves to THE BINARY JUST INSTALLED
+# (test -ef: the same file, so a link to it counts and an older copy earlier on PATH does not).
+# Returns 0 only if every spawned shell finds it. (The env-scrub is essential: without it the
+# probe inherits main's live PATH and false-passes.)
 self_verify() {
   _ok=0   # 0 = success (shell convention); set to 1 the moment any spawned shell fails
+  # A login shell opens every startup file below, and opening a FIFO blocks for ever (an
+  # interactive bash even ignores the TERM a timeout would send). So a startup file that is
+  # not a regular file means no probe at all: it would hang the install, not test it.
+  _zd="${ZDOTDIR:-$HOME}"
+  for _sf in "$HOME/.profile" "$HOME/.bashrc" "$HOME/.bash_profile" "$HOME/.bash_login" \
+             "$_zd/.zshenv" "$_zd/.zprofile" "$_zd/.zshrc" "$_zd/.zlogin" "$HOME/.config/fish/config.fish"; do
+    if [ -e "$_sf" ] && [ ! -f "$_sf" ]; then
+      vsay "$_sf is not a regular file - skipping the fresh-shell check"
+      return 0
+    fi
+  done
   _sh="$(login_shell_name)"
   FAILED_SHELL=""
   # The PATH the probes inherit, with DEST_DIR removed - only an rc edit can re-add it.
   _scrub="$(printf '%s' ":$PATH:" | sed "s|:$DEST_DIR:|:|g; s|^:*||; s|:*\$||")"
   [ -n "$_scrub" ] || _scrub="/usr/local/bin:/usr/bin:/bin"
+  # shellcheck disable=SC2016  # expanded by the probe shell, from its own environment
+  _sh_is_ours='_w=$(command -v whisper) && [ "$_w" -ef "$WHISPER_INSTALLED" ]'
+  # shellcheck disable=SC2016  # fish syntax, expanded by fish; the external test has -ef everywhere
+  _fish_is_ours='command test (command -s whisper) -ef "$WHISPER_INSTALLED"'
   _checked=""
   for cand in "$_sh" bash zsh fish sh; do
     case " $_checked " in *" $cand "*) continue ;; esac
@@ -632,9 +831,9 @@ self_verify() {
     _shbin="$(command -v "$cand" 2>/dev/null)" || continue
     [ -n "$_shbin" ] || continue
     case "$cand" in
-      fish)        if _probe "$_shbin" -lc 'type -q whisper';        then vsay "verified in fish";  else _ok=1; FAILED_SHELL="$FAILED_SHELL $cand"; fi ;;
-      sh|dash|ash) if _probe "$_shbin" -lc 'command -v whisper';     then vsay "verified in $cand"; else _ok=1; FAILED_SHELL="$FAILED_SHELL $cand"; fi ;;
-      *)           if _probe "$_shbin" -lic 'command -v whisper';    then vsay "verified in $cand"; else _ok=1; FAILED_SHELL="$FAILED_SHELL $cand"; fi ;;
+      fish)        if _probe "$_shbin" -lc "$_fish_is_ours";          then vsay "verified in fish";  else _ok=1; FAILED_SHELL="$FAILED_SHELL $cand"; fi ;;
+      sh|dash|ash) if _probe "$_shbin" -lc "$_sh_is_ours";            then vsay "verified in $cand"; else _ok=1; FAILED_SHELL="$FAILED_SHELL $cand"; fi ;;
+      *)           if _probe "$_shbin" -lic "$_sh_is_ours";           then vsay "verified in $cand"; else _ok=1; FAILED_SHELL="$FAILED_SHELL $cand"; fi ;;
     esac
   done
   return "$_ok"
@@ -652,15 +851,22 @@ save_key() {
   [ -n "$_k" ] || _k="$ARG_KEY"
   [ -n "$_k" ] || _k="${WHISPER_API_KEY:-}"
   if [ -n "$_k" ]; then
-    ( umask 077; mkdir -p "$HOME/.config/whisper" && printf '%s' "$_k" > "$HOME/.config/whisper/key" ) \
-      2>/dev/null || vsay "couldn't save the key file - the binary will ask."
+    # put_file (under "privileged-paths" above): a fresh file renamed into place, written as
+    # whoever owns the directory, so it never writes through a link. The key goes on stdin.
+    _rc=0
+    printf '%s' "$_k" | put_file "$HOME/.config/whisper/key" 077 2>/dev/null || _rc=$?
+    if [ "$_rc" = 125 ]; then
+      say "didn't save your key: $HOME belongs to another account, and this run as root could not act as it. As that account, run: whisper login"
+      return 0
+    elif [ "$_rc" != 0 ]; then
+      vsay "couldn't save the key file - the binary will ask."
+    fi
     # Belt-and-braces: mirror the key to the legacy pre-rename path too, so an
     # endpoint that ends up with an OLDER cached binary (whose ladder reads only
     # ~/.config/whisper-ns/key) still resolves it from disk with no env present -
     # e.g. the documented no-env `curl -fsSL https://get.whisper.online/uninstall | sh` revoke.
     # uninstall.sh removes both copies; drop this once the renamed release is universal.
-    ( umask 077; mkdir -p "$HOME/.config/whisper-ns" && printf '%s' "$_k" > "$HOME/.config/whisper-ns/key" ) \
-      2>/dev/null || true
+    printf '%s' "$_k" | put_file "$HOME/.config/whisper-ns/key" 077 2>/dev/null || true
   fi
 }
 
@@ -770,9 +976,11 @@ fleet_autobind() {
   _cfgdir="$HOME/.config/whisper"
   _marker="$_cfgdir/bound"
   # Idempotent re-run: a prior bind is recorded in the marker - re-print it, zero calls.
-  if [ -f "$_marker" ]; then
-    _addr="$(sed -n 's/^address=//p' "$_marker" | head -n 1)"
-    _name="$(sed -n 's/^name=//p' "$_marker" | head -n 1)"
+  # Read with the reach of whoever owns the directory, never root's: see get_file.
+  _mtext="$(get_file "$_marker")" || _mtext=""
+  if [ -n "$_mtext" ]; then
+    _addr="$(printf '%s\n' "$_mtext" | sed -n 's/^address=//p' | head -n 1)"
+    _name="$(printf '%s\n' "$_mtext" | sed -n 's/^name=//p' | head -n 1)"
     if [ -n "$_addr" ]; then
       say "bound $_addr  (${_name:-no name}) [already bound]"
       BOUND=1
@@ -795,8 +1003,9 @@ fleet_autobind() {
   if "$DEST" enroll --help >/dev/null 2>&1; then
     if "$DEST" enroll --name "$_host" >/dev/null 2>&1; then
       # enroll wrote the marker; read back what it recorded rather than re-deriving it.
-      _addr="$(sed -n 's/^address=//p' "$_marker" 2>/dev/null | head -n 1)"
-      _name="$(sed -n 's/^name=//p' "$_marker" 2>/dev/null | head -n 1)"
+      _mtext="$(get_file "$_marker")" || _mtext=""
+      _addr="$(printf '%s\n' "$_mtext" | sed -n 's/^address=//p' | head -n 1)"
+      _name="$(printf '%s\n' "$_mtext" | sed -n 's/^name=//p' | head -n 1)"
       if [ -n "$_addr" ]; then
         say "bound $_addr  (${_name:-no reverse name yet})"
         BOUND=1
@@ -852,13 +1061,13 @@ fleet_autobind() {
   # never printed, never persisted (the endpoint keeps ONLY the key the RMM injected).
   _out=""
   # Record the bind (no secrets) so a re-run is idempotent and uninstall can revoke.
-  ( umask 077; mkdir -p "$_cfgdir" && printf 'mode=%s\naddress=%s\nname=%s\nagent=%s\nbound_at=%s\n' \
+  printf 'mode=%s\naddress=%s\nname=%s\nagent=%s\nbound_at=%s\n' \
       "$_mode" "$_addr" "$_fcrdns" "$_agent" "$(date -u +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || date)" \
-      > "$_marker" ) 2>/dev/null || vsay "couldn't write the bind marker - re-runs will re-check with the server"
+      | put_file "$_marker" 077 2>/dev/null || vsay "couldn't write the bind marker - re-runs will re-check with the server"
   # Pin the binary's chosen agent to THIS identity (so a later `whisper connect` binds
   # it with zero config) - but never clobber an agent a human already picked.
-  if [ -n "$_agent" ] && [ ! -f "$_cfgdir/agent" ]; then
-    ( umask 077; printf '%s' "$_agent" > "$_cfgdir/agent" ) 2>/dev/null || true
+  if [ -n "$_agent" ] && ! as_owner "$_cfgdir" test -e "$_cfgdir/agent" 2>/dev/null; then
+    printf '%s' "$_agent" | put_file "$_cfgdir/agent" 077 2>/dev/null || true
   fi
   say "bound $_addr  (${_fcrdns:-no reverse name yet})"
   BOUND=1
@@ -870,6 +1079,7 @@ fleet_autobind() {
 # =================================================================================
 say "installing…"
 install_binary
+retire_stale_copy
 save_key
 fix_path
 
@@ -890,9 +1100,10 @@ case ":$PATH:" in *":$DEST_DIR:"*) PARENT_HAD_DEST=1 ;; esac
 case ":$PATH:" in *":$DEST_DIR:"*) ;; *) PATH="$DEST_DIR:$PATH"; export PATH ;; esac
 
 # Self-verify in a fresh shell BEFORE we claim success (the headline-bug oracle).
-if [ "${NO_PATH:-0}" != "1" ]; then
+# Not when the rc files were left alone (see fix_path): there is nothing for a fresh shell to find.
+if [ "${NO_PATH:-0}" != "1" ] && [ -z "${RC_LEFT:-}" ]; then
   if ! self_verify; then
-    say "installed to $DEST, but a fresh ${FAILED_SHELL:-shell} didn't see it on PATH."
+    say "installed to $DEST, but \`whisper\` in a fresh ${FAILED_SHELL:-shell} is not that binary (missing from PATH, or another copy comes first)."
     say "to use it in THIS terminal now, run:  $(reactivation_line)"
     say "new terminals should already work; if not, re-run the installer."
     # Not fatal: the binary still works by absolute path; the door never fails.

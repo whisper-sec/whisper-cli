@@ -948,7 +948,9 @@ func readOwnRecord(path string) (sessionRecord, bool) {
 	if path == "" {
 		return rec, false
 	}
-	b, err := os.ReadFile(path)
+	// secfile.ReadFileTrusted: a root holder's record can live in a HOME the user kept, where a fifo at
+	// the name would stall the renew and a link would hand root another file to parse.
+	b, err := secfile.ReadFileTrusted(path)
 	if err != nil || json.Unmarshal(b, &rec) != nil || rec.PID != os.Getpid() {
 		return sessionRecord{}, false
 	}

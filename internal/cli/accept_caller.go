@@ -17,6 +17,7 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/whisper-sec/whisper-cli/internal/client"
+	"github.com/whisper-sec/whisper-cli/internal/secfile"
 	"github.com/whisper-sec/whisper-cli/internal/wgtun"
 )
 
@@ -114,21 +115,42 @@ func recordAcceptCaller(rule wgtun.AcceptRule, caller netip.Addr, local net.Addr
 		if dir == machine {
 			dirMode, mode = 0o755, 0o644
 		}
-		if os.MkdirAll(dir, dirMode) != nil {
+		if makeSessionsDir(dir, dirMode) != nil {
 			continue
 		}
 		path := filepath.Join(dir, name)
 		if writeFileAtomic(path, b, mode) != nil {
 			continue
 		}
-		return func() {
-			// Only our own record: the loopback port may already have been reused.
-			if cur, ok := readAcceptCaller(dir, path); ok && cur.PID == rec.PID && cur.Since.Equal(rec.Since) {
-				_ = os.Remove(path)
-			}
-		}
+		return func() { removeOwnAcceptCaller(dir, path, rec) }
 	}
 	return nil
+}
+
+// removeOwnAcceptCaller removes the record at path only while it is still the one this holder
+// wrote: the loopback port may already have been reused by another holder.
+//
+// Running as root the directory can be a login's own registry under a HOME a sudo kept, which
+// that login controls. There the record is read through secfile, which follows no link at any
+// level, and only the file that was read is removed (secfile.RemoveIfSame), so a directory
+// swapped for a link after the record was written cannot steer the unlink to a file of the same
+// name somewhere else. An ordinary user keeps the plain calls: their own link is theirs to follow.
+func removeOwnAcceptCaller(dir, path string, rec acceptCallerRecord) {
+	if !secfile.ActingAsRoot() {
+		if cur, ok := readAcceptCaller(dir, path); ok && cur.PID == rec.PID && cur.Since.Equal(rec.Since) {
+			_ = os.Remove(path)
+		}
+		return
+	}
+	b, fi, err := secfile.ReadFileInfo(path)
+	if err != nil {
+		return
+	}
+	var cur acceptCallerRecord
+	if json.Unmarshal(b, &cur) != nil || cur.PID != rec.PID || !cur.Since.Equal(rec.Since) {
+		return
+	}
+	_ = secfile.RemoveIfSame(path, fi)
 }
 
 // readAcceptCaller reads one record through the same ownership check the session registry

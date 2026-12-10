@@ -76,7 +76,7 @@ func newSignFileCmd() *cobra.Command {
 			if strings.TrimSpace(target) == "" {
 				target = args[0] + ".p7s"
 			}
-			if err := os.WriteFile(target, p7pem, 0o644); err != nil {
+			if err := writeNamedOutput(target, p7pem); err != nil {
 				return fmt.Errorf("write %s: %w", target, err)
 			}
 			fmt.Fprintf(os.Stderr,

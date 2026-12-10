@@ -114,7 +114,7 @@ func peersFromRows(records []map[string]any) []wgtun.Peer {
 // The header row (self:true) is not a peer: it carries the state, the note a person reads and the
 // discovery block with the box's clock. Every other row is one of three kinds:
 //
-//   - a DIRECT row: a public_key and an endpoint to dial, installed as it always was;
+//   - a DIRECT row: a public_key and an endpoint to dial, installed as is;
 //   - a RELAYED row with punch advice: no public_key (a relayed row never has one), but punch_key,
 //     punch_endpoint and a window. It installs a peer keyed by punch_key, aimed at the endpoint the box
 //     saw that peer arrive from, punched only inside the window (relayedPunchPeer);

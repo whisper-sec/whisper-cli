@@ -39,7 +39,8 @@ func MergeJSONServer(path, topKey, name string, entry map[string]any) (MCPMergeR
 	}
 
 	root := map[string]any{}
-	if b, err := os.ReadFile(path); err == nil {
+	// readProjectFile: run as root, a link planted at the name or in a parent is never followed.
+	if b, err := readProjectFile(path); err == nil {
 		if len(strings.TrimSpace(string(b))) > 0 {
 			if uerr := json.Unmarshal(b, &root); uerr != nil {
 				return res, fmt.Errorf("%s is not valid JSON - fix or remove it, then re-run: %w", path, uerr)

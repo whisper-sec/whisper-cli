@@ -27,8 +27,8 @@
 //
 // The owner, LocalSystem and the local Administrators group, and nobody else.
 // SYSTEM is on the list because a machine-wide service runs as it, and
-// Administrators because an operator collecting a diagnostic bundle is not an
-// attacker. On unix those same three collapse to "the owner, plus root, which
+// Administrators because an operator collecting a diagnostic bundle needs to
+// read it. On unix those same three collapse to "the owner, plus root, which
 // can read anything anyway", which is exactly what 0o600 already says.
 //
 // On Windows the DACL is set PROTECTED, which is the load-bearing detail: a
@@ -51,7 +51,7 @@
 // so between the create and the DACL there is an instant in which the file
 // carries its inherited ACL. WriteFile and OpenFile shrink that window to an
 // EMPTY file: the secret is written afterwards, through a handle on an object
-// that is already private. What remains is a local attacker who is already
+// that is already private. What remains is a local process that is already
 // racing this exact path and who opens the empty file in that instant, keeping
 // a handle whose granted access survives the DACL change.
 //
@@ -60,11 +60,27 @@
 // os.OpenFile every caller here uses. That is worth doing and is not what this
 // package set out to do; the thing to do meanwhile is to say what the window is
 // rather than to imply there is none.
+//
+// Four predicates of privilege, which differ on purpose. The package-private privileged is
+// whether this package walks paths without following a link: root on unix, or on Linux a process
+// holding a capability that overrides file permissions (CAP_DAC_OVERRIDE, CAP_DAC_READ_SEARCH,
+// CAP_FOWNER), the reach that makes a user's symlink dangerous; it is always false on Windows.
+// ActingAsRoot is that same predicate, exported for a caller that keeps a plain os call for an
+// ordinary user and must know when not to. Elevated is the cross-platform question "does this
+// process write and read with more than its user's reach": privileged on unix, an elevated token
+// or LocalSystem on Windows, and it is what selects the trusted paths (ReadFileTrusted,
+// MkdirAllFor, the machine-file guard). sysexec.Privileged answers a different question, whether
+// a tool must come from the trusted PATH, and is broader on Linux: root or ANY effective
+// capability, because an exec hands capabilities on, so a process holding only CAP_NET_ADMIN is
+// privileged to sysexec and not to this package; it is false on Windows, where sysexec does not
+// apply. The two are meant to become one; until then a caller picks the one whose question it
+// is asking.
 package secfile
 
 import (
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 )
@@ -123,7 +139,7 @@ func OpenFile(path string, flag int) (*os.File, error) {
 	if privileged() {
 		return openPrivateNoFollow(path, flag)
 	}
-	f, err := os.OpenFile(path, flag, FileMode)
+	f, err := openFor(path, flag)
 	if err != nil {
 		return nil, err
 	}
@@ -155,7 +171,7 @@ func WriteMachineFile(path string, data []byte) error {
 		// Unix only (privileged is never true on Windows), where HardenMachine is Harden.
 		return writeFileNoFollow(path, data)
 	}
-	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, FileMode)
+	f, err := openFor(path, os.O_WRONLY|os.O_CREATE|os.O_TRUNC)
 	if err != nil {
 		return err
 	}
@@ -179,6 +195,9 @@ func MkdirAllMachine(path string) error {
 		return mkdirAllNoFollow(path)
 	}
 	_, statErr := os.Stat(path)
+	if err := guardDir(path); err != nil {
+		return err
+	}
 	if err := os.MkdirAll(path, DirMode); err != nil {
 		return err
 	}
@@ -217,6 +236,9 @@ func MkdirAll(path string) error {
 		return mkdirAllNoFollow(path)
 	}
 	_, statErr := os.Stat(path)
+	if err := guardDir(path); err != nil {
+		return err
+	}
 	if err := os.MkdirAll(path, DirMode); err != nil {
 		return err
 	}
@@ -300,7 +322,7 @@ func WriteFileAtomicMode(path string, data []byte, mode os.FileMode) error {
 		return writeFileAtomicNoFollow(path, data, mode)
 	}
 	dir := filepath.Dir(path)
-	tmp, err := os.CreateTemp(dir, "."+filepath.Base(path)+".tmp-*")
+	tmp, err := createTemp(dir, "."+filepath.Base(path)+".tmp-")
 	if err != nil {
 		return err
 	}
@@ -333,7 +355,8 @@ func WriteFileAtomicMode(path string, data []byte, mode os.FileMode) error {
 }
 
 // ActingAsRoot reports whether this package is walking paths without following user links,
-// that is, whether the process is root on unix. A caller that keeps a plain os call for an
+// that is, whether the process is root on unix or holds a capability that overrides file
+// permissions on Linux. A caller that keeps a plain os call for an
 // ordinary user (writing through the user's own link is harmless) asks this to know when not to.
 func ActingAsRoot() bool { return privileged() }
 
@@ -344,23 +367,70 @@ func ReadFile(path string) ([]byte, error) {
 	if privileged() {
 		return readFileNoFollow(path)
 	}
-	return os.ReadFile(path)
+	f, err := openFor(path, os.O_RDONLY)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	return io.ReadAll(f)
+}
+
+// OpenRead opens path for reading, as ReadFile reads it, for a caller that wants
+// the descriptor (to judge its owner or size before reading). Running as root it
+// follows no link a user could have planted, does not block on a fifo and only
+// opens a regular file; unlike OpenFile it never changes the file's mode. Elevated
+// on Windows a link is refused by the final-path check.
+func OpenRead(path string) (*os.File, error) {
+	if privileged() {
+		return openReadNoFollow(path)
+	}
+	return openFor(path, os.O_RDONLY)
+}
+
+// ReadFileTrusted is ReadFile for a file whose content a privileged process acts on: a
+// credential it sends, a config it adopts. Running as root on unix it is ReadFile. Elevated or
+// LocalSystem on Windows it is the closed-chain read of OpenReadTrusted: no symlink or junction
+// anywhere on the path, every directory and the file owned by SYSTEM, Administrators,
+// TrustedInstaller or the running account, none of them open to anyone else re-pointing an
+// entry, and the file a regular one with one name. Any other process reads the plain way.
+func ReadFileTrusted(path string) ([]byte, error) {
+	f, err := OpenReadTrusted(path, "")
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	return io.ReadAll(f)
 }
 
 // Rename, Link and Remove are their os counterparts that, running as root, reach both ends
 // without following a symlink a user could have planted on the way. None of them follows the
 // final name, as the path forms do not either.
+//
+// Elevated on Windows, both directories must be ones nobody else can change (see
+// machine_windows.go), so the names cannot be re-pointed under the call.
 func Rename(oldpath, newpath string) error {
 	if privileged() {
 		return renameNoFollow(oldpath, newpath)
 	}
-	return os.Rename(oldpath, newpath)
+	if err := guardNamed(oldpath); err != nil {
+		return err
+	}
+	if err := guardNamed(newpath); err != nil {
+		return err
+	}
+	return renameGuarded(oldpath, newpath)
 }
 
 // Link is os.Link with the root walk; see Rename.
 func Link(oldname, newname string) error {
 	if privileged() {
 		return linkNoFollow(oldname, newname)
+	}
+	if err := guardNamed(oldname); err != nil {
+		return err
+	}
+	if err := guardNamed(newname); err != nil {
+		return err
 	}
 	return os.Link(oldname, newname)
 }
@@ -370,7 +440,10 @@ func Remove(path string) error {
 	if privileged() {
 		return removeNoFollow(path)
 	}
-	return os.Remove(path)
+	if err := guardNamed(path); err != nil {
+		return err
+	}
+	return removeGuarded(path)
 }
 
 // SyncDir makes a new entry in dir durable, best effort: a directory that cannot be opened for
@@ -393,3 +466,89 @@ func SyncDir(dir string) {
 // cannot steer the chown; the chown itself walks without following links. A no-op when not root,
 // and on Windows, where secfile's DACL already names the right principals.
 func KeepOwner(path string, before os.FileInfo) { keepOwner(path, before) }
+
+// ErrSymlinkRefused is returned, wrapped, when a root process meets a symlink it will not
+// follow. errors.Is matches it.
+var ErrSymlinkRefused = errors.New("refusing to follow a symlink while running as root")
+
+// ErrHardlinkRefused is returned, wrapped, when a root or elevated process is asked to act on a regular
+// file that has more than one name, because a second name can refer to a file outside the
+// directory being written, just as a symlink can.
+var ErrHardlinkRefused = errors.New("refusing to act on a file with more than one hard link while running as root or elevated")
+
+// ErrForeignFileRefused is returned, wrapped, when a root or elevated process would write into an existing
+// object, in a directory a user controls, that is not a regular file belonging to root or to the
+// user the file would be handed to.
+var ErrForeignFileRefused = errors.New("refusing to write into a file that is not root's or an administrator's while running as root or elevated")
+
+// ErrUntrustedRead is returned, wrapped, when an elevated or LocalSystem process on Windows is
+// asked to act on what it reads from a path that runs through a symlink or junction, or from a
+// file or directory that another account owns or can re-point (see OpenReadTrusted).
+var ErrUntrustedRead = errors.New("refusing to trust what is read through a link, or from a file or directory another account owns or can change, while elevated")
+
+// ErrChangedUnderneath is returned by RemoveIfSame when the name no longer refers to the file
+// the caller read: something replaced it in between, and that file is left alone.
+var ErrChangedUnderneath = errors.New("the file was replaced after it was read, so it was left alone")
+
+// ReadFileInfo is ReadFile that also returns what it read FROM: the identity of the open file,
+// taken from the descriptor, for a later RemoveIfSame. Running as root it is the same no-follow
+// read as ReadFile.
+func ReadFileInfo(path string) ([]byte, os.FileInfo, error) {
+	var (
+		f   *os.File
+		err error
+	)
+	if privileged() {
+		f, err = openReadNoFollow(path)
+	} else {
+		f, err = openFor(path, os.O_RDONLY)
+	}
+	if err != nil {
+		return nil, nil, err
+	}
+	defer f.Close()
+	fi, err := f.Stat()
+	if err != nil {
+		return nil, nil, err
+	}
+	b, err := io.ReadAll(f)
+	if err != nil {
+		return nil, nil, err
+	}
+	return b, fi, nil
+}
+
+// RemoveIfSame removes path only while it still names the file fi describes (from
+// ReadFileInfo), so a caller that decided to remove a file because of what it read never removes
+// a different one that took its name meanwhile. Running as root the check and the unlink are
+// both relative to one descriptor on the verified directory, so only an exchange inside that
+// directory in the instant between them can still slip through, and that needs write access to
+// the directory, which is the access that could remove the file anyway. Like Remove it never
+// follows the final name.
+func RemoveIfSame(path string, fi os.FileInfo) error {
+	if fi == nil {
+		return errors.New("secfile: RemoveIfSame needs what was read")
+	}
+	if privileged() {
+		return removeIfSameNoFollow(path, fi)
+	}
+	if err := guardNamed(path); err != nil {
+		return err
+	}
+	cur, err := os.Lstat(path)
+	if err != nil {
+		return err
+	}
+	if cur.Mode()&os.ModeSymlink != 0 {
+		// An ordinary process read through its own link, so fi names the target; the name
+		// still holds that file while the link resolves to it, and removing the name removes
+		// the link, as os.Remove always did.
+		if cur, err = os.Stat(path); err != nil {
+			return err
+		}
+	}
+	if !os.SameFile(cur, fi) {
+		return &os.PathError{Op: "remove", Path: path, Err: ErrChangedUnderneath}
+	}
+	return os.Remove(path)
+}

@@ -11,7 +11,6 @@ import (
 	"net"
 	"net/netip"
 	"os"
-	"os/exec"
 	osuser "os/user"
 	"path/filepath"
 	"runtime"
@@ -24,6 +23,7 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/whisper-sec/whisper-cli/internal/client"
+	"github.com/whisper-sec/whisper-cli/internal/sysexec"
 	"github.com/whisper-sec/whisper-cli/internal/trustverify"
 	"github.com/whisper-sec/whisper-cli/internal/whale"
 )
@@ -98,10 +98,10 @@ var (
 	}
 	sshAuthzFchown   = func(f *os.File, uid, gid int) error { return f.Chown(uid, gid) }
 	sshAuthzSshdTest = func(config string) (string, error) {
-		if out, err := exec.Command("sshd", "-t", "-f", config).CombinedOutput(); err != nil {
+		if out, err := sysexec.Command("sshd", "-t", "-f", config).CombinedOutput(); err != nil {
 			return "", fmt.Errorf("%v: %s", err, strings.TrimSpace(string(out)))
 		}
-		out, err := exec.Command("sshd", "-T", "-f", config).CombinedOutput()
+		out, err := sysexec.Command("sshd", "-T", "-f", config).CombinedOutput()
 		if err != nil {
 			return "", fmt.Errorf("sshd -T: %v: %s", err, strings.TrimSpace(string(out)))
 		}

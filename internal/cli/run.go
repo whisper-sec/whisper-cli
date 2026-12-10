@@ -16,6 +16,7 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/whisper-sec/whisper-cli/internal/client"
+	"github.com/whisper-sec/whisper-cli/internal/sysexec"
 )
 
 // isProjectNotFound reports whether err from discoverProjectConfig means "no .whisper/config
@@ -182,8 +183,16 @@ func runWithEgress(agent, agentFile, tier, name string, childArgs []string, viaC
 		fmt.Fprintln(os.Stderr, runCoverageNote(runtime.GOOS, runEnforceForm(runtime.GOOS, name, viaClaude)))
 	}
 
-	child := exec.Command(name, childArgs...)
-	child.Env = append(proxyInjectedEnv(os.Environ(), sess.useEndpoint()), runMarkerEnv())
+	// The user's own command, found on the PATH they started with: under sudo main has replaced
+	// the process's PATH with the trusted one (sysexec.HardenProcessPath), which is for whisper's
+	// own tools, never for the command the user asked to run.
+	path, lookErr := sysexec.LookUserPath(name)
+	if lookErr != nil {
+		return usageErr("couldn't find %q to run - is it installed and on your PATH?", name)
+	}
+	child := exec.Command(path, childArgs...)
+	child.Args[0] = name
+	child.Env = append(proxyInjectedEnv(sysexec.UserEnviron(), sess.useEndpoint()), runMarkerEnv())
 	child.Stdin = os.Stdin
 	child.Stdout = os.Stdout
 	child.Stderr = os.Stderr
@@ -191,9 +200,6 @@ func runWithEgress(agent, agentFile, tier, name string, childArgs []string, viaC
 		// Surface the child's own exit code; a missing binary is a clean usage error.
 		if ee, ok := err.(*exec.ExitError); ok {
 			os.Exit(ee.ExitCode())
-		}
-		if _, lookErr := exec.LookPath(name); lookErr != nil {
-			return usageErr("couldn't find %q to run - is it installed and on your PATH?", name)
 		}
 		return &client.ProblemError{Status: 500, Detail: "the command exited unexpectedly"}
 	}

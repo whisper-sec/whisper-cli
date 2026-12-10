@@ -35,7 +35,7 @@ func refused(addr string, at time.Duration) Action {
 		Result: "refused:disarmed", Detail: "containment is not armed for this endpoint"}
 }
 
-// The interruption test, as a fixture table. This is the assertion a reviewer points at
+// The interruption test, as a fixture table. This is the assertion to point at
 // when somebody changes the scoring model: if any change to it makes the contained
 // ransomware row page, or makes the refused one quiet, this fails.
 func TestJudge_InterruptComesFromAgencyNotSeverity(t *testing.T) {

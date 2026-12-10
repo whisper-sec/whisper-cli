@@ -23,6 +23,8 @@ import (
 	xssh "golang.org/x/crypto/ssh"
 
 	"github.com/whisper-sec/whisper-cli/internal/client"
+	"github.com/whisper-sec/whisper-cli/internal/secfile"
+	"github.com/whisper-sec/whisper-cli/internal/sysexec"
 	"github.com/whisper-sec/whisper-cli/internal/trustverify"
 	"github.com/whisper-sec/whisper-cli/internal/whale"
 )
@@ -449,7 +451,7 @@ func dialWhaleSSH(cx context.Context, v whaleSSHVerification, user string, port 
 		if err != nil {
 			return err
 		}
-		cleanup = func() { os.Remove(path) }
+		cleanup = func() { removeKnownHostsPin(path) }
 		defer cleanup()
 		args = append(args, "-o", "UserKnownHostsFile="+path)
 		whaleNote("host key matched %s", pin.String())
@@ -496,6 +498,45 @@ var sshVersionBanner = func(sshPath string) string {
 	return sb.String()
 }
 
+// knownHostsPinDirPrefix names the private directory a root run keeps its pinned file in.
+const knownHostsPinDirPrefix = "whale-known-hosts-"
+
+// knownHostsPinRootParent is where a root run makes that directory: /tmp, which is root's own and
+// sticky, so no other user can rename the directory away or put anything in its place. A test
+// points it at a directory it owns.
+var knownHostsPinRootParent = "/tmp"
+
+// createKnownHostsPin creates the file the pinned host key is written to, O_EXCL and 0600.
+//
+// For an ordinary user it lands in their temp directory. Running as root (a sudo that kept
+// TMPDIR) the inherited TMPDIR may be a directory the user controls, so root ignores TMPDIR and
+// puts the file in a fresh directory of its own, made by os.MkdirTemp (0700, an unpredictable
+// name), where the pin ssh reads is the pin this process wrote.
+func createKnownHostsPin() (*os.File, error) {
+	if !secfile.ActingAsRoot() {
+		return os.CreateTemp("", knownHostsPinDirPrefix+"*")
+	}
+	dir, err := os.MkdirTemp(knownHostsPinRootParent, knownHostsPinDirPrefix)
+	if err != nil {
+		return nil, err
+	}
+	f, err := os.OpenFile(filepath.Join(dir, "known_hosts"), os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	if err != nil {
+		_ = os.Remove(dir)
+		return nil, err
+	}
+	return f, nil
+}
+
+// removeKnownHostsPin removes the pinned file and, when it sits in the private directory a root
+// run made for it, that directory too (os.Remove on a directory only takes an empty one).
+func removeKnownHostsPin(path string) {
+	_ = os.Remove(path)
+	if dir := filepath.Dir(path); strings.HasPrefix(filepath.Base(dir), knownHostsPinDirPrefix) {
+		_ = os.Remove(dir)
+	}
+}
+
 // pinnedKnownHostsFile is the fallback for OpenSSH older than 8.5: fetch the offered host
 // keys, prove one against the validated pins HERE, and write only that one.
 func pinnedKnownHostsFile(cx context.Context, v whaleSSHVerification, host string, port int) (string, whale.SSHFPPin, error) {
@@ -519,17 +560,17 @@ func pinnedKnownHostsFile(cx context.Context, v whaleSSHVerification, host strin
 			lastErr = merr
 			continue
 		}
-		f, ferr := os.CreateTemp("", "whale-known-hosts-*")
+		f, ferr := createKnownHostsPin()
 		if ferr != nil {
 			return "", whale.SSHFPPin{}, fmt.Errorf("writing the pinned host key: %w", ferr)
 		}
 		if _, werr := fmt.Fprintln(f, whale.KnownHostsLine(v.FQDN, k.keyType, k.base64Key)); werr != nil {
 			f.Close()
-			os.Remove(f.Name())
+			removeKnownHostsPin(f.Name())
 			return "", whale.SSHFPPin{}, fmt.Errorf("writing the pinned host key: %w", werr)
 		}
 		if cerr := f.Close(); cerr != nil {
-			os.Remove(f.Name())
+			removeKnownHostsPin(f.Name())
 			return "", whale.SSHFPPin{}, fmt.Errorf("writing the pinned host key: %w", cerr)
 		}
 		return f.Name(), pin, nil
@@ -557,10 +598,10 @@ var scanHostKeys = func(cx context.Context, host string, port int) ([]hostKey, e
 		args = append(args, "-p", strconv.Itoa(port))
 	}
 	args = append(args, host)
-	cmd := exec.CommandContext(sub, "ssh-keyscan", args...)
+	cmd := sysexec.CommandContext(sub, "ssh-keyscan", args...)
 	out, err := cmd.Output()
 	if err != nil && len(out) == 0 {
-		if _, lookErr := exec.LookPath("ssh-keyscan"); lookErr != nil {
+		if _, lookErr := sysexec.LookPath("ssh-keyscan"); lookErr != nil {
 			return nil, fmt.Errorf("ssh-keyscan is not on your PATH, and this OpenSSH is older than 8.5 so " +
 				"the key cannot be checked as it is offered. Install OpenSSH's client tools, or upgrade ssh to 8.5+")
 		}

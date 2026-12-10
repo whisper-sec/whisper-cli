@@ -293,21 +293,26 @@ func placeFile(path, content string, covered map[string]bool, required bool) err
 		}
 		return nil
 	}
+	// Staged in a temp file and used only through its descriptor: the mode is set with fchmod
+	// and the bind mount takes the open file through /proc/self/fd, so nothing after the create
+	// goes back to the name. The name sits in a shared /tmp; the sticky bit keeps other accounts
+	// from replacing it, and this keeps the mount from depending on that.
 	src, err := os.CreateTemp("", ".whisper-enforce-*")
 	if err != nil {
 		return fmt.Errorf("cannot stage %s: %w", path, err)
 	}
-	name := src.Name()
-	defer os.Remove(name) // the bind mount keeps the inode; the name is not needed after it
+	defer src.Close()
+	defer os.Remove(src.Name()) // the bind mount keeps the inode; the name is not needed after it
+	if stagedHook != nil {
+		stagedHook(src.Name())
+	}
 	if _, err := src.WriteString(content); err != nil {
-		src.Close()
 		return fmt.Errorf("cannot stage %s: %w", path, err)
 	}
-	src.Close()
-	if err := os.Chmod(name, 0o644); err != nil {
+	if err := src.Chmod(0o644); err != nil {
 		return fmt.Errorf("cannot stage %s: %w", path, err)
 	}
-	if err := unix.Mount(name, target, "", unix.MS_BIND, ""); err != nil {
+	if err := unix.Mount("/proc/self/fd/"+strconv.Itoa(int(src.Fd())), target, "", unix.MS_BIND, ""); err != nil {
 		return fmt.Errorf("cannot place %s: %w", path, err)
 	}
 	if err := unix.Mount("", target, "", unix.MS_BIND|unix.MS_REMOUNT|unix.MS_RDONLY, ""); err != nil {
@@ -315,6 +320,10 @@ func placeFile(path, content string, covered map[string]bool, required bool) err
 	}
 	return nil
 }
+
+// stagedHook, when a test sets it, runs once placeFile has created its staging file, with the
+// file's name; production never sets it.
+var stagedHook func(name string)
 
 // resolvConf names the tunnel's resolvers and nothing else.
 func resolvConf(resolvers []string) string {
@@ -473,11 +482,10 @@ func (n *Namespace) Spawn(spec Spec, started func(pid int)) (int, error) {
 		if perr != nil {
 			return perr
 		}
-		self, xerr := os.Executable()
-		if xerr != nil {
-			self = "/proc/self/exe"
-		}
-		cmd := exec.Command(self, InitArg)
+		// The kernel's own link to this very binary, as every other re-exec in this package uses:
+		// os.Executable answers with a path, and the directory that path runs through may belong
+		// to the user who invoked sudo, so this root process runs the binary it already is.
+		cmd := exec.Command("/proc/self/exe", InitArg)
 		cmd.Args = []string{"whisper-enforce-init", InitArg}
 		cmd.Env = []string{}
 		cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr

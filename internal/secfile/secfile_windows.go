@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"sync"
 	"time"
 	"unsafe"
@@ -92,6 +93,9 @@ func apply(path string, wantDir bool, inheritance uint32, withUser bool) error {
 	// flag they carry: a file ace marked inheritable is meaningless, and a
 	// directory ace that is not would leave every child taking the parent's
 	// grants instead of ours.
+	if err := guardAclTarget(path, wantDir); err != nil {
+		return err
+	}
 	fi, err := os.Stat(path)
 	if err != nil {
 		return err
@@ -111,6 +115,15 @@ func apply(path string, wantDir bool, inheritance uint32, withUser bool) error {
 		return fmt.Errorf("Administrators SID: %w", err)
 	}
 	entries := []windows.EXPLICIT_ACCESS{grant(sys, inheritance), grant(adm, inheritance)}
+	if withUser && elevatedFn() {
+		// Elevated, the account is named only inside its own profile. Anywhere else (the
+		// SYSTEM profile, %ProgramData%) its user SID is not a principal the strict owner rule
+		// trusts, and an ace for it would make the file one the unelevated half of the same
+		// account can rewrite, which the next elevated read then refuses.
+		if abs, aerr := filepath.Abs(path); aerr != nil || accountTrustedAt(abs) == nil {
+			withUser = false
+		}
+	}
 	if u := CurrentUserSID(); withUser && u != nil {
 		entries = append(entries, grant(u, inheritance))
 	}
@@ -287,6 +300,9 @@ func maskLabel(mask uint32) string {
 // replacing move durable. A reader holding the target open without share-delete makes the
 // move fail (a sharing violation or access denied), so it is retried briefly.
 func replaceFile(from, to string) error {
+	if err := guardNamed(to); err != nil {
+		return err
+	}
 	f, err := windows.UTF16PtrFromString(from)
 	if err != nil {
 		return err

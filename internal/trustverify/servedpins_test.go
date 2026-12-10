@@ -436,7 +436,7 @@ func TestADSSignedByANonAncestorAnchorsNothing(t *testing.T) {
 	fDS := fKSK.dnskey.ToDS(dns.SHA256)
 	fDS.Hdr = dns.RR_Header{Name: fake, Rrtype: dns.TypeDS, Class: dns.ClassINET, Ttl: 3600}
 	h.res.set(fake, dns.TypeDS, []dns.RR{fDS, signRRSet(t, h.rootZSK, ".", []dns.RR{fDS}, h.now)})
-	// the attacker's keys for agents.example., anchored by a DS that s.example. signed
+	// the substitute keys for agents.example., anchored by a DS that s.example. signed
 	aKSK := genKey(t, agentZone, 257)
 	aKeys := []dns.RR{aKSK.dnskey}
 	h.res.set(agentZone, dns.TypeDNSKEY, append(append([]dns.RR{}, aKeys...), signRRSet(t, aKSK, agentZone, aKeys, h.now)))

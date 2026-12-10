@@ -463,7 +463,7 @@ const adoptedShareName = "service-share.info"
 
 func writeAdoptedShare(a adoptedShare) {
 	dir := machineSessionsDirFn()
-	if strings.TrimSpace(dir) == "" || os.MkdirAll(dir, 0o755) != nil || hardenSessionsDir(dir, true) != nil {
+	if strings.TrimSpace(dir) == "" || makeSessionsDir(dir, 0o755) != nil || hardenSessionsDir(dir, true) != nil {
 		return
 	}
 	if b, err := json.Marshal(a); err == nil {

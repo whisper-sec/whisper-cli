@@ -158,7 +158,7 @@ type Verdict struct {
 // T1486 ransomware, T1490 recovery and backup destruction, T1003 credential dumping,
 // T1562 impairing defences, T1070 clearing the trail. The last two are the ones that
 // matter most here: they are BOTH things we detect AND the inputs that quiet everything
-// else on the host, so an attacker who succeeds at them must not thereby get quiet.
+// else on the host, so succeeding at them must not make the host quiet.
 //
 // Sub-techniques are covered: membership is tested on the T-number prefix, so T1003.001
 // is on the list because T1003 is.

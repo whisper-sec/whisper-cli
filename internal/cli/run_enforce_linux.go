@@ -16,7 +16,6 @@ import (
 	"net/http"
 	"net/netip"
 	"os"
-	"os/exec"
 	"os/signal"
 	"os/user"
 	"path/filepath"
@@ -30,6 +29,7 @@ import (
 	"github.com/whisper-sec/whisper-cli/internal/client"
 	"github.com/whisper-sec/whisper-cli/internal/enforce"
 	"github.com/whisper-sec/whisper-cli/internal/idkey"
+	"github.com/whisper-sec/whisper-cli/internal/sysexec"
 	"github.com/whisper-sec/whisper-cli/internal/wgtun"
 )
 
@@ -136,7 +136,8 @@ func runEnforced(agent, agentFile, tier, flagUser, name string, childArgs []stri
 	if err != nil {
 		return err
 	}
-	path, err := exec.LookPath(name)
+	// The PATH the user started with, not the trusted one main installed (sysexec.HardenProcessPath).
+	path, err := sysexec.LookUserPath(name)
 	if err != nil {
 		return usageErr("couldn't find %q to run - is it installed and on your PATH?", name)
 	}
@@ -160,7 +161,7 @@ func runEnforced(agent, agentFile, tier, flagUser, name string, childArgs []stri
 	spec := enforce.Spec{
 		Path:      path,
 		Args:      append([]string{name}, childArgs...),
-		Env:       enforcedEnv(os.Environ(), target.name, target.home, target.runtimeDir, ce.address),
+		Env:       enforcedEnv(sysexec.UserEnviron(), target.name, target.home, target.runtimeDir, ce.address),
 		Dir:       dir,
 		UID:       target.uid,
 		GID:       target.gid,

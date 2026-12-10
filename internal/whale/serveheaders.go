@@ -20,7 +20,7 @@ import (
 // both are enforced below rather than documented and hoped for:
 //
 // 1. Every Whisper-* and Tailscale-* header a caller sends is DELETED before ours are
-// set. An inbound `Whisper-Agent-FQDN: ceo.acme...` is attacker input, and an edge
+// set. An inbound `Whisper-Agent-FQDN: ceo.acme...` is untrusted input, and an edge
 // that merely overwrote the ones it knows about would pass the rest through. Strip
 // by PREFIX, then set.
 // 2. A claim we could not establish is ABSENT, never guessed and never blank. So the
@@ -140,7 +140,7 @@ func (p PeerIdentity) NodeName() string {
 
 // StripClaimedIdentity deletes every header in a namespace a caller may not speak in, and
 // returns the names it deleted, sorted, so `serve status` can show that spoofing was tried
-// (an operator seeing a rising count is seeing an attack, not a bug).
+// (an operator seeing a rising count is seeing spoofed headers, not a bug).
 //
 // This runs on EVERY request, before anything is set, including when identity headers are
 // switched off: turning our headers off must never turn the caller's headers on.
@@ -167,8 +167,8 @@ func StripClaimedIdentity(h http.Header) []string {
 // ApplyIdentityHeaders strips whatever the caller claimed and sets what we established.
 // scope is the value for Whisper-Serve-Scope. compat adds the Tailscale-* spellings, and
 // adds them ONLY for a proven identity: those names are read by apps as an authenticated
-// user, so emitting one over an unproven caller would hand an attacker the very field the
-// app trusts. It returns the header names the caller had claimed.
+// user, so emitting one over an unproven caller would hand an unproven caller the very field
+// the app trusts. It returns the header names the caller had claimed.
 func ApplyIdentityHeaders(h http.Header, id PeerIdentity, scope string, compat bool) []string {
 	dropped := StripClaimedIdentity(h)
 	if h == nil {
@@ -208,7 +208,7 @@ func ApplyIdentityHeaders(h http.Header, id PeerIdentity, scope string, compat b
 }
 
 // IdentityProof renders the provenance line: one `claim=how` token per claim, in a fixed
-// order, absences included with their reason. It is the header a reviewer reads first and
+// order, absences included with their reason. It is the header to read first and
 // the one a support ticket pastes.
 func IdentityProof(id PeerIdentity) string {
 	tok := make([]string, 0, 5)

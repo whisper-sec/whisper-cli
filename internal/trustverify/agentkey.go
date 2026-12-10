@@ -200,7 +200,7 @@ func ResolveAgentKeys(ctx context.Context, v *Validator, fqdn string, policy Age
 	denied, consulted := deniedKIDs(ctx, v, zones, policy.DenyKIDs)
 	if !consulted {
 		// FAIL CLOSED on a denylist we could not build. DNSSEC gives integrity, not availability: an
-		// on-path attacker cannot forge the anchor, but it can DROP the query for it, and a denylist
+		// on-path party cannot forge the anchor, but it can DROP the query for it, and a denylist
 		// that quietly empties itself when suppressed is not a denylist. It matters because the fleet
 		// SPKI is public and the control plane accepts any well-formed SPKI as a routed agent's
 		// identity_public_key, so "the fleet key published under an agent name" is reachable without
@@ -288,7 +288,7 @@ func parseAgentKeyTXT(s string) (AgentKey, bool, error) {
 // The second return says whether ANY zone actually ANSWERED - not whether it held a key. An
 // empty answered set and an unanswered lookup are different facts, and the caller fails closed
 // on the second one: a denylist that empties itself whenever the query is dropped protects
-// nothing against an attacker who can drop queries.
+// nothing against anything on the path that can drop queries.
 func fleetKIDs(ctx context.Context, v *Validator, zones []string) (map[string]struct{}, bool) {
 	out := map[string]struct{}{}
 	seen := map[string]bool{}

@@ -52,6 +52,9 @@ type enrollResult struct {
 	keyCarried bool
 	// keyFrom names the sudo invoker whose key was carried, when it was theirs.
 	keyFrom string
+	// pinRefused: elevated, the saved agent file exists but the guarded read refused it, so it
+	// was left alone. The reason is printed rather than the pin silently not following.
+	pinRefused string
 }
 
 func newEnrollCmd() *cobra.Command {
@@ -147,6 +150,9 @@ func newEnrollCmd() *cobra.Command {
 				fmt.Fprintf(os.Stderr, "whisper: whisper connect now binds %s (the saved agent %s %s)\n",
 					res.agent, res.replacedAgent, why)
 			}
+			if res.pinRefused != "" {
+				fmt.Fprintf(os.Stderr, "whisper: the saved agent was left as it is: %s\n", res.pinRefused)
+			}
 			return nil
 		},
 	}
@@ -208,7 +214,14 @@ func runEnroll(name string, force bool) (enrollResult, error) {
 
 	// The identity being replaced, read before anything changes, so a forced re-bind can tell
 	// the saved agent it pinned last time from one a person picked.
-	prev, hadPrev := client.ReadBoundFile(markerPath)
+	//
+	// Elevated, a marker the guarded read refused (a junction on its path, an owner the guard
+	// does not trust, a directory others can change) stops the run with the reason: read as
+	// "unbound" it would enroll a second identity over the one recorded there.
+	prev, hadPrev, perr := client.ReadBoundFileChecked(markerPath)
+	if perr != nil {
+		return enrollResult{}, perr
+	}
 
 	// Already bound? Say so and stop. This is the common case on every re-run, and it must
 	// not call the control plane at all: an installer re-run on a flaky network still has to
@@ -338,8 +351,9 @@ func runEnroll(name string, force bool) (enrollResult, error) {
 		// service's own file: written when there is none, replaced only on --force when it named
 		// the previous binding. The administrator's own saved agent is not this host's.
 		if res.agent != "" {
-			pinned := client.ReadAgentFile(target.agent)
-			if pinned == "" || (force && savedAgentIsPrevBinding(pinned, prev, hadPrev)) {
+			// A saved agent the guarded read refused is never replaced: it is left as it is.
+			pinned, aerr := client.ReadAgentFileChecked(target.agent)
+			if aerr == nil && (pinned == "" || (force && savedAgentIsPrevBinding(pinned, prev, hadPrev))) {
 				_ = client.SaveServiceAgent(target.agent, res.agent)
 			}
 		}
@@ -358,8 +372,14 @@ func runEnroll(name string, force bool) (enrollResult, error) {
 	// command it told them to. So under --force the saved agent is replaced when it is the one
 	// this verb pinned last time, or when the account provably no longer has it. One a person
 	// picked that is still in the account is theirs, and it stays.
-	if res.agent != "" {
-		pinned := client.ReadAgentFile("")
+	//
+	// Elevated, a saved agent the guarded read refused is not "no pin": it is left alone, and
+	// the run says why instead of pinning over it.
+	pinned, aerr := client.ReadAgentFileChecked("")
+	if aerr != nil && res.agent != "" {
+		res.pinRefused = aerr.Error()
+	}
+	if res.agent != "" && aerr == nil {
 		replace := pinned == ""
 		gone := false
 		if !replace && force {

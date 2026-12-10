@@ -332,9 +332,18 @@ func gatherEnroll(c *client.Client, name string) (enrollFacts, *enrollRefusal) {
 			Reason: "could not determine this host's name; pass --name"}
 	}
 	var state client.BoundFileState
-	f.prev, state = client.ReadBoundFileStrict(client.DefaultBoundFile())
+	var berr error
+	f.prev, state, berr = client.ReadBoundFileStrict(client.DefaultBoundFile())
+	if state == client.BoundRefused {
+		// Elevated, the marker is there but the guarded read refused it. That is not an unbound
+		// host: deciding as if it were would register a second identity over this one.
+		return f, &enrollRefusal{Class: refuseTerminal, Code: "marker_refused", Reason: berr.Error()}
+	}
 	f.hadPrev, f.markerIncomplete = state == client.BoundComplete, state == client.BoundIncomplete
-	f.saved = client.ReadAgentFile("")
+	var serr error
+	if f.saved, serr = client.ReadAgentFileChecked(""); serr != nil {
+		return f, &enrollRefusal{Class: refuseTerminal, Code: "agent_refused", Reason: serr.Error()}
+	}
 	f.keyFP = enrollKeyFP(c.Credential())
 
 	cx, cancel := ctx()
@@ -624,7 +633,7 @@ func writeEnrollResult(r enrollFixResult) {
 // clearEnrollResult removes the record.
 func clearEnrollResult() {
 	if path := enrollResultFile(); path != "" {
-		_ = os.Remove(path)
+		_ = removeRootSafe(path)
 	}
 }
 
@@ -635,7 +644,7 @@ func readEnrollResult() (enrollFixResult, bool) {
 	if path == "" {
 		return enrollFixResult{}, false
 	}
-	raw, err := os.ReadFile(path)
+	raw, err := secfile.ReadFileTrusted(path)
 	if err != nil {
 		return enrollFixResult{}, false
 	}

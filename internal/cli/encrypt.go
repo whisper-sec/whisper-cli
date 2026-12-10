@@ -456,10 +456,53 @@ func writeOutput(target string, data []byte) error {
 		_, err := os.Stdout.Write(data)
 		return err
 	}
-	if err := os.WriteFile(target, data, 0o644); err != nil {
+	if err := writeNamedOutput(target, data); err != nil {
 		return fmt.Errorf("write %s: %w", target, err)
 	}
 	return nil
+}
+
+// writeNamedOutput writes a file the operator named (or one derived beside the input they named):
+// ciphertext, a signature, a verified payload, an exported key history. None of it is secret, so
+// it lands at 0644 as before.
+//
+// Running as root the name can sit in a directory another user controls (a sudo run in their
+// project or home). There the write goes through secfile.OpenFile, which walks without following
+// a link at any level and, in such a directory, refuses a link, a fifo, a second name for a file
+// or a file belonging to a third user rather than writing through it; in a directory only root
+// can change it opens what the operator named, /dev/stdout included. The mode is set on the
+// descriptor: 0644 for a file this call made, the mode it already had for one it replaced. An
+// ordinary user keeps os.WriteFile, because writing through their own link is their business.
+func writeNamedOutput(target string, data []byte) error {
+	if !secfile.ActingAsRoot() {
+		return os.WriteFile(target, data, 0o644)
+	}
+	before, _ := os.Lstat(target)
+	f, err := secfile.OpenFile(target, os.O_WRONLY|os.O_CREATE|os.O_TRUNC)
+	if err != nil {
+		return err
+	}
+	if fi, serr := f.Stat(); serr == nil && fi.Mode().IsRegular() {
+		mode := os.FileMode(0o644)
+		if before != nil && before.Mode().IsRegular() {
+			// The file this rewrite replaces keeps its mode. As root in a directory a user
+			// controls, secfile writes a root-owned file it did not create by replacing it with a
+			// fresh one, so the descriptor is a new inode and SameFile no longer says
+			// "this file". The mode is copied from the name's last state instead, with group and
+			// other write taken away, since a mode read from the name is the user's to choose.
+			mode = before.Mode().Perm() &^ 0o022
+		}
+		if cerr := f.Chmod(mode); cerr != nil {
+			_ = f.Close()
+			return cerr
+		}
+	}
+	_, werr := f.Write(data)
+	cerr := f.Close()
+	if werr != nil {
+		return werr
+	}
+	return cerr
 }
 
 // writeSecretOutput writes recovered plaintext owner-only and create-exclusive (O_EXCL), so a

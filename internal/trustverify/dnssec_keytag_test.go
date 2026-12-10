@@ -49,11 +49,11 @@ func TestKeyTag_CollidingKeyCannotSignTheDNSKEYSet(t *testing.T) {
 		t.Fatalf("control: the real chain must validate, got %v", err)
 	}
 
-	evil := collidingKey(t, "example.", h.childKSK.dnskey.KeyTag())
-	keys := []dns.RR{h.childKSK.dnskey, h.childZSK.dnskey, evil.dnskey}
+	colliding := collidingKey(t, "example.", h.childKSK.dnskey.KeyTag())
+	keys := []dns.RR{h.childKSK.dnskey, h.childZSK.dnskey, colliding.dnskey}
 	h.res.set("example.", dns.TypeDNSKEY, append(append([]dns.RR{}, keys...),
-		signRRSet(t, evil, "example.", keys, h.now)))
-	forgedTLSA(t, h, owner, evil)
+		signRRSet(t, colliding, "example.", keys, h.now)))
+	forgedTLSA(t, h, owner, colliding)
 
 	rrs, err := h.validator().ValidateRRSet(context.Background(), owner, dns.TypeTLSA)
 	if err == nil {
@@ -64,7 +64,7 @@ func TestKeyTag_CollidingKeyCannotSignTheDNSKEYSet(t *testing.T) {
 	}
 }
 
-// A genuine collision is not an attack: the zone holds two real keys that happen to share a
+// A genuine collision is not a forgery: the zone holds two real keys that happen to share a
 // tag, and the DS-anchored one signs the set. That must keep validating.
 func TestKeyTag_BenignCollisionStillValidates(t *testing.T) {
 	const owner = "_443._tcp.a.example."

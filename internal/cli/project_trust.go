@@ -59,7 +59,9 @@ func readProjectTrust(path string) map[string]string {
 	if path == "" {
 		path = defaultProjectTrustFile()
 	}
-	b, err := os.ReadFile(path)
+	// Root reads the sudo invoker's own trust file (run --enforce, a root run with a kept HOME):
+	// secfile.ReadFileTrusted follows no link they left at any level and never blocks on a fifo.
+	b, err := secfile.ReadFileTrusted(path)
 	if err != nil {
 		return map[string]string{}
 	}

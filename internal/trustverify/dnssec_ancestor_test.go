@@ -16,7 +16,7 @@ import (
 // The validator's signer checks. miekg/dns's RRSIG.Verify accepts a signer that is a STRING
 // suffix of the owner name, so on its own it lets a validly signed isper.online. sign for
 // whisper.online. These tests build a real signed tree, . -> online. -> {whisper, isper,
-// er}.online., and attack it the way a zone holder plus an on-path resolver could.
+// er}.online., and present it the way a zone holder plus an on-path resolver could.
 
 // tzone is one signed zone in the test tree.
 type tzone struct {
@@ -53,7 +53,7 @@ func (tr *tree) publishKeys(t *testing.T, name string) *tzone {
 }
 
 // delegate creates zone name and serves DS(name) for its KSK, signed by signer's ZSK under
-// signerName. A real parent passes itself; an attack passes some other zone.
+// signerName. A real parent passes itself; a forged chain passes some other zone.
 func (tr *tree) delegate(t *testing.T, name string, signer *tzone, signerName string) *tzone {
 	t.Helper()
 	z := tr.publishKeys(t, name)
@@ -109,25 +109,25 @@ func TestSigner_RealParentChainValidates(t *testing.T) {
 	}
 }
 
-// The suffix attack: a validly signed zone whose name is a string suffix of the target, but
+// The suffix case: a validly signed zone whose name is a string suffix of the target, but
 // not its parent, signs a DS for the target. Its DNSKEY then anchors a key of its choosing.
 func TestSigner_SuffixNotAncestorCannotSignADS(t *testing.T) {
-	for _, attacker := range []string{"isper.online.", "er.online.", "r.online."} {
-		t.Run(attacker, func(t *testing.T) {
+	for _, suffix := range []string{"isper.online.", "er.online.", "r.online."} {
+		t.Run(suffix, func(t *testing.T) {
 			tr, onl := online(t)
-			evil := tr.delegate(t, attacker, onl, "online.") // a genuine, validly signed zone
-			// whisper.online.'s only DS is the attacker's, so its keys are the attacker's too.
-			w := tr.delegate(t, "whisper.online.", evil, attacker)
+			suffixZone := tr.delegate(t, suffix, onl, "online.") // a genuine, validly signed zone
+			// whisper.online.'s only DS is the suffix zone's, so its keys are that zone's too.
+			w := tr.delegate(t, "whisper.online.", suffixZone, suffix)
 			tr.txt(t, "_whisper-keys.whisper.online.", w)
 
-			// The attacker's own zone validates: the refusal below is about the signer's
-			// position, not a broken attacker chain.
-			if _, err := tr.validator(tr.res).keyForZone(context.Background(), attacker); err != nil {
-				t.Fatalf("fixture: %s must itself validate, got %v", attacker, err)
+			// The suffix zone itself validates: the refusal below is about the signer's
+			// position, not a broken chain.
+			if _, err := tr.validator(tr.res).keyForZone(context.Background(), suffix); err != nil {
+				t.Fatalf("fixture: %s must itself validate, got %v", suffix, err)
 			}
 			_, err := tr.validator(tr.res).ValidateRRSet(context.Background(), "_whisper-keys.whisper.online.", dns.TypeTXT)
 			if err == nil {
-				t.Fatalf("a DS for whisper.online. signed by %s anchored the attacker's keys", attacker)
+				t.Fatalf("a DS for whisper.online. signed by %s anchored the suffix zone's keys", suffix)
 			}
 			if !strings.Contains(err.Error(), "DS whisper.online.") {
 				t.Fatalf("the refusal must be the DS, got %v", err)
@@ -136,12 +136,12 @@ func TestSigner_SuffixNotAncestorCannotSignADS(t *testing.T) {
 	}
 }
 
-// The same attack on the answer itself: the attacker's ZSK signs the target's TXT directly.
+// The same case on the answer itself: the suffix zone's ZSK signs the target's TXT directly.
 func TestSigner_SuffixNotAncestorCannotSignAnAnswer(t *testing.T) {
 	tr, onl := online(t)
-	evil := tr.delegate(t, "isper.online.", onl, "online.")
+	suffixZone := tr.delegate(t, "isper.online.", onl, "online.")
 	tr.delegate(t, "whisper.online.", onl, "online.") // whisper.online. is real and signed
-	tr.txt(t, "whisper.online.", evil)
+	tr.txt(t, "whisper.online.", suffixZone)
 	_, err := tr.validator(tr.res).ValidateRRSet(context.Background(), "whisper.online.", dns.TypeTXT)
 	if err == nil {
 		t.Fatal("a TXT for whisper.online. signed by isper.online. validated")

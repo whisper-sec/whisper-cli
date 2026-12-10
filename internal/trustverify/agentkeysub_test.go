@@ -29,15 +29,15 @@ import (
 // control-plane change); until that exists this is the property the verifier can guarantee on
 // its own, from DNS, with no Whisper API trusted.
 
-// substitutePublishedKey re-points `victim`'s per-agent key record AND its DANE-EE pin at
-// `stolen`, which is precisely the record set a routed re-pin publishes for a supplied SPKI.
-func substitutePublishedKey(t *testing.T, fx *akeyFixture, victim *keyAgent, stolen *keyAgent) {
+// substitutePublishedKey re-points `target`'s per-agent key record AND its DANE-EE pin at
+// `substitute`, which is precisely the record set a routed re-pin publishes for a supplied SPKI.
+func substitutePublishedKey(t *testing.T, fx *akeyFixture, target *keyAgent, substitute *keyAgent) {
 	t.Helper()
-	publishSignedTXT(t, fx.h, AgentKeyLabel+"."+victim.fqdn, agentKeyValue(stolen.spki))
+	publishSignedTXT(t, fx.h, AgentKeyLabel+"."+target.fqdn, agentKeyValue(substitute.spki))
 	tlsa := &dns.TLSA{
-		Hdr: dns.RR_Header{Name: "_443._tcp." + victim.fqdn, Rrtype: dns.TypeTLSA,
+		Hdr: dns.RR_Header{Name: "_443._tcp." + target.fqdn, Rrtype: dns.TypeTLSA,
 			Class: dns.ClassINET, Ttl: 60},
-		Usage: 3, Selector: 1, MatchingType: 1, Certificate: stolen.kid,
+		Usage: 3, Selector: 1, MatchingType: 1, Certificate: substitute.kid,
 	}
 	fx.h.res.set(tlsa.Hdr.Name, dns.TypeTLSA, []dns.RR{tlsa,
 		signRRSet(t, fx.h.childZSK, akeyZone, []dns.RR{tlsa}, fx.h.now)})
@@ -106,7 +106,7 @@ func TestVerifyAgentSignature_AKidClaimAloneDoesNotBindTheName(t *testing.T) {
 
 // The FLEET key registered as an agent's own key (a tenant may supply any well-formed SPKI as a
 // routed agent's identity_public_key, and the fleet SPKI is public), with the apex denylist
-// lookup DROPPED by an on-path attacker. Every other leg passes, including a fleet-signed
+// lookup DROPPED by something on the path. Every other leg passes, including a fleet-signed
 // artifact that names the agent - the whisper-identity document's own shape. The denylist is the
 // only thing that can refuse this, so it must not be suppressible.
 func TestVerifyAgentSignature_FleetKeyPlusASuppressedAnchorStillFails(t *testing.T) {

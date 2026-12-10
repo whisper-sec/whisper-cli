@@ -197,7 +197,9 @@ func refuseUnsafeDir(dir, root string) error {
 // "no project config" is not an error; the caller decides whether that is fatal. A present but
 // malformed file IS an error (a clear, actionable one - never an opaque decode panic).
 func Load(p Paths) (*Config, error) {
-	b, err := os.ReadFile(p.ConfigFile)
+	// readProjectFile: run as root, a link planted at the config or in a parent is never
+	// followed, and a fifo there cannot stall the read.
+	b, err := readProjectFile(p.ConfigFile)
 	if err != nil {
 		if os.IsNotExist(err) {
 			return nil, nil
@@ -224,7 +226,7 @@ func Load(p Paths) (*Config, error) {
 // stamps the current SchemaVersion and normalises the tier so a written file is always
 // canonical. Idempotent: re-saving overwrites cleanly (init re-run updates, never duplicates).
 func Save(p Paths, c Config) error {
-	if err := os.MkdirAll(p.WhisperDir, 0o700); err != nil {
+	if err := mkdirProject(p.WhisperDir, 0o700); err != nil {
 		return fmt.Errorf("could not create %s: %w", p.WhisperDir, err)
 	}
 	c.SchemaVersion = SchemaVersion

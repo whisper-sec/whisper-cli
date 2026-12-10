@@ -83,9 +83,9 @@ type Options struct {
 	// Every kid listed here only ever removes a key from consideration.
 	//
 	// It doubles as the OFFLINE form of that denylist. Agent-key resolution fails closed when it
-	// cannot consult a fleet trust-root anchor at all (an attacker who cannot forge the anchor can
-	// still drop the query for it), so an operator running against a deployment that publishes no
-	// _whisper-identity anchor names the fleet kids here instead. That is the only sense in which
+	// cannot consult a fleet trust-root anchor at all (something on the path that cannot forge the
+	// anchor can still drop the query for it), so an operator running against a deployment that
+	// publishes no _whisper-identity anchor names the fleet kids here instead. That is the only sense in which
 	// this field lets a verification proceed, and it does so by supplying the check, not by
 	// skipping it.
 	AgentKeyDenyKIDs []string

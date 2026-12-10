@@ -25,6 +25,10 @@ func (r Rendered) script(steps []Step, verb string) string {
 	return r.bashScript(steps, verb)
 }
 
+// stagedRef is how the printed darwin script names the staged profile: inside the fresh
+// directory the script made, double-quoted so the shell expands $stage and nothing else.
+const stagedRef = `"$stage/` + darwinMobileconfigFile + `"`
+
 func (r Rendered) bashScript(steps []Step, verb string) string {
 	var b strings.Builder
 	b.WriteString("#!/usr/bin/env bash\n")
@@ -33,6 +37,19 @@ func (r Rendered) bashScript(steps []Step, verb string) string {
 		b.WriteString("# Revert at any time: whisper resolver --off\n")
 	}
 	b.WriteString("set -euo pipefail\n")
+	// A plan that stages the macOS profile stages it in a fresh directory of its own at an
+	// absolute path, as the applier does (stageMobileconfig), never at the bare name in the
+	// directory the script is run from, so neither the write nor the download follows a link at
+	// that name. mktemp -d makes the directory or fails, under
+	// /tmp, which is root's own and sticky, rather than an inherited TMPDIR. It is opened to
+	// 0755 so the logged-in user's session can read the profile when it is approved; only its
+	// creator can add to it.
+	staging := r.OS == "darwin" && mentionsMobileconfig(steps)
+	if staging {
+		b.WriteString("\n# Stage the profile in a fresh directory of its own.\n")
+		b.WriteString("stage=\"$(mktemp -d /tmp/whisper-dns.XXXXXX)\"\n")
+		b.WriteString("chmod 755 \"$stage\"\n")
+	}
 	// Capture every guard against the PRE-state of the plan (matching the
 	// applier's semantics): "restart resolved if the drop-in existed" must hold
 	// even though an earlier step removes the drop-in.
@@ -63,6 +80,17 @@ func (r Rendered) bashScript(steps []Step, verb string) string {
 			indent, closeGuard = "  ", true
 		}
 		switch {
+		case s.File != nil && staging && s.File.Path == darwinMobileconfigFile:
+			// noclobber makes the create exclusive: a name already there is refused,
+			// never written into.
+			b.WriteString(indent + "set -C\n")
+			b.WriteString(indent + "cat > " + stagedRef + " <<'WHISPER_EOF'\n")
+			b.WriteString(s.File.Content)
+			if !strings.HasSuffix(s.File.Content, "\n") {
+				b.WriteString("\n")
+			}
+			b.WriteString(indent + "WHISPER_EOF\n")
+			b.WriteString(indent + "set +C\n")
 		case s.File != nil:
 			if dir := path.Dir(s.File.Path); dir != "." && dir != "/" {
 				b.WriteString(indent + "mkdir -p " + shQuote(dir) + "\n")
@@ -95,6 +123,16 @@ func (r Rendered) bashScript(steps []Step, verb string) string {
 			b.WriteString(indent + "fi\n")
 		case s.Shell != "":
 			b.WriteString(indent + s.Shell + "\n")
+		case len(s.Cmd) > 0 && staging:
+			parts := make([]string, 0, len(s.Cmd))
+			for _, a := range s.Cmd {
+				if a == darwinMobileconfigFile {
+					parts = append(parts, stagedRef)
+				} else {
+					parts = append(parts, shQuote(a))
+				}
+			}
+			b.WriteString(indent + strings.Join(parts, " ") + "\n")
 		case len(s.Cmd) > 0:
 			b.WriteString(indent + shellJoin(s.Cmd) + "\n")
 		}
@@ -157,4 +195,27 @@ func psGuard(s Step) string {
 		conds = append(conds, "(-not (Test-Path "+psQuote(s.IfAbsent)+"))")
 	}
 	return strings.Join(conds, " -and ")
+}
+
+// winStdinBootstrap is the whole command line the Windows applier hands PowerShell. It reads the
+// real script from standard input as UTF-8, all of it, and runs it as one script block, so the
+// steps share state exactly as they would in a file, `exit N` still ends PowerShell with N, and a
+// terminating error still exits non-zero.
+//
+// The script travels on stdin rather than in a file or on the command line. On the command line
+// (-Command or -EncodedCommand) every local process could read the DoH template it carries,
+// which is a resolve-only credential. A file would sit between the write and the run in a place
+// the elevated process can name, and an elevated shell's TEMP is the account's own
+// %LOCALAPPDATA%\Temp, which the unelevated half of the same account can also write. A pipe from
+// this process involves neither. Plain `-Command -` is not used because it
+// feeds stdin to PowerShell line by line as if typed, which breaks a here-string or a block that
+// spans lines.
+const winStdinBootstrap = `$r = New-Object System.IO.StreamReader([Console]::OpenStandardInput(), (New-Object System.Text.UTF8Encoding $false)); $s = $r.ReadToEnd(); $r.Dispose(); & ([ScriptBlock]::Create($s))`
+
+// winPowerShellArgv is the argv the Windows applier runs a script with; the script itself goes
+// on stdin (winStdinBootstrap). It names no file and carries no part of the script. argv[0] is
+// Windows PowerShell by its full System32 path (winPowerShellExe), never a bare name an
+// elevated PATH lookup resolves.
+func winPowerShellArgv() []string {
+	return []string{winPowerShellExe(), "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", winStdinBootstrap}
 }

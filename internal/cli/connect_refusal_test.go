@@ -270,8 +270,8 @@ func TestConnectRefusal_PortInUse(t *testing.T) {
 	}
 }
 
-// A refusal whose own sentence already carries its remedy is recorded, and printed exactly as
-// it always was: no fix is invented for it.
+// A refusal whose own sentence already carries its remedy is recorded and printed unchanged: no
+// fix is invented for it.
 func TestConnectRefusal_OtherKeepsItsOwnSentence(t *testing.T) {
 	home := testenv.HermeticHome(t)
 	refusalAt(t)

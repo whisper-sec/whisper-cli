@@ -68,7 +68,7 @@ func MergeClaudeSettings(p Paths, port int, configRel string) (SettingsResult, e
 	if err := refuseUnsafeDir(p.ClaudeDir, p.Root); err != nil {
 		return res, err
 	}
-	if err := os.MkdirAll(p.ClaudeDir, 0o700); err != nil {
+	if err := mkdirProject(p.ClaudeDir, 0o700); err != nil {
 		return res, fmt.Errorf("could not create %s: %w", p.ClaudeDir, err)
 	}
 	if err := refuseUnsafeDir(p.ClaudeDir, p.Root); err != nil {

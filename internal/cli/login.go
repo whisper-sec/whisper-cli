@@ -6,7 +6,9 @@ package cli
 import (
 	"bufio"
 	"context"
+	"errors"
 	"fmt"
+	"io"
 	"net/url"
 	"os"
 	"strings"
@@ -41,6 +43,7 @@ func newLoginCmd() *cobra.Command {
 			"command uses it with no further config, then verified with a quick op:list.\n\n" +
 			"  whisper login                 # press Enter to sign in via browser, or paste a key\n" +
 			"  whisper login {key}           # save a key non-interactively\n" +
+			"  whisper login -               # read the key from stdin (keeps it off the command line)\n" +
 			"  whisper login --web           # force the browser device flow (no prompt)\n" +
 			"  whisper login --manual        # force the manual key prompt",
 		Args: cobra.MaximumNArgs(1),
@@ -56,8 +59,17 @@ func newLoginCmd() *cobra.Command {
 				return sysPolicyLoginRefusal()
 			}
 
-			// 1) An explicit key argument always wins (scriptable, unchanged behaviour).
+			// 1) An explicit key argument always wins (scriptable, unchanged behaviour). "-"
+			// reads it from stdin instead, so an installer or a script can hand the key over
+			// without putting it on a command line, which process auditing and EDR record.
 			if len(args) == 1 {
+				if strings.TrimSpace(args[0]) == "-" {
+					k, err := readKeyStdin(cmd.InOrStdin())
+					if err != nil {
+						return err
+					}
+					return saveAndVerify(k)
+				}
 				return saveAndVerify(strings.TrimSpace(args[0]))
 			}
 
@@ -176,7 +188,9 @@ func runDeviceFlow(consoleURL string, timeout time.Duration) (string, error) {
 	// best-effort attempt to open the browser. A failed open is fine: the URL is printed.
 	openURL := auth.OpenURL()
 	fmt.Fprintf(os.Stderr, "whisper: open %s to authorize (code: %s)\n", openURL, auth.UserCode)
-	if err := openBrowser(openURL); err != nil {
+	if err := openBrowser(openURL); errors.Is(err, errBrowserWhilePrivileged) {
+		fmt.Fprintln(os.Stderr, privilegedNoBrowserNote)
+	} else if err != nil {
 		fmt.Fprintln(os.Stderr, "whisper: couldn't open a browser automatically - open the URL above by hand")
 	}
 	fmt.Fprintln(os.Stderr, "whisper: waiting for approval…")
@@ -205,6 +219,24 @@ func deviceCallTimeout(timeout time.Duration) time.Duration {
 // saveAndVerify writes the key to the key file (mode 600) and verifies it with a quick
 // op:list. A saved-but-unverified key is still saved (fail-soft) - verification failure
 // is reported but is not fatal, exactly like the prior behaviour.
+// readKeyStdin reads the key `whisper login -` was given on stdin: the first non-blank line,
+// trimmed. A key is short, so the read is bounded; nothing it reads is ever echoed back.
+func readKeyStdin(r io.Reader) (string, error) {
+	raw, err := io.ReadAll(io.LimitReader(r, 4097))
+	if err != nil {
+		return "", usageErr("could not read the key from stdin: %v", err)
+	}
+	if len(raw) > 4096 {
+		return "", usageErr("what came on stdin is too long to be an API key")
+	}
+	for _, line := range strings.Split(string(raw), "\n") {
+		if k := strings.TrimSpace(line); k != "" {
+			return k, nil
+		}
+	}
+	return "", usageErr("no key on stdin - usage: echo {key} | whisper login - (get one at %s)", apiKeysURL())
+}
+
 func saveAndVerify(key string) error {
 	if key == "" {
 		return usageErr("no key supplied - usage: whisper login <key> (get one at %s)", apiKeysURL())
@@ -308,3 +340,8 @@ func authScheme(c client.Credential) string {
 	}
 	return "X-API-Key"
 }
+
+// privilegedNoBrowserNote is what login says when it will not open a browser because the process
+// holds more than its user's reach. That is root, or on Linux a process holding only capabilities,
+// which is not root, so the note says "elevated rights" rather than naming root.
+const privilegedNoBrowserNote = "whisper: running with elevated rights, so no browser is opened - open the URL above in your own session"

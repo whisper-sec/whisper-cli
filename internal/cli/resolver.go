@@ -118,7 +118,7 @@ func defaultResolverStatePath() string {
 // value (liberal in - a garbled file only costs the reuse optimisation).
 func loadResolverState() resolverState {
 	var st resolverState
-	b, err := os.ReadFile(resolverStatePathFn())
+	b, err := secfile.ReadFileTrusted(resolverStatePathFn())
 	if err != nil {
 		return resolverState{}
 	}
@@ -146,7 +146,8 @@ func saveResolverState(st resolverState) {
 	_ = secfile.WriteFile(path, b)
 }
 
-func removeResolverState() { _ = os.Remove(resolverStatePathFn()) }
+// removeResolverState removes the state file; as root it follows no link in a kept HOME.
+func removeResolverState() { _ = removeRootSafe(resolverStatePathFn()) }
 
 type resolverOpts struct {
 	print        bool
@@ -486,7 +487,7 @@ func runResolverOff(o resolverOpts, osName string) error {
 			// one answer for "already revoked" and "not in this key's account", by design, so the
 			// note says both and keeps the address: an earlier --off whose reply was lost leaves
 			// nothing to do, and a device minted under another account's key is revoked with it.
-			// The state goes either way, as it always has, so a later --off does not trip on it.
+			// The state goes either way, so a later --off does not trip on it.
 			fmt.Fprintf(os.Stderr, "whisper: this key's account has no resolve-only device at %s, so nothing was revoked: "+
 				"it was revoked already, or it was set up with another account's key (revoke it with that key: whisper kill --revoke %s)\n",
 				st.Address, st.Address)
@@ -622,7 +623,7 @@ func (st resolverState) resolverIPs() []string {
 }
 
 // pairOrNil keeps a list only when it carries a failover address, so a single
-// resolver saves and prints exactly as it always did.
+// resolver saves and prints as one address.
 func pairOrNil(ips []string) []string {
 	if len(ips) < 2 {
 		return nil

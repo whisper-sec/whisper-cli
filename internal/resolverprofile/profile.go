@@ -23,7 +23,11 @@ import (
 	"fmt"
 	"io/fs"
 	"net/url"
+	"os"
+	"path/filepath"
 	"strings"
+
+	"github.com/whisper-sec/whisper-cli/internal/secfile"
 )
 
 // Mode selects which Tier-2 transport the profile configures.
@@ -73,8 +77,99 @@ const windowsNrptComment = "whisper-resolver"
 // generated macOS profile, so revert can address it by name.
 const darwinProfileIdentifier = "online.whisper.resolver"
 
-// darwinMobileconfigFile is where the darwin plan stages the profile before `open`.
+// darwinMobileconfigFile is the name the darwin plan gives the profile it stages before `open`.
+// In the rendered plan it is a bare name; the applier (stageMobileconfig) and the printed script
+// both put it in a fresh directory of their own at an absolute path before anything is written,
+// so the profile never lands in, or is downloaded into, whatever directory the command was run
+// from, so a root write never follows a link at that name in the working directory.
 const darwinMobileconfigFile = "whisper-dns.mobileconfig"
+
+// stageMobileconfig returns steps with every mention of darwinMobileconfigFile (the file a step
+// writes, the curl -o target, the argument to open) replaced by one absolute path inside a fresh
+// directory, and that directory. A plan that does not stage a profile comes back unchanged with
+// dir "".
+//
+// The directory is made by os.MkdirTemp, so its name is unpredictable and it is created by this
+// call or not at all. Running as root its parent is /tmp, which is root's own and sticky, so no
+// other user can rename the directory away or put anything in its place; an inherited TMPDIR is
+// not trusted there, because a sudo can carry the user's own. The directory is then opened up
+// to 0755, not left at 0700: the profile is read by the logged-in user's session when it is
+// approved in System Settings, and that session is not root. Only its creator can add a file
+// to it, so 0755 widens who may read the profile and nobody else's ability to write.
+func stageMobileconfig(steps []Step) ([]Step, string, error) {
+	if !mentionsMobileconfig(steps) {
+		return steps, "", nil
+	}
+	parent := ""
+	if secfile.ActingAsRoot() {
+		parent = "/tmp"
+	}
+	dir, err := os.MkdirTemp(parent, "whisper-dns-")
+	if err != nil {
+		return nil, "", fmt.Errorf("could not make a private directory to stage the DNS profile in: %w", err)
+	}
+	if err := os.Chmod(dir, 0o755); err != nil {
+		_ = os.RemoveAll(dir)
+		return nil, "", fmt.Errorf("could not prepare %s to stage the DNS profile in: %w", dir, err)
+	}
+	staged := filepath.Join(dir, darwinMobileconfigFile)
+	out := make([]Step, len(steps))
+	for i, s := range steps {
+		if s.File != nil && s.File.Path == darwinMobileconfigFile {
+			f := *s.File
+			f.Path = staged
+			s.File = &f
+		}
+		if len(s.Cmd) > 0 {
+			cmd := append([]string(nil), s.Cmd...)
+			for j, a := range cmd {
+				if a == darwinMobileconfigFile {
+					cmd[j] = staged
+				}
+			}
+			s.Cmd = cmd
+		}
+		out[i] = s
+	}
+	return out, dir, nil
+}
+
+// mentionsMobileconfig reports whether any step writes, downloads or opens the staged profile.
+func mentionsMobileconfig(steps []Step) bool {
+	for _, s := range steps {
+		if s.File != nil && s.File.Path == darwinMobileconfigFile {
+			return true
+		}
+		for _, a := range s.Cmd {
+			if a == darwinMobileconfigFile {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// writeStagedFile creates path, which must not exist yet, and writes content to it at mode. The
+// create is O_EXCL through secfile, so as root it follows no link and refuses a name that is
+// already there rather than writing into it; the mode is set on the open descriptor, never by
+// name. A failed write leaves no partial file behind.
+func writeStagedFile(path string, content []byte, mode os.FileMode) error {
+	f, err := secfile.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL)
+	if err != nil {
+		return err
+	}
+	werr := f.Chmod(mode)
+	if werr == nil {
+		_, werr = f.Write(content)
+	}
+	if cerr := f.Close(); werr == nil {
+		werr = cerr
+	}
+	if werr != nil {
+		_ = secfile.Remove(path)
+	}
+	return werr
+}
 
 // darwinNetState records each network service's DNS servers and search domains
 // as they were before the first dns53 apply, one
@@ -217,7 +312,7 @@ type Rendered struct {
 	DoHURL     string `json:"doh_url,omitempty"`
 	ResolverIP string `json:"resolver_ip,omitempty"`
 	// ResolverIPs is the full address list, primary first. Set only when there
-	// is more than one, so a single-address plan reads exactly as it always has.
+	// is more than one, so a single-address plan carries only ResolverIP.
 	ResolverIPs []string `json:"resolver_ips,omitempty"`
 	// Summary is the one-line human description of what apply will do.
 	Summary string `json:"summary"`
@@ -836,7 +931,10 @@ func (p Profile) renderDarwin() Rendered {
 		r.Notes = append(r.Notes, "the locally generated profile is unsigned - macOS will show it as unverified; the signed per-device profile comes with an API key (whisper device add)")
 	}
 	// The staged .mobileconfig stays on disk until the user approves it (System
-	// Settings reads it at approval time); revert cleans it up. `profiles remove`
+	// Settings reads it at approval time). It lives in a fresh directory the apply
+	// made (stageMobileconfig), not in the working directory; the revert's Remove
+	// of the bare name only tidies a profile an earlier version left in the
+	// directory the command runs from. `profiles remove`
 	// tolerates a not-installed profile (the trailing guard) so a double `--off`
 	// stays a clean no-op.
 	// The dns53 restore rides along: it only runs when a dns53 apply left its

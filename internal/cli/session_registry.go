@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/whisper-sec/whisper-cli/internal/client"
+	"github.com/whisper-sec/whisper-cli/internal/secfile"
 )
 
 // session_registry.go: a lightweight LOCAL registry of live, held-open egress sessions, so a
@@ -226,7 +227,7 @@ func writeSessionRecord(sess *egressSession) {
 		if strings.TrimSpace(dst.dir) == "" {
 			continue
 		}
-		if err := os.MkdirAll(dst.dir, dst.dirMode); err != nil {
+		if err := makeSessionsDir(dst.dir, dst.dirMode); err != nil {
 			continue
 		}
 		// On Windows the mode above restricts nothing: the directory gets a protected DACL, and a
@@ -243,7 +244,7 @@ func writeSessionRecord(sess *egressSession) {
 			sess.recordPath = path
 			return
 		}
-		_ = os.Remove(credPathFor(path))
+		_ = secfile.Remove(credPathFor(path))
 	}
 }
 
@@ -275,7 +276,7 @@ func clearSessionRecord(sess *egressSession) {
 // ownsSessionRecord reports whether the record at path was written by THIS process. A file we
 // cannot read or parse is not ours to delete: unreadable must never mean "safe to remove".
 func ownsSessionRecord(path string) bool {
-	b, err := os.ReadFile(path)
+	b, err := secfile.ReadFileTrusted(path)
 	if err != nil {
 		return false
 	}
@@ -293,10 +294,13 @@ func removeSessionRecordAt(path string) {
 	if strings.TrimSpace(path) == "" {
 		return
 	}
-	_ = os.Remove(path)
+	// The name came from a directory listing, and the directory may be in a kept HOME. Acting
+	// as root, secfile unlinks relative to a parent it reached without following a link, so a
+	// directory swapped for a link between the read and the unlink is refused, not followed.
+	_ = secfile.Remove(path)
 	// A swept record's credential goes with it: it named that record's pid and port and can
 	// never authenticate anything again. Removing another user's file fails, harmlessly.
-	_ = os.Remove(credPathFor(path))
+	_ = secfile.Remove(credPathFor(path))
 }
 
 // readSessionRecords loads every parseable record in the registry (unreadable/garbled files are
@@ -440,7 +444,13 @@ func findLiveSession(cx context.Context, c *client.Client, sel string) (*egressS
 func reuseTarget(cx context.Context, c *client.Client, sel string) (string, bool) {
 	target := strings.TrimSpace(sel)
 	if target == "" {
-		target = client.ReadAgentFile("")
+		// Elevated, a saved agent the guarded read refused is not "no selector": that would
+		// let any session be reused. It matches nothing instead.
+		saved, err := client.ReadAgentFileChecked("")
+		if err != nil {
+			return "", false
+		}
+		target = saved
 	}
 	if target != "" && !looksLikeV6(target) {
 		resolved, err := resolveConnectAgent(c, cx, target)
@@ -588,8 +598,8 @@ func findProvenSession(cx context.Context, c *client.Client, sel string, require
 // recordOwnerTrusted decides whether a session record file may be believed: written by root (the
 // machine service), by the caller, or by the owner of the directory it sits in (root reading a user's
 // registry through a kept HOME). A record anyone else planted is ignored. Trusting the
-// directory's owner assumes the directory is not the attacker's: the machine registry is root's, a
-// login's registry is that login's.
+// directory's owner is sound because the machine registry is root's and a login's registry is
+// that login's.
 func recordOwnerTrusted(fileUID, callerUID, dirUID uint32) bool {
 	return fileUID == 0 || fileUID == callerUID || fileUID == dirUID
 }

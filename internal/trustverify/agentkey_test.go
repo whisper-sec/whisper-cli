@@ -443,7 +443,7 @@ func TestFleetKIDs_ReturnsKidsOnlyAndToleratesAbsence(t *testing.T) {
 }
 
 // The fleet-kid denylist must not be suppressible. DNSSEC gives integrity, not availability, so
-// an on-path attacker can drop the anchor query; if that quietly emptied the list, the one key
+// something on the path can drop the anchor query; if that quietly emptied the list, the one key
 // this resolver exists to refuse would sail through. The precondition is reachable without any
 // access to our zone: the fleet SPKI is public, and the control plane accepts any well-formed
 // SPKI as a routed agent's identity_public_key, so the fleet key can be published under an agent

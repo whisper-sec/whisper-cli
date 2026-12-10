@@ -53,7 +53,7 @@ func TestFriendlyMapsKnownProblems(t *testing.T) {
 // and asserts the result is always a single, non-empty, plain line: never multi-line, never
 // a goroutine/file:line dump ("never a Go stack trace"). It does NOT feed a naked
 // runtime trace as an error message, because the CLI never constructs one: every returned
-// error is a ProblemError or a deliberately-worded wrap (the actual attack surface).
+// error is a ProblemError or a deliberately-worded wrap (the surface callers see).
 func TestFriendlyNeverLeaksStackTrace(t *testing.T) {
 	shapes := []error{
 		&client.ProblemError{Status: 500, Detail: "internal error"},

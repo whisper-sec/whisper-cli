@@ -211,8 +211,8 @@ func (f *Filter) outbound6(buf []byte, n int) (int, []byte) {
 // a datagram larger than the MTU. A first fragment carries the transport header and is
 // steered like any packet; a later fragment carries none (l4 is nil), and without its first
 // fragment it can never be reassembled into anything. Every other extension header is
-// refused: walking routing and option headers buys an agent nothing and buys an attacker a
-// place to hide a port number.
+// refused: walking routing and option headers buys an agent nothing, and refusing them leaves no
+// header in which a port number goes unseen.
 func transport6(pkt []byte) (proto uint8, l4 []byte, ok bool) {
 	proto = pkt[6]
 	rest := pkt[ipv6Header:]

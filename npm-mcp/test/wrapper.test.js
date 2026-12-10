@@ -131,3 +131,36 @@ test('npm pack refuses a package that pins nothing', () => {
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+test('as root, a cache under a directory another user owns is refused; anyone else is not checked', { skip: process.platform === 'win32' }, () => {
+  const mine = fs.mkdtempSync(path.join(os.tmpdir(), 'whisper-mcp-root-'));
+  const dir = path.join(mine, 'whisper-mcp', '1.0.0');
+  const me = process.getuid();
+  if (me !== 0) {
+    const problem = W.rootCacheProblem(dir, 0);
+    assert.ok(problem, 'root must refuse a cache in a directory the user owns');
+    assert.match(problem, new RegExp(`owned by uid ${me}`));
+  }
+  assert.equal(W.rootCacheProblem(dir, 1000), null, 'an ordinary user is never refused');
+  // Root's own closed directories pass, through the real filesystem with no stand-in.
+  assert.equal(W.rootCacheProblem('/usr/whisper-mcp-nonexistent/1.0.0', 0), null);
+  // A world-writable directory without the sticky bit is refused even when root owns the chain.
+  if (me === 0) {
+    fs.chmodSync(mine, 0o777);
+    assert.match(W.rootCacheProblem(dir, 0), /mode 777/);
+  }
+});
+
+test('the digest stamp replaces a link left at its name and never writes through it', { skip: process.platform === 'win32' }, () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'whisper-mcp-stamp-'));
+  const outside = path.join(tmp, 'outside');
+  fs.writeFileSync(outside, 'keep\n');
+  const stamp = path.join(tmp, 'whisper.sha256');
+  fs.symlinkSync(outside, stamp);
+  W.writeStamp(stamp, A);
+  assert.equal(fs.readFileSync(outside, 'utf8'), 'keep\n', 'the link target must not change');
+  assert.ok(fs.lstatSync(stamp).isFile(), 'the stamp is now a regular file of its own');
+  assert.equal(fs.readFileSync(stamp, 'utf8'), `${A}\n`);
+  assert.equal(fs.statSync(stamp).mode & 0o777, 0o600);
+  assert.deepEqual(fs.readdirSync(tmp).filter((n) => n.endsWith('.part')), [], 'no temp file is left behind');
+});

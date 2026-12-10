@@ -42,7 +42,7 @@ import (
 // And because every caller arrives from a routable /128 we delivered, the origin can be
 // told WHO is calling - proven from the network and from DNSSEC, not asserted in a header
 // the caller wrote. internal/whale/serveheaders.go is that contract, and it is the part of
-// this a reviewer should read first.
+// this to read first.
 //
 // THE TWO VERBS
 //
@@ -194,7 +194,7 @@ func newWhaleServeOffCmd(verb string) *cobra.Command {
 			}
 			fmt.Fprintf(os.Stdout, "stopped: %s of %s (%s)\n", st.Scope.Verb(), st.Target, st.URL())
 			if st.Scope.Public() {
-				whaleNote("the public exposure is gone. The address stays routable, as it always was; nothing answers on it now.")
+				whaleNote("the public exposure is gone. The address stays routable; nothing answers on it now.")
 			}
 			return nil
 		},

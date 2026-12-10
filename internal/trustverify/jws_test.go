@@ -53,9 +53,9 @@ func TestVerifyES256_UnknownKidFails(t *testing.T) {
 
 func TestVerifyES256_WrongKeyFails(t *testing.T) {
 	signer, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
-	attacker, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
-	// The published key under kid-1 is the ATTACKER's, not the signer's.
-	keys := JWKSet{"kid-1": jwkFor(attacker, "kid-1")}
+	other, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	// The published key under kid-1 is ANOTHER key, not the signer's.
+	keys := JWKSet{"kid-1": jwkFor(other, "kid-1")}
 	token := signES256(t, signer, "kid-1", "t", []byte(`{}`))
 	if _, _, err := VerifyES256(token, keys); err == nil {
 		t.Fatal("expected FAIL when the published key is not the signing key")

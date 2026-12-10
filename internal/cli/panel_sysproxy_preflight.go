@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/whisper-sec/whisper-cli/internal/client"
+	"github.com/whisper-sec/whisper-cli/internal/secfile"
 )
 
 // panel_sysproxy_preflight.go is the check that has to pass before Whisper is allowed to change
@@ -331,7 +332,7 @@ func sysProxyVerdictCachePath() string {
 // different session, an unreadable file, or an age past the TTL all mean "run it again"; nothing
 // here is fatal, because a cache miss costs three requests and never a wrong answer.
 func readSysProxyVerdictCache(sess statusSession) (sysProxyVerdict, bool) {
-	raw, err := os.ReadFile(sysProxyVerdictCachePath())
+	raw, err := secfile.ReadFileTrusted(sysProxyVerdictCachePath())
 	if err != nil {
 		return sysProxyVerdict{}, false
 	}
@@ -362,17 +363,19 @@ func writeSysProxyVerdictCache(v sysProxyVerdict) {
 	if err != nil {
 		return
 	}
+	// secfile, not the os calls: a root run of the panel may still have the user's HOME, and
+	// must never follow a link planted at this name or in a parent directory.
 	path := sysProxyVerdictCachePath()
-	if os.MkdirAll(filepath.Dir(path), 0o700) != nil {
+	if secfile.MkdirAllFor(path) != nil {
 		return
 	}
-	_ = os.WriteFile(path, raw, 0o600)
+	_ = secfile.WriteFileAtomic(path, raw)
 }
 
 // clearSysProxyVerdictCache drops the remembered verdict. Called when the setting changes, so the
 // next read measures the world it is actually in.
 func clearSysProxyVerdictCache() {
-	_ = os.Remove(sysProxyVerdictCachePath())
+	_ = secfile.Remove(sysProxyVerdictCachePath())
 }
 
 // --- the dead man ------------------------------------------------------------------------------

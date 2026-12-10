@@ -80,10 +80,24 @@ func EnsureGitignoredEntries(p Paths, entries []string) ([]string, error) {
 // no link planted there and replaces the file by rename; the user keeps ownership of a file they
 // owned (secfile.KeepOwner).
 func readProjectFile(path string) ([]byte, error) {
-	if secfile.ActingAsRoot() {
-		return secfile.ReadFile(path)
+	if secfile.Elevated() {
+		// Root on unix: the no-follow read. Elevated or LocalSystem on Windows: the closed-chain
+		// read, so a config another account wrote, or one reached through a junction, is refused
+		// rather than adopted.
+		return secfile.ReadFileTrusted(path)
 	}
 	return os.ReadFile(path)
+}
+
+// openProjectFile is readProjectFile for a caller that reads the file as a stream, and it
+// trusts exactly what readProjectFile trusts. Root on unix: secfile.OpenRead, so no link is
+// followed at any level, a fifo never blocks the open, and only a regular file is handed back.
+// Elevated or LocalSystem on Windows: the closed-chain open of secfile.OpenReadTrusted.
+func openProjectFile(path string) (*os.File, error) {
+	if secfile.Elevated() {
+		return secfile.OpenReadTrusted(path, "")
+	}
+	return os.Open(path)
 }
 
 func writeProjectFile(path string, data []byte, mode os.FileMode) error {
@@ -113,7 +127,7 @@ func isGitRepo(root string) bool {
 // absent) - the set we test membership against. We keep it forgiving: blank lines and
 // comments are dropped, surrounding whitespace trimmed.
 func readGitignoreLines(path string) []string {
-	f, err := os.Open(path)
+	f, err := openProjectFile(path)
 	if err != nil {
 		return nil
 	}

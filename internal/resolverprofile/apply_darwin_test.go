@@ -51,6 +51,18 @@ func (f *darwinFake) sawContaining(marker string) bool {
 	return false
 }
 
+// openedPath is the file the plan asked open to show.
+func (f *darwinFake) openedPath(t *testing.T) string {
+	t.Helper()
+	for _, c := range f.cmds {
+		if len(c) == 2 && c[0] == "open" {
+			return c[1]
+		}
+	}
+	t.Fatalf("open never ran: %v", f.cmds)
+	return ""
+}
+
 func withDarwinFake(t *testing.T, f *darwinFake) {
 	t.Helper()
 	origRun, origSleep := darwinRunCmd, darwinSleep
@@ -135,8 +147,46 @@ func TestT2DarwinDoHOpenFailureStaysStaged(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "System Settings") {
 		t.Fatalf("the open-failure path must point at the manual approval, got: %v", err)
 	}
-	if _, statErr := os.Stat(filepath.Join(dir, darwinMobileconfigFile)); statErr != nil {
+	staged := f.openedPath(t)
+	if !filepath.IsAbs(staged) || filepath.Dir(staged) == dir {
+		t.Fatalf("the profile must be staged at an absolute path in a fresh directory, not the working directory: %q", staged)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(filepath.Dir(staged)) })
+	if _, statErr := os.Stat(staged); statErr != nil {
 		t.Fatalf("the profile must remain staged: %v", statErr)
+	}
+	if !strings.Contains(err.Error(), staged) {
+		t.Fatalf("the error must name the staged file: %v", err)
+	}
+	if _, statErr := os.Lstat(filepath.Join(dir, darwinMobileconfigFile)); statErr == nil {
+		t.Fatal("nothing may be written into the working directory")
+	}
+}
+
+// A failed download leaves no staged directory behind: nothing was handed to open.
+func TestT2DarwinDoHFailedDownloadLeavesNothingStaged(t *testing.T) {
+	f := &darwinFake{failMatch: "curl ", failWith: "curl: (6) Could not resolve host"}
+	withDarwinFake(t, f)
+	r := Profile{Mode: ModeDoH, OS: "darwin", DohTemplate: "https://doh.whisper.online/t/dns-query",
+		AppleProfileURL: "https://resolver.whisper.online/apple/t.mobileconfig"}.Render(Host{})
+	if err := (darwinApplier{}.Apply(r)); err == nil {
+		t.Fatal("a failed download must fail the apply")
+	}
+	if len(f.cmds) == 0 {
+		t.Fatal("curl never ran")
+	}
+	curl := f.cmds[0]
+	var out string
+	for i, a := range curl {
+		if a == "-o" && i+1 < len(curl) {
+			out = curl[i+1]
+		}
+	}
+	if !filepath.IsAbs(out) {
+		t.Fatalf("curl must download to an absolute staged path: %v", curl)
+	}
+	if _, statErr := os.Lstat(filepath.Dir(out)); statErr == nil {
+		t.Fatalf("the staging directory %s survived a failed download", filepath.Dir(out))
 	}
 }
 
@@ -178,7 +228,12 @@ func TestT2DarwinLiveDoHStage(t *testing.T) {
 	if err != nil && !strings.Contains(err.Error(), "System Settings") {
 		t.Fatalf("unexpected stage failure: %v", err)
 	}
-	path := filepath.Join(dir, darwinMobileconfigFile)
+	matches, _ := filepath.Glob(filepath.Join(os.TempDir(), "whisper-dns-*", darwinMobileconfigFile))
+	if len(matches) == 0 {
+		t.Fatalf("profile not staged under %s", os.TempDir())
+	}
+	path := matches[len(matches)-1]
+	t.Cleanup(func() { _ = os.RemoveAll(filepath.Dir(path)) })
 	if _, err := os.Stat(path); err != nil {
 		t.Fatalf("profile not staged: %v", err)
 	}
@@ -191,8 +246,8 @@ func TestT2DarwinLiveDoHStage(t *testing.T) {
 	if err := (darwinApplier{}.Revert(r)); err != nil {
 		t.Logf("revert note (profiles remove is GUI-gated on modern macOS): %v", err)
 	}
-	if _, err := os.Stat(path); err == nil {
-		t.Fatalf("revert must remove the staged file")
+	if _, err := os.Lstat(filepath.Join(dir, darwinMobileconfigFile)); err == nil {
+		t.Fatalf("nothing may be staged in the working directory")
 	}
 }
 

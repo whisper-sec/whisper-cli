@@ -200,7 +200,7 @@ func TestDeepenTV_Transparency_GarbageCheckpointFails(t *testing.T) {
 
 func TestDeepenTV_Transparency_UnsignedCheckpointWithAnchoredKeyFailsClosed(t *testing.T) {
 	// Fail-closed: a DNSSEC-anchored ledger key is published, so an UNSIGNED checkpoint
-	// is a stripping attack, never acceptable.
+	// means the signature was stripped, never acceptable.
 	pub, _, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
 		t.Fatalf("gen ed25519: %v", err)

@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/whisper-sec/whisper-cli/internal/client"
+	"github.com/whisper-sec/whisper-cli/internal/secfile"
 )
 
 // connect_refusal.go is what a `whisper connect` that could not start leaves behind, so the
@@ -181,18 +182,20 @@ func writeConnectRefusal(r connectRefusal) {
 	if err != nil {
 		return
 	}
+	// secfile, not the os calls: under sudo HOME may still be the user's, and a root process
+	// must never follow a link planted at this name or in a parent directory.
 	path := connectRefusalFile()
-	if os.MkdirAll(filepath.Dir(path), 0o700) != nil {
+	if secfile.MkdirAllFor(path) != nil {
 		return
 	}
-	_ = os.WriteFile(path, raw, 0o600)
+	_ = secfile.WriteFileAtomic(path, raw)
 }
 
 // readConnectRefusal returns the record with its age, or ok=false when there is none, it cannot
 // be read, or it is not a record. A record dated in the future is still shown, with an age of
 // zero: the clock moved, and the reason is no less true for it.
 func readConnectRefusal() (connectRefusal, bool) {
-	raw, err := os.ReadFile(connectRefusalFile())
+	raw, err := secfile.ReadFile(connectRefusalFile())
 	if err != nil {
 		return connectRefusal{}, false
 	}
@@ -244,7 +247,7 @@ func refusalFixable(r connectRefusal, saved, markerPath string) bool {
 // panel never shows a refusal beside a working connection.
 func clearConnectRefusal() {
 	if path := connectRefusalFile(); path != "" {
-		_ = os.Remove(path)
+		_ = secfile.Remove(path)
 	}
 }
 

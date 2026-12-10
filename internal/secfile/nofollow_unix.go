@@ -14,9 +14,13 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"syscall"
+	"time"
 
 	"golang.org/x/sys/unix"
+
+	"github.com/whisper-sec/whisper-cli/internal/sysexec"
 )
 
 // nofollow_unix.go is how this package acts on a path when it runs as root.
@@ -60,6 +64,30 @@ import (
 // a fifo, a device, a second name for someone else's file or a file a third user owns cannot
 // be made to receive what root writes.
 //
+// Judging the leaf is not enough on its own, because the name can change between the look and
+// the open: a user loops link(/etc/target, X) and unlink(X), and an open that lands while X is
+// the second name, followed by an fstat after the unlink, sees a root-owned file with one name.
+// So inside a tainted directory the object root acts on is fixed by construction:
+//
+//   - an existing leaf is opened only if the descriptor is the inode the walk lstat'ed, with one
+//     name at both looks; anything else is the name changing underneath, retried a few times
+//     with a fresh walk and then refused;
+//   - a missing leaf is created with O_CREAT|O_EXCL, so the descriptor is a file this process
+//     made and never one a user linked in;
+//   - a root-owned leaf that was already there is never written, truncated, re-permissioned or
+//     re-owned in place unless this process created that inode itself: it is replaced by a
+//     fresh O_EXCL file renamed over the name (its bytes copied first when the caller appends);
+//   - an owner changes only on a descriptor this process created (createdHere), so a chown can
+//     never hand a user a root file that a link swap put under the name;
+//   - a root-owned file this process did not make is read (or copied up) only after it has been
+//     moved, under the directory's own lock, into a private directory this process made beside it
+//     (pinLeaf), where its link count is the truth and no user can change it; it is put back
+//     under its name afterwards. A single look at a link count proves nothing: on Linux an unlink
+//     drops the count before the name disappears, so a second name being removed is briefly
+//     visible with a count of one.
+//
+// None of this applies in a directory only root can change, where nothing can be swapped in.
+//
 // # What this deliberately breaks
 //
 // A dotfile manager that links ~/.config into a repository, or a project reached through a
@@ -73,23 +101,19 @@ import (
 // A process that is not root keeps the plain os calls it always used. The walk exists for the
 // one case where following a link crosses a privilege boundary.
 
-// ErrSymlinkRefused is returned, wrapped, when a root process meets a symlink it will not
-// follow. errors.Is matches it.
-var ErrSymlinkRefused = errors.New("refusing to follow a symlink while running as root")
+// ErrSymlinkRefused, ErrHardlinkRefused and ErrForeignFileRefused are declared in secfile.go.
 
-// ErrHardlinkRefused is returned, wrapped, when a root process is asked to act on a regular
-// file that has more than one name. A second name is how a user who cannot plant a symlink can
-// still aim root at a file they do not own.
-var ErrHardlinkRefused = errors.New("refusing to act on a file with more than one hard link while running as root")
-
-// ErrForeignFileRefused is returned, wrapped, when a root process would write into an existing
-// object, in a directory a user controls, that is not a regular file belonging to root or to the
-// user the file would be handed to.
-var ErrForeignFileRefused = errors.New("refusing to write into a file root does not own while running as root")
-
-// privileged reports whether this process must walk paths itself. A variable so a test that
+// privileged reports whether this process must walk paths itself: it runs as root, or it holds a
+// capability that overrides file permissions (CAP_DAC_OVERRIDE, CAP_DAC_READ_SEARCH, CAP_FOWNER;
+// Linux only). The second is a service run under an operator's User= with the sensor unit's
+// ambient capabilities: not root, but able to read what its user could not, so following a link a
+// user left in a directory it reads is as dangerous for it as for root. A variable so a test that
 // is not root can drive the walk; production never assigns it.
-var privileged = func() bool { return os.Geteuid() == 0 }
+var privileged = func() bool { return os.Geteuid() == 0 || bypassesFileDAC() }
+
+// bypassesFileDAC is the capability half of privileged, a variable so a test can model a service
+// that holds one without being granted it.
+var bypassesFileDAC = sysexec.BypassesFileDAC
 
 // trustedDir reports whether a directory keeps the walk trusted: owned by root and writable by
 // nobody else. A variable so a test, which cannot create root-owned directories, can stand its
@@ -320,6 +344,7 @@ func reportMade(dirfd int, name, real string, made func(int, string)) {
 	if unix.Fstat(cfd, &st) != nil || st.Uid != uint32(os.Geteuid()) || !dirIsEmpty(cfd) {
 		return
 	}
+	noteCreated(cfd, true)
 	made(cfd, real)
 }
 
@@ -432,14 +457,16 @@ func hardlinkRefusal(path string, st *unix.Stat_t) error {
 // link, which is never opened because opening a device can have side effects and this package
 // never re-permissions one anyway.
 type existing struct {
-	fd   int
-	st   unix.Stat_t
-	real string
+	fd      int
+	st      unix.Stat_t
+	real    string
+	tainted bool
 }
 
 func (e *existing) close() {
 	if e.fd >= 0 {
 		_ = unix.Close(e.fd)
+		e.fd = -1
 	}
 }
 
@@ -458,20 +485,27 @@ func openExisting(path string) (*existing, error) {
 		return nil, &os.PathError{Op: "open", Path: l.real, Err: unix.ENOENT}
 	}
 	if l.magic || (!isReg(lst) && !isDir(lst)) {
-		return &existing{fd: -1, st: *lst, real: l.real}, nil
+		return &existing{fd: -1, st: *lst, real: l.real, tainted: l.dir.tainted}, nil
+	}
+	// The link count is judged on the lstat as well as on the descriptor: a second name that a
+	// user removes between the open and the fstat is gone by the time the descriptor is asked,
+	// and the inode it named (someone else's file) would pass on the fstat alone.
+	if l.dir.tainted && isReg(lst) && lst.Nlink > 1 {
+		return nil, hardlinkRefusal(l.real, lst)
 	}
 	fd, err := unix.Openat(l.dir.fd, l.name, probeFlags, 0)
 	if err != nil {
 		return nil, &os.PathError{Op: "open", Path: l.real, Err: err}
 	}
-	e := &existing{fd: fd, real: l.real}
+	testHookAfterLeafOpen()
+	e := &existing{fd: fd, real: l.real, tainted: l.dir.tainted}
 	if err := unix.Fstat(fd, &e.st); err != nil {
 		e.close()
 		return nil, &os.PathError{Op: "fstat", Path: l.real, Err: err}
 	}
 	if !sameFile(&e.st, lst) {
 		e.close()
-		return nil, &os.PathError{Op: "open", Path: l.real, Err: errors.New("it changed while being opened")}
+		return nil, leafChanged(l.real)
 	}
 	if l.dir.tainted && isReg(&e.st) && e.st.Nlink > 1 {
 		e.close()
@@ -479,6 +513,268 @@ func openExisting(path string) (*existing, error) {
 	}
 	return e, nil
 }
+
+// leafChanged is the refusal for a name that stopped naming the object the walk looked at
+// before the open reached it. It wraps ErrHardlinkRefused because a second name swapped in and
+// out is how that happens to root, and a caller that sets a refused file aside (the sensor
+// spool) treats the two alike.
+func leafChanged(real string) error {
+	return &os.PathError{Op: "open", Path: real, Err: fmt.Errorf(
+		"%w: the name was replaced while it was being opened, which is how a second name for "+
+			"another file is slipped past the check; run whisper without sudo, or find out who is "+
+			"changing this directory", ErrHardlinkRefused)}
+}
+
+// testHookAfterLeafOpen runs between the openat of an existing or created leaf and the fstat
+// that judges it, and testHookBeforeLeafOpen between the walk's lstat and that openat. Tests
+// set them to land a link swap in exactly those windows; production never assigns them.
+var (
+	testHookAfterLeafOpen  = func() {}
+	testHookBeforeLeafOpen = func() {}
+)
+
+// createdTTL bounds how long an inode this process created stays its own. A handover
+// (ReownForSudo, KeepOwner) follows the write within milliseconds.
+const createdTTL = 2 * time.Minute
+
+// maxCreated bounds the registry, which holds a descriptor per entry.
+const maxCreated = 64
+
+// madeEntry is one inode this process made: a descriptor held on it, so the inode cannot be freed
+// and its number reused by some other file while the entry lives (an inode number alone is
+// recycled within moments on ext4), and when. own is false for a copy-up (replaceLeaf keeping an
+// old file's bytes): those bytes came from a file this process did not make, so the copy may be
+// written and re-permissioned in place but is never handed to another owner.
+type madeEntry struct {
+	fd  int
+	st  unix.Stat_t
+	at  time.Time
+	own bool
+}
+
+// created is the registry of inodes this process made with O_CREAT|O_EXCL (or mkdirat) in a walk,
+// oldest first.
+var created struct {
+	sync.Mutex
+	list []madeEntry
+}
+
+// noteCreated records the object open on fd as one this process just made; own as madeEntry says.
+func noteCreated(fd int, own bool) {
+	held, err := unix.Dup(fd)
+	if err != nil {
+		return
+	}
+	unix.CloseOnExec(held)
+	var st unix.Stat_t
+	if unix.Fstat(held, &st) != nil {
+		_ = unix.Close(held)
+		return
+	}
+	created.Lock()
+	defer created.Unlock()
+	pruneCreatedLocked(time.Now())
+	if len(created.list) >= maxCreated {
+		_ = unix.Close(created.list[0].fd)
+		created.list = created.list[1:]
+	}
+	created.list = append(created.list, madeEntry{fd: held, st: st, at: time.Now(), own: own})
+}
+
+func pruneCreatedLocked(now time.Time) {
+	keep := created.list[:0]
+	for _, e := range created.list {
+		if now.Sub(e.at) > createdTTL {
+			_ = unix.Close(e.fd)
+			continue
+		}
+		keep = append(keep, e)
+	}
+	created.list = keep
+}
+
+// madeHere reports whether st is an inode this process made within createdTTL (with own, one
+// whose bytes are all its own) and that root still owns.
+func madeHere(st *unix.Stat_t, own bool) bool {
+	if st.Uid != uint32(os.Geteuid()) {
+		return false
+	}
+	created.Lock()
+	defer created.Unlock()
+	pruneCreatedLocked(time.Now())
+	for i := len(created.list) - 1; i >= 0; i-- {
+		e := &created.list[i]
+		if sameFile(&e.st, st) {
+			return e.own || !own
+		}
+	}
+	return false
+}
+
+// createdHere is the test for a handover: an inode this process created, every byte its own.
+// Only these change owner in a tainted directory.
+func createdHere(st *unix.Stat_t) bool { return madeHere(st, true) }
+
+// writableHere is the test for writing or re-permissioning in place in a tainted directory: an
+// inode this process made, a copy-up included.
+func writableHere(st *unix.Stat_t) bool { return madeHere(st, false) }
+
+// rootsForeign reports whether st, found in a tainted directory, is a root-owned regular file
+// this process did not make: what a link swap hands root, and so never written, truncated,
+// re-permissioned or re-owned in place.
+func rootsForeign(st *unix.Stat_t) bool {
+	return isReg(st) && st.Uid == uint32(os.Geteuid()) && !writableHere(st)
+}
+
+// errPinReadOnly is pinLeaf finding the directory on a read-only filesystem, where the leaf
+// cannot change and the plain identity-checked open is exact.
+var errPinReadOnly = errors.New("read-only filesystem")
+
+// pinEntry is the one name inside a pin directory.
+const pinEntry = "f"
+
+// pinned is a leaf moved by pinLeaf into a private directory this process made beside it.
+type pinned struct {
+	l     *leaf
+	pfd   int
+	pname string
+	pst   unix.Stat_t
+	st    unix.Stat_t
+}
+
+// pinLeaf moves whatever l names into a fresh directory this process creates beside it (mode
+// 0700, root's, verified empty and held by descriptor), and stats it there. The rename takes the
+// directory's lock, as unlink and link do, so what it moves is the name's settled state: never an
+// unlink caught halfway, with the count already dropped and the name not yet gone. Inside the pin
+// directory no user can add or remove a name, so the link count read there is the object's
+// true one, and the object cannot be swapped before it is opened. The caller puts it back
+// (restore) or, having replaced it, drops it (discard).
+func pinLeaf(l *leaf) (*pinned, error) {
+	var (
+		pname string
+		err   error
+	)
+	for attempt := 0; attempt < 16; attempt++ {
+		var b [6]byte
+		if _, err = rand.Read(b[:]); err != nil {
+			return nil, err
+		}
+		pname = "." + l.name + ".whisper-pin-" + hex.EncodeToString(b[:])
+		err = unix.Mkdirat(l.dir.fd, pname, 0o700)
+		if !errors.Is(err, unix.EEXIST) {
+			break
+		}
+	}
+	if errors.Is(err, unix.EROFS) {
+		// Nothing can link or unlink on a read-only filesystem, so no swap is possible there.
+		return nil, errPinReadOnly
+	}
+	if err != nil {
+		return nil, &os.PathError{Op: "mkdir", Path: filepath.Join(l.dir.real, pname), Err: fmt.Errorf(
+			"%w (root reads a root-owned file it did not create, in a directory a user controls, "+
+				"only after moving it aside where nobody else can change it)", err)}
+	}
+	pfd, err := unix.Openat(l.dir.fd, pname, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	if err != nil {
+		_ = unix.Unlinkat(l.dir.fd, pname, unix.AT_REMOVEDIR)
+		return nil, raced(l.real)
+	}
+	p := &pinned{l: l, pfd: pfd, pname: pname}
+	if unix.Fstat(pfd, &p.pst) != nil || !isDir(&p.pst) || p.pst.Uid != uint32(os.Geteuid()) ||
+		!dirIsEmpty(pfd) || unix.Fchmod(pfd, 0o700) != nil {
+		// Not the directory this call made (a user renamed another into its name): leave it.
+		_ = unix.Close(pfd)
+		return nil, raced(l.real)
+	}
+	testHookBeforeLeafOpen()
+	if err := unix.Renameat(l.dir.fd, l.name, pfd, pinEntry); err != nil {
+		p.dropDir()
+		if errors.Is(err, unix.ENOENT) {
+			return nil, raced(l.real)
+		}
+		return nil, &os.PathError{Op: "rename", Path: l.real, Err: err}
+	}
+	testHookAfterLeafOpen()
+	if err := unix.Fstatat(pfd, pinEntry, &p.st, unix.AT_SYMLINK_NOFOLLOW); err != nil {
+		p.restore()
+		return nil, &os.PathError{Op: "lstat", Path: l.real, Err: err}
+	}
+	return p, nil
+}
+
+// restore puts the pinned object back under its name, never over something that took the name
+// meanwhile: that newcomer keeps the name, and the object is kept beside it under a fresh one.
+func (p *pinned) restore() {
+	if unix.Linkat(p.pfd, pinEntry, p.l.dir.fd, p.l.name, 0) != nil {
+		for attempt := 0; attempt < 16; attempt++ {
+			var b [6]byte
+			if _, err := rand.Read(b[:]); err != nil {
+				break
+			}
+			kept := "." + p.l.name + ".whisper-kept-" + hex.EncodeToString(b[:])
+			if err := unix.Renameat(p.pfd, pinEntry, p.l.dir.fd, kept); !errors.Is(err, unix.EEXIST) {
+				break
+			}
+		}
+	}
+	p.discard()
+}
+
+// discard removes the pinned name (the object has a name elsewhere, or was replaced) and the pin
+// directory.
+func (p *pinned) discard() {
+	_ = unix.Unlinkat(p.pfd, pinEntry, 0)
+	p.dropDir()
+}
+
+// dropDir removes the pin directory, but only while its name still holds the directory this
+// process made.
+func (p *pinned) dropDir() {
+	var st unix.Stat_t
+	if unix.Fstatat(p.l.dir.fd, p.pname, &st, unix.AT_SYMLINK_NOFOLLOW) == nil && sameFile(&st, &p.pst) {
+		_ = unix.Unlinkat(p.l.dir.fd, p.pname, unix.AT_REMOVEDIR)
+	}
+	_ = unix.Close(p.pfd)
+}
+
+// openPinned pins a root-owned file this process did not make and opens it read-only from the
+// pin directory, once it is shown there to be the inode the walk lstat'ed with exactly one name.
+// The caller restores or discards p.
+func openPinned(l *leaf, lst *unix.Stat_t) (*pinned, int, error) {
+	p, err := pinLeaf(l)
+	if err != nil {
+		return nil, -1, err
+	}
+	switch {
+	case !sameFile(&p.st, lst):
+		p.restore()
+		return nil, -1, raced(l.real)
+	case isReg(&p.st) && p.st.Nlink != 1:
+		p.restore()
+		return nil, -1, hardlinkRefusal(l.real, &p.st)
+	}
+	fd, err := unix.Openat(p.pfd, pinEntry, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
+	if err != nil {
+		p.restore()
+		return nil, -1, &os.PathError{Op: "open", Path: l.real, Err: err}
+	}
+	var st unix.Stat_t
+	if unix.Fstat(fd, &st) != nil || !sameFile(&st, lst) || st.Nlink != 1 {
+		_ = unix.Close(fd)
+		p.restore()
+		return nil, -1, raced(l.real)
+	}
+	if err := unix.SetNonblock(fd, false); err != nil {
+		_ = unix.Close(fd)
+		p.restore()
+		return nil, -1, &os.PathError{Op: "fcntl", Path: l.real, Err: err}
+	}
+	return p, fd, nil
+}
+
+// fchownFD is the one chown this file makes, a variable so a test can see which descriptor it
+// lands on (a process that is not root cannot observe a chown it was refused).
+var fchownFD = unix.Fchown
 
 // hardenNoFollow is Harden and HardenDir for a root process: the same guards, judged on the
 // object the walk reached, and the chmod on its descriptor.
@@ -496,6 +792,19 @@ func hardenNoFollow(path string, wantDir bool) error {
 	case e.fd < 0:
 		// A fifo, socket or device the operator chose deliberately: Harden skips those.
 		return nil
+	case !wantDir && e.tainted && rootsForeign(&e.st):
+		// A leaf that changed under the walk can show root someone else's file here with one name
+		// (see pinLeaf), and a mode change on that inode is refused just as a write is. So the
+		// mode is not changed on that inode: the file is replaced by a private copy of itself
+		// (replaceLeaf), made by this process at FileMode, and the old inode is left as it was.
+		e.close()
+		f, l, _, err := openFileNoFollow(path, unix.O_WRONLY|unix.O_APPEND, FileMode)
+		if err != nil {
+			return err
+		}
+		defer l.close()
+		defer f.Close()
+		return fchmodRegular(f, FileMode)
 	}
 	mode := FileMode
 	if wantDir {
@@ -509,25 +818,32 @@ func hardenNoFollow(path string, wantDir bool) error {
 
 // reownNoFollow is ReownForSudo's chown for a root process: the decision is taken on the real
 // path the walk reached, and the chown lands on its descriptor.
+// In a tainted directory (the sudo user's home always is one) it re-owns only an object this
+// process created (createdHere): a root-owned file a user's link swap put under the name, or one
+// left there by anyone else, keeps root as its owner.
 func reownNoFollow(path string) {
 	e, err := openExisting(path)
 	if err != nil {
 		return
 	}
 	defer e.close()
-	if e.fd >= 0 {
-		reownFD(e.fd, e.real)
+	if e.fd < 0 || (e.tainted && !createdHere(&e.st)) {
+		return
 	}
+	reownFD(e.fd, e.real)
 }
 
-// reownFD hands the object open on fd to the sudo user when its real path qualifies.
+// reownFD hands the object open on fd to the sudo user when its real path qualifies. Callers
+// pass only a descriptor this process created, or one found in a directory only root controls.
 func reownFD(fd int, real string) {
 	if _, uid, gid, ok := reownTarget(real, "unix", 0); ok {
-		_ = unix.Fchown(fd, uid, gid)
+		_ = fchownFD(fd, uid, gid)
 	}
 }
 
-// keepOwner is KeepOwner on unix.
+// keepOwner is KeepOwner on unix. In a tainted directory (a project a user owns) the owner
+// moves only on a file this process created, which is what a rewrite leaves at the name; a
+// file it did not create keeps its owner, so a link swap cannot steer the chown.
 func keepOwner(path string, before os.FileInfo) {
 	if before == nil || !privileged() || !before.Mode().IsRegular() {
 		return
@@ -541,17 +857,18 @@ func keepOwner(path string, before os.FileInfo) {
 		return
 	}
 	defer e.close()
-	if e.fd >= 0 && isReg(&e.st) {
-		_ = unix.Fchown(e.fd, int(st.Uid), int(st.Gid))
+	if e.fd < 0 || !isReg(&e.st) || (e.tainted && !createdHere(&e.st)) {
+		return
 	}
+	_ = fchownFD(e.fd, int(st.Uid), int(st.Gid))
 }
 
 // mayReceive reports whether root may write into (or, with read, read from) the existing object
 // st at real, found in a directory a user controls: only a regular file with one name and, for a
 // write, one that belongs to root or to the user it would be handed to. Reading a file the user
 // owns is harmless; reading one that is a second name for root's is what the link check stops.
-// In a directory only root can change, anything goes, as it always did (an operator's
-// /dev/stdout, a service account's file under /var/lib).
+// In a directory only root can change, anything is accepted (an operator's /dev/stdout, a
+// service account's file under /var/lib).
 func mayReceive(w *walker, real string, st *unix.Stat_t, read bool) error {
 	if !w.tainted {
 		return nil
@@ -572,14 +889,44 @@ func mayReceive(w *walker, real string, st *unix.Stat_t, read bool) error {
 }
 
 // openFileNoFollow is os.OpenFile for a root process. The leaf is opened with O_NOFOLLOW from a
-// descriptor on its verified directory; in a directory a user controls it is opened
-// non-blocking and must be a regular file with one name that root may write into (mayReceive),
-// checked again on the descriptor; and O_TRUNC is applied only after those checks, by
-// ftruncate.
-func openFileNoFollow(path string, flag int, perm os.FileMode) (*os.File, *leaf, error) {
+// descriptor on its verified directory, and O_TRUNC is applied only after the checks, by
+// ftruncate. In a directory a user controls the object is fixed by construction (see the top of
+// this file): an existing leaf must be the inode the walk lstat'ed with one name, a missing one
+// is created with O_EXCL, and a root-owned one this process did not create is replaced rather
+// than written. created reports that the returned descriptor is a file this call made, the only
+// kind a caller may hand to another owner.
+func openFileNoFollow(path string, flag int, perm os.FileMode) (f *os.File, l *leaf, created bool, err error) {
+	for attempt := 0; ; attempt++ {
+		f, l, created, err = openFileOnce(path, flag, perm)
+		if !errors.Is(err, errLeafRaced) {
+			return f, l, created, err
+		}
+		if attempt >= maxLeafRetries {
+			var pe *os.PathError
+			real := path
+			if errors.As(err, &pe) {
+				real = pe.Path
+			}
+			return nil, nil, false, leafChanged(real)
+		}
+	}
+}
+
+// maxLeafRetries is how many fresh walks an open takes when the name keeps changing between the
+// look and the open. A user who only renames their own files now and then never reaches it; a
+// loop swapping links in and out does, and is refused.
+const maxLeafRetries = 8
+
+// errLeafRaced marks an attempt that met the name changing underneath it; openFileNoFollow walks
+// again.
+var errLeafRaced = errors.New("the leaf changed between the walk and the open")
+
+func raced(real string) error { return &os.PathError{Op: "open", Path: real, Err: errLeafRaced} }
+
+func openFileOnce(path string, flag int, perm os.FileMode) (*os.File, *leaf, bool, error) {
 	l, lst, err := walkLeaf(path)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, false, err
 	}
 	read := flag&(unix.O_WRONLY|unix.O_RDWR) == 0
 	if lst != nil && !l.magic {
@@ -587,7 +934,7 @@ func openFileNoFollow(path string, flag int, perm os.FileMode) (*os.File, *leaf,
 		// by the open's ENXIO; the descriptor is judged again below, after the open.
 		if err := mayReceive(l.dir, l.real, lst, read); err != nil {
 			l.close()
-			return nil, nil, err
+			return nil, nil, false, err
 		}
 	}
 	oflag := (flag &^ unix.O_TRUNC) | unix.O_CLOEXEC
@@ -596,53 +943,177 @@ func openFileNoFollow(path string, flag int, perm os.FileMode) (*os.File, *leaf,
 		fd, err := unix.Openat(l.dir.fd, l.name, oflag, uint32(perm))
 		if err != nil {
 			l.close()
-			return nil, nil, &os.PathError{Op: "open", Path: l.real, Err: err}
+			return nil, nil, false, &os.PathError{Op: "open", Path: l.real, Err: err}
 		}
-		return os.NewFile(uintptr(fd), l.real), l, nil
+		return os.NewFile(uintptr(fd), l.real), l, false, nil
 	}
 	oflag |= unix.O_NOFOLLOW
+	fail := func(err error) (*os.File, *leaf, bool, error) {
+		l.close()
+		return nil, nil, false, err
+	}
+	excl := flag&unix.O_CREAT != 0 && flag&unix.O_EXCL != 0
+	rofs := false // a read-only filesystem, where pinLeaf cannot run and no swap can happen
 	if l.dir.tainted {
 		oflag |= unix.O_NONBLOCK
+		switch {
+		case lst == nil && flag&unix.O_CREAT == 0:
+			// Nothing was there when the walk looked. An open without O_CREAT that finds
+			// something now finds what a user linked in after the look, so it is not attempted.
+			return fail(&os.PathError{Op: "open", Path: l.real, Err: unix.ENOENT})
+		case lst == nil:
+			// Created, never found: the descriptor is a file this call made.
+			oflag |= unix.O_EXCL
+		case excl:
+			return fail(&os.PathError{Op: "open", Path: l.real, Err: unix.EEXIST})
+		case !read && rootsForeign(lst):
+			// A root-owned file this process did not make: never written in place.
+			return replaceLeaf(l, lst, flag, perm)
+		case read && rootsForeign(lst):
+			// Read only once pinned, where its one name is the truth.
+			p, fd, err := openPinned(l, lst)
+			if err == nil {
+				p.restore()
+				return os.NewFile(uintptr(fd), l.real), l, false, nil
+			}
+			if !errors.Is(err, errPinReadOnly) {
+				return fail(err)
+			}
+			rofs = true
+		}
 	}
+	testHookBeforeLeafOpen()
 	fd, err := unix.Openat(l.dir.fd, l.name, oflag, uint32(perm))
 	if err != nil {
-		l.close()
 		if errors.Is(err, unix.ELOOP) {
 			// A link appeared after the walk looked: refuse it like any other.
-			return nil, nil, &os.PathError{Op: "open", Path: l.real, Err: fmt.Errorf(
+			return fail(&os.PathError{Op: "open", Path: l.real, Err: fmt.Errorf(
 				"%w: a link appeared at the leaf after it was checked (%w); run whisper without sudo, or remove the link",
-				ErrSymlinkRefused, err)}
+				ErrSymlinkRefused, err)})
 		}
-		return nil, nil, &os.PathError{Op: "open", Path: l.real, Err: err}
+		if l.dir.tainted && lst == nil && !excl && errors.Is(err, unix.EEXIST) {
+			// Something took the name between the look and the create: look again.
+			return fail(raced(l.real))
+		}
+		return fail(&os.PathError{Op: "open", Path: l.real, Err: err})
 	}
-	fail := func(err error) (*os.File, *leaf, error) {
+	testHookAfterLeafOpen()
+	made := l.dir.tainted && lst == nil
+	failFD := func(err error) (*os.File, *leaf, bool, error) {
 		_ = unix.Close(fd)
-		l.close()
-		return nil, nil, err
+		if made {
+			_ = unix.Unlinkat(l.dir.fd, l.name, 0)
+		}
+		return fail(err)
 	}
 	var st unix.Stat_t
 	if err := unix.Fstat(fd, &st); err != nil {
-		return fail(&os.PathError{Op: "fstat", Path: l.real, Err: err})
+		return failFD(&os.PathError{Op: "fstat", Path: l.real, Err: err})
+	}
+	if l.dir.tainted && lst != nil && (!sameFile(&st, lst) || st.Nlink != 1 || (rootsForeign(&st) && !rofs)) {
+		// Not the inode the walk judged, it gained a name on the way, or it is root's file this
+		// process did not make (which takes the pinned path): look again.
+		_ = unix.Close(fd)
+		return fail(raced(l.real))
 	}
 	if err := mayReceive(l.dir, l.real, &st, read); err != nil {
-		return fail(err)
+		return failFD(err)
+	}
+	if made {
+		noteCreated(fd, true)
 	}
 	if oflag&unix.O_NONBLOCK != 0 && flag&unix.O_NONBLOCK == 0 {
 		if err := unix.SetNonblock(fd, false); err != nil {
-			return fail(&os.PathError{Op: "fcntl", Path: l.real, Err: err})
+			return failFD(&os.PathError{Op: "fcntl", Path: l.real, Err: err})
 		}
 	}
-	if isReg(&st) {
-		if l.dir.tainted && st.Nlink > 1 {
-			return fail(hardlinkRefusal(l.real, &st))
-		}
-		if flag&unix.O_TRUNC != 0 {
-			if err := unix.Ftruncate(fd, 0); err != nil {
-				return fail(&os.PathError{Op: "truncate", Path: l.real, Err: err})
-			}
+	if isReg(&st) && flag&unix.O_TRUNC != 0 {
+		if err := unix.Ftruncate(fd, 0); err != nil {
+			return failFD(&os.PathError{Op: "truncate", Path: l.real, Err: err})
 		}
 	}
-	return os.NewFile(uintptr(fd), l.real), l, nil
+	return os.NewFile(uintptr(fd), l.real), l, made, nil
+}
+
+// replaceLeaf is how a root-owned file this process did not create, found in a directory a user
+// controls, is written: a fresh O_EXCL file beside it takes the caller's bytes and is renamed
+// over the name, so nothing is ever written into, truncated, re-permissioned or re-owned on an
+// inode a user could have swapped in. When the caller keeps the content (no O_TRUNC: an append,
+// a read-write), the old file's bytes are copied into the new one first, read from the file
+// pinned by openPinned, shown there to be the inode the walk lstat'ed with no other name. The descriptor returned is the new file, already at
+// the name; created is true only when no old bytes were copied, because a copy-up is never one
+// this process may hand to another owner.
+func replaceLeaf(l *leaf, lst *unix.Stat_t, flag int, perm os.FileMode) (*os.File, *leaf, bool, error) {
+	fail := func(err error) (*os.File, *leaf, bool, error) {
+		l.close()
+		return nil, nil, false, err
+	}
+	var (
+		old *os.File
+		pin *pinned
+	)
+	if flag&unix.O_TRUNC == 0 {
+		// The bytes to keep are read from the pinned file, the one the walk judged, shown in the
+		// pin directory to have no other name.
+		p, ofd, err := openPinned(l, lst)
+		if err != nil {
+			return fail(err)
+		}
+		pin = p
+		old = os.NewFile(uintptr(ofd), l.real)
+		defer old.Close()
+	}
+	failPinned := func(err error) (*os.File, *leaf, bool, error) {
+		if pin != nil {
+			pin.restore()
+		}
+		return fail(err)
+	}
+	tflag := (flag &^ (unix.O_TRUNC | unix.O_EXCL | unix.O_CREAT | unix.O_NONBLOCK)) |
+		unix.O_CREAT | unix.O_EXCL | unix.O_NOFOLLOW | unix.O_CLOEXEC
+	var (
+		fd  = -1
+		tmp string
+		err error
+	)
+	for attempt := 0; attempt < 16; attempt++ {
+		var b [6]byte
+		if _, err = rand.Read(b[:]); err != nil {
+			return failPinned(err)
+		}
+		tmp = "." + l.name + ".tmp-" + hex.EncodeToString(b[:])
+		fd, err = unix.Openat(l.dir.fd, tmp, tflag, uint32(perm))
+		if !errors.Is(err, unix.EEXIST) {
+			break
+		}
+	}
+	if err != nil {
+		return failPinned(&os.PathError{Op: "open", Path: filepath.Join(l.dir.real, tmp), Err: err})
+	}
+	f := os.NewFile(uintptr(fd), l.real)
+	cleanup := func(err error) (*os.File, *leaf, bool, error) {
+		f.Close()
+		_ = unix.Unlinkat(l.dir.fd, tmp, 0)
+		return failPinned(err)
+	}
+	if err := unix.Fchmod(fd, uint32(perm)); err != nil {
+		return cleanup(&os.PathError{Op: "chmod", Path: l.real, Err: err})
+	}
+	if old != nil {
+		if _, err := io.Copy(f, old); err != nil {
+			return cleanup(&os.PathError{Op: "copy", Path: l.real, Err: err})
+		}
+	}
+	if err := unix.Renameat(l.dir.fd, tmp, l.dir.fd, l.name); err != nil {
+		return cleanup(&os.PathError{Op: "rename", Path: l.real, Err: err})
+	}
+	if pin != nil {
+		// Replaced: the old file's one name was the pinned one.
+		pin.discard()
+	}
+	// A copy-up's bytes are the old file's, so it is never one to hand over.
+	noteCreated(fd, old == nil)
+	return f, l, old == nil, nil
 }
 
 // fchmodRegular sets mode on f when it is a regular file, and leaves a fifo or device alone, as
@@ -664,11 +1135,14 @@ func fchmodRegular(f *os.File, mode os.FileMode) error {
 // openPrivateNoFollow is OpenFile for a root process: the private mode lands on the descriptor
 // before the caller writes a byte, exactly as the path-based OpenFile does.
 func openPrivateNoFollow(path string, flag int) (*os.File, error) {
-	f, l, err := openFileNoFollow(path, flag, FileMode)
+	f, l, _, err := openFileNoFollow(path, flag, FileMode)
 	if err != nil {
 		return nil, err
 	}
 	defer l.close()
+	// In a tainted directory the descriptor is a file this call created, one this process
+	// created earlier, or the sudo user's own (mayReceive); a root file it did not make was
+	// replaced rather than opened, so this chmod never lands on one.
 	if err := fchmodRegular(f, FileMode); err != nil {
 		f.Close()
 		if flag&os.O_EXCL != 0 && flag&os.O_CREATE != 0 {
@@ -681,7 +1155,7 @@ func openPrivateNoFollow(path string, flag int) (*os.File, error) {
 
 // writeFileNoFollow is WriteFile and WriteMachineFile for a root process.
 func writeFileNoFollow(path string, data []byte) error {
-	f, l, err := openFileNoFollow(path, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, FileMode)
+	f, l, made, err := openFileNoFollow(path, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, FileMode)
 	if err != nil {
 		return err
 	}
@@ -691,7 +1165,12 @@ func writeFileNoFollow(path string, data []byte) error {
 		return err
 	}
 	_, werr := f.Write(data)
-	reownFD(int(f.Fd()), l.real)
+	// The owner moves only on a file this call created. In a tainted directory anything else
+	// that reached here is already the sudo user's (mayReceive), and in a directory only root
+	// controls the handover was never in scope (reownTarget wants the sudo user's home).
+	if made || !l.dir.tainted {
+		reownFD(int(f.Fd()), l.real)
+	}
 	cerr := f.Close()
 	if werr != nil {
 		return werr
@@ -701,8 +1180,11 @@ func writeFileNoFollow(path string, data []byte) error {
 
 // readFileNoFollow is os.ReadFile for a root process: the same walk, and a regular file with a
 // second name is refused, so a user cannot read a root-only file back through a link of theirs.
+// In a tainted directory the descriptor must be the inode the walk lstat'ed, with one name at
+// both looks, and a root-owned file this process did not make is read from where pinLeaf put
+// it, so a link slipped in between the look and the open is not what gets read.
 func readFileNoFollow(path string) ([]byte, error) {
-	f, l, err := openFileNoFollow(path, os.O_RDONLY, 0)
+	f, l, _, err := openFileNoFollow(path, os.O_RDONLY, 0)
 	if err != nil {
 		return nil, err
 	}
@@ -778,6 +1260,7 @@ func writeFileAtomicNoFollow(path string, data []byte, mode os.FileMode) error {
 		return &os.PathError{Op: "open", Path: filepath.Join(l.dir.real, tmp), Err: err}
 	}
 	f := os.NewFile(uintptr(fd), filepath.Join(l.dir.real, tmp))
+	noteCreated(fd, true)
 	cleanup := func() { _ = unix.Unlinkat(l.dir.fd, tmp, 0) }
 	if err := f.Chmod(mode); err != nil {
 		f.Close()
@@ -917,4 +1400,38 @@ func readlinkat(dirfd int, name string) (string, error) {
 		}
 	}
 	return "", unix.ENAMETOOLONG
+}
+
+// openReadNoFollow opens path for reading as readFileNoFollow does, and hands back the open file.
+func openReadNoFollow(path string) (*os.File, error) {
+	f, l, _, err := openFileNoFollow(path, os.O_RDONLY, 0)
+	if err != nil {
+		return nil, err
+	}
+	l.close()
+	return f, nil
+}
+
+// removeIfSameNoFollow is RemoveIfSame for a root process.
+func removeIfSameNoFollow(path string, fi os.FileInfo) error {
+	want, ok := fi.Sys().(*syscall.Stat_t)
+	if !ok {
+		return errors.New("secfile: RemoveIfSame needs a unix file identity")
+	}
+	l, err := walkParent(path)
+	if err != nil {
+		return err
+	}
+	defer l.close()
+	var st unix.Stat_t
+	if err := unix.Fstatat(l.dir.fd, l.name, &st, unix.AT_SYMLINK_NOFOLLOW); err != nil {
+		return &os.PathError{Op: "lstat", Path: l.real, Err: err}
+	}
+	if uint64(st.Dev) != uint64(want.Dev) || uint64(st.Ino) != uint64(want.Ino) {
+		return &os.PathError{Op: "remove", Path: l.real, Err: ErrChangedUnderneath}
+	}
+	if err := unix.Unlinkat(l.dir.fd, l.name, 0); err != nil {
+		return &os.PathError{Op: "remove", Path: l.real, Err: err}
+	}
+	return nil
 }

@@ -13,8 +13,8 @@ import (
 )
 
 // The KeyTrap bounds, measured as public-key operations (Validator.verifies), never as time.
-// The attacker here holds a validly delegated zone, or sits between us and the resolver; either
-// way it chooses how many signatures an RRset carries and how many keys share a tag.
+// The other party here holds a validly delegated zone, or sits between us and the resolver;
+// either way it chooses how many signatures an RRset carries and how many keys share a tag.
 
 const trapOwner = "_443._tcp.a.example."
 

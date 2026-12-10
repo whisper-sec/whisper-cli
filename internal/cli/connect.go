@@ -158,7 +158,10 @@ func newConnectCmd() *cobra.Command {
 				// It used to end in "no selector", which let the control plane hand this host an
 				// existing agent of the account and, on the routed tier, replace its peer.
 				// Provenance (flag vs file) feeds the refusal record the panel reads.
-				rawSel, selFromFile := resolveAgentSelectorSource(agent, agentFile)
+				rawSel, selFromFile, selErr := resolveAgentSelectorSource(agent, agentFile)
+				if selErr != nil {
+					return selErr
+				}
 				refusalSelector = rawSel
 				switch {
 				case selFromFile:
@@ -177,7 +180,7 @@ func newConnectCmd() *cobra.Command {
 					fcancel()
 					defer installAcceptPlan(plan)()
 				}
-				// With --agent, --name is the label op:connect carries (as it always was), not a
+				// With --agent, --name is the label op:connect carries, not a
 				// second selector, so the pick sees it only when no agent was named.
 				pickName := chosenName
 				if strings.TrimSpace(agent) != "" {
@@ -337,7 +340,7 @@ func runEnsure(configFile string, portOverride int) error {
 // Thin wrapper over resolveAgentSelectorSource (agent_resolve.go), which additionally
 // reports the flag-vs-file provenance the stale-file refusal needs.
 func resolveAgentSelector(flagAgent, agentFile string) string {
-	sel, _ := resolveAgentSelectorSource(flagAgent, agentFile)
+	sel, _, _ := resolveAgentSelectorSource(flagAgent, agentFile)
 	return sel
 }
 

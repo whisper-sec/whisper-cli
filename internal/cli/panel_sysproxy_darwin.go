@@ -8,12 +8,12 @@ package cli
 import (
 	"context"
 	"fmt"
-	"os/exec"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/whisper-sec/whisper-cli/internal/client"
+	"github.com/whisper-sec/whisper-cli/internal/sysexec"
 )
 
 // panel_sysproxy_darwin.go reads and writes the one setting that makes Safari, Chrome, Mail and
@@ -58,7 +58,7 @@ const (
 var runSysProxyCmd = func(name string, args ...string) (string, error) {
 	cx, cancel := context.WithTimeout(context.Background(), sysProxyCmdTimeout)
 	defer cancel()
-	out, err := exec.CommandContext(cx, name, args...).CombinedOutput()
+	out, err := sysexec.CommandContext(cx, name, args...).CombinedOutput()
 	text := string(out)
 	if err != nil {
 		return text, fmt.Errorf("%s: %v: %s", name, err, strings.TrimSpace(text))

@@ -194,7 +194,7 @@ func renderVerdict(v *client.VerifyVerdict, target string) {
 		{"dane_ok", yesNo(v.DaneOK)},
 	}
 	// dane_state and dane_reason come from servers that grade the leaf the address serves; an
-	// older server sends neither, and the table then reads exactly as it always did.
+	// older server sends neither, and the table then carries neither row.
 	if st := daneState(v); st != "" {
 		rows = append(rows, []string{"dane_state", st})
 	}

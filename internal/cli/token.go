@@ -83,7 +83,7 @@ func renderToken(res *client.Result, revoke bool) {
 }
 
 // revokeLine is the one-line answer to a revoke. An account key's reply (agent, status)
-// renders exactly as it always has. An agent key's reply also carries tokens_remaining,
+// renders as those two fields. An agent key's reply also carries tokens_remaining,
 // because that key drops only the tokens it minted. So the line says what it
 // dropped, how many others stay bound, and who can drop those.
 func revokeLine(rec map[string]any) string {

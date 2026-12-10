@@ -7,9 +7,10 @@ package cli
 
 import (
 	"context"
-	"os/exec"
 	"strconv"
 	"time"
+
+	"github.com/whisper-sec/whisper-cli/internal/sysexec"
 )
 
 // lsofTimeout bounds the one lsof call, so a slow host costs a warning, never a hang.
@@ -22,13 +23,13 @@ func listenerOwnedBy(port, pid int) (owned, known bool) {
 	if port <= 0 || pid <= 0 {
 		return false, false
 	}
-	bin, err := exec.LookPath("lsof")
+	bin, err := sysexec.LookPath("lsof")
 	if err != nil {
 		bin = "/usr/sbin/lsof"
 	}
 	cx, cancel := context.WithTimeout(context.Background(), lsofTimeout)
 	defer cancel()
-	out, _ := exec.CommandContext(cx, bin, "-nP", "-iTCP@127.0.0.1:"+strconv.Itoa(port), "-sTCP:LISTEN", "-Fp").Output()
+	out, _ := sysexec.CommandContext(cx, bin, "-nP", "-iTCP@127.0.0.1:"+strconv.Itoa(port), "-sTCP:LISTEN", "-Fp").Output()
 	if cx.Err() != nil {
 		return false, false
 	}
