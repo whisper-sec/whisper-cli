@@ -41,7 +41,8 @@ func TestAStopWithoutASignalCancelsARenewalInFlight(t *testing.T) {
 	sess.renew = renewerFor(c, map[string]any{"tier": "wireguard"}, sess, false, "")
 	done := make(chan struct{})
 	p := projcfg.PathsFor(t.TempDir())
-	go func() { holdDaemonUntilSignalLive(p, sess); close(done) }()
+	stop := daemonStopForTest(t) // the daemon takes its stop when it starts, before the hold
+	go func() { holdDaemonUntilSignalLive(p, sess, stop); close(done) }()
 	tick <- time.Now()
 	select {
 	case <-entered:

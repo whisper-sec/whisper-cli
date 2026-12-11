@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/whisper-sec/whisper-cli/internal/egress"
@@ -273,8 +274,13 @@ func TestNotSharedErrorNamesTheFixAndNoSecret(t *testing.T) {
 func stubDaemonLog(t *testing.T) *[]string {
 	t.Helper()
 	var said []string
+	var mu sync.Mutex // the daemon's stop watcher logs from its own goroutine
 	prev := daemonLogf
-	daemonLogf = func(f string, a ...any) { said = append(said, fmt.Sprintf(f, a...)) }
+	daemonLogf = func(f string, a ...any) {
+		mu.Lock()
+		defer mu.Unlock()
+		said = append(said, fmt.Sprintf(f, a...))
+	}
 	t.Cleanup(func() { daemonLogf = prev })
 	return &said
 }

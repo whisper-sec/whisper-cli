@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -217,6 +218,7 @@ func grantUsers(t *testing.T, p string, mask windows.ACCESS_MASK, inheritance ui
 	}
 	old, _, _ := sd.DACL()
 	acl, err := windows.ACLFromEntries(ea, old)
+	runtime.KeepAlive(users) // the trustee holds it as a uintptr, which keeps nothing alive
 	if err != nil {
 		t.Fatal(err)
 	}

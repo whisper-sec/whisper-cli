@@ -176,7 +176,7 @@ func TestRunConnectDaemonRecordsARefusedPidfile(t *testing.T) {
 	var rec sessionRecord
 	var recOK bool
 	savedHold := holdDaemonUntilSignal
-	holdDaemonUntilSignal = func(_ projcfg.Paths, sess *egressSession) {
+	holdDaemonUntilSignal = func(_ projcfg.Paths, sess *egressSession, _ <-chan struct{}) {
 		writeSessionRecord(sess)
 		rec, recOK = readOwnRecord(sess.recordPath)
 		sess.Stop()
@@ -192,7 +192,7 @@ func TestRunConnectDaemonRecordsARefusedPidfile(t *testing.T) {
 		if werr := os.WriteFile(p.WhisperDir, nil, 0o600); werr != nil {
 			t.Fatal(werr)
 		}
-		err = runConnectDaemon(p, projcfg.Config{Port: port, Agent: "2a04:2a01:9::abcd", Tier: "socks5"}, false)
+		err = runConnectDaemon(p, projcfg.Config{Port: port, Agent: "2a04:2a01:9::abcd", Tier: "socks5"}, false, nil)
 		if lost := pinnedPortLost(err); lost != nil {
 			return lost
 		}

@@ -199,7 +199,7 @@ func TestRunConnectDaemon_BindFirstGuard(t *testing.T) {
 	p := projcfg.PathsFor(t.TempDir())
 	done := make(chan error, 1)
 	go func() {
-		done <- runConnectDaemon(p, projcfg.Config{Port: port, Agent: "2a04:2a01::9", Tier: "socks5"}, false)
+		done <- runConnectDaemon(p, projcfg.Config{Port: port, Agent: "2a04:2a01::9", Tier: "socks5"}, false, nil)
 	}()
 	select {
 	case err := <-done:

@@ -787,7 +787,7 @@ func TestConnectDaemonRefusesAConfigThatNamesNoAgent(t *testing.T) {
 	p := &pickPlane{agents: pickFleet}
 	srv := p.serve(t)
 	g = globalFlags{controlURL: srv.URL, key: "whisper_live_test", timeout: 5 * time.Second, quiet: true}
-	err := runConnectDaemon(projcfg.Paths{}, projcfg.Config{Tier: "wireguard", Port: 1}, false)
+	err := runConnectDaemon(projcfg.Paths{}, projcfg.Config{Tier: "wireguard", Port: 1}, false, nil)
 	if err == nil || !strings.Contains(err.Error(), "names no agent") {
 		t.Fatalf("a config with no agent is refused, got %v", err)
 	}

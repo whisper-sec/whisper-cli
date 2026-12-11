@@ -347,7 +347,7 @@ func TestTheDaemonDeclaresAHeldPortOnEveryAttempt(t *testing.T) {
 	keys := newConnectKeys(mintWG(t), nil, true)
 	args := map[string]any{"tier": "wireguard"}
 	for attempt := 1; attempt <= 2; attempt++ {
-		if _, err := daemonConnectAttempt(c, projcfg.Config{}, keys, args); err == nil {
+		if _, err := daemonConnectAttempt(c, projcfg.Config{}, keys, args, nil); err == nil {
 			t.Fatal("a refused attempt succeeded")
 		}
 		holds := rec.all()

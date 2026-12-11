@@ -7,8 +7,10 @@ package secfile
 
 import (
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 	"unsafe"
 
@@ -64,10 +66,12 @@ func winExposedDir(t *testing.T) string {
 			},
 		}
 	}
+	users := winUsersSID(t)
 	acl, err := windows.ACLFromEntries([]windows.EXPLICIT_ACCESS{
 		ace(me, uint32(windows.GENERIC_ALL), windows.TRUSTEE_IS_USER),
-		ace(winUsersSID(t), uint32(windows.GENERIC_READ), windows.TRUSTEE_IS_GROUP),
+		ace(users, uint32(windows.GENERIC_READ), windows.TRUSTEE_IS_GROUP),
 	}, nil)
+	runtime.KeepAlive(users) // the trustee holds it as a uintptr, which keeps nothing alive
 	if err != nil {
 		t.Fatalf("ACLFromEntries: %v", err)
 	}
@@ -201,4 +205,48 @@ func winAllowedPrincipals(t *testing.T, path string) []string {
 		out = append(out, (*windows.SID)(unsafe.Pointer(&ace.SidStart)).String())
 	}
 	return out
+}
+
+// TestWindowsHardenSurvivesACollectionMidCall runs Harden in a loop while another
+// goroutine collects as fast as it can. Each trustee holds its SID as a
+// uintptr, so before the fix a collection between building the entries and
+// ACLFromEntries freed the LocalSystem or Administrators SID, and the build failed
+// "The parameter is incorrect" (twice on 2026-12-10, under a race test that
+// allocates hard). Every call must succeed and leave the DACL Verify accepts.
+func TestWindowsHardenSurvivesACollectionMidCall(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "secret")
+	if err := os.WriteFile(p, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	stop := make(chan struct{})
+	collected := make(chan int)
+	go func() {
+		n := 0
+		for {
+			select {
+			case <-stop:
+				collected <- n
+				return
+			default:
+				runtime.GC()
+				n++
+			}
+		}
+	}()
+	var failed error
+	for i := 0; i < 2000 && failed == nil; i++ {
+		if err := Harden(p); err != nil {
+			failed = fmt.Errorf("Harden call %d: %w", i, err)
+		}
+	}
+	close(stop)
+	if n := <-collected; n == 0 {
+		t.Fatal("the collector goroutine never ran, so this proves nothing")
+	}
+	if failed != nil {
+		t.Fatal(failed)
+	}
+	if err := Verify(p); err != nil {
+		t.Fatalf("Verify after the loop: %v", err)
+	}
 }

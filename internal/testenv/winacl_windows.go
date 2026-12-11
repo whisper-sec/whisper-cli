@@ -7,6 +7,7 @@ package testenv
 
 import (
 	"os/exec"
+	"runtime"
 	"testing"
 
 	"golang.org/x/sys/windows"
@@ -61,12 +62,13 @@ func SetOwnerOrSkip(t *testing.T, p string, sid *windows.SID) {
 // GrantUsers adds an ACE giving BUILTIN\Users mask on p, with inheritance.
 func GrantUsers(t *testing.T, p string, mask windows.ACCESS_MASK, inheritance uint32) {
 	t.Helper()
+	users := UsersSID(t)
 	ea := []windows.EXPLICIT_ACCESS{{
 		AccessPermissions: mask,
 		AccessMode:        windows.GRANT_ACCESS,
 		Inheritance:       inheritance,
 		Trustee: windows.TRUSTEE{TrusteeForm: windows.TRUSTEE_IS_SID, TrusteeType: windows.TRUSTEE_IS_GROUP,
-			TrusteeValue: windows.TrusteeValueFromSID(UsersSID(t))},
+			TrusteeValue: windows.TrusteeValueFromSID(users)},
 	}}
 	sd, err := windows.GetNamedSecurityInfo(p, windows.SE_FILE_OBJECT, windows.DACL_SECURITY_INFORMATION)
 	if err != nil {
@@ -74,6 +76,7 @@ func GrantUsers(t *testing.T, p string, mask windows.ACCESS_MASK, inheritance ui
 	}
 	old, _, _ := sd.DACL()
 	acl, err := windows.ACLFromEntries(ea, old)
+	runtime.KeepAlive(users) // the trustee holds it as a uintptr, which keeps nothing alive
 	if err != nil {
 		t.Fatal(err)
 	}

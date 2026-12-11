@@ -1,8 +1,8 @@
 {
   "name": "@whisper-security/whisper-mcp",
-  "version": "0.277.2",
+  "version": "0.278.1",
   "mcpName": "io.github.whisper-sec/whisper",
-  "whisperCliVersion": "0.277.2",
+  "whisperCliVersion": "0.278.1",
   "description": "Give an AI agent a real, routable IPv6 identity, verifiable egress and DNS policy. Keyless: verify any agent's identity and query the infrastructure graph. With a key: register, govern and route agents.",
   "keywords": [
     "mcp",
@@ -47,16 +47,16 @@
     "access": "public"
   },
   "whisperCliDigests": {
-    "whisper-darwin-amd64": "a9c392d0f2983201bfd4404bdeed5f5f0e20599233a70ec1fb2f3eb7ce221dc7",
-    "whisper-darwin-arm64": "8a25077e4bd2c375bb3fcbdedd700f5fd6e9d4094351369e4d722807063fab35",
-    "whisper-linux-386": "ecd3397a16f47e6bd5de9bd37f42127981c8d6cafb4c53795e6f81540e7f4fad",
-    "whisper-linux-amd64": "38807be6e8ab97665f4af9397273b8b8b9da807d8f5c3fd16ddba5713479d5ac",
-    "whisper-linux-arm": "63ef9ce39ea9bf42af420e883ea88d165edad85413257579ff570c523c31f078",
-    "whisper-linux-arm64": "ecdda8b6e70499595e26ff4d1620025fa6af60cbe470fefd0e1fab69176ff0a2",
-    "whisper-linux-mips": "71696bd947a4a1c3a5b8bf7de2f750545385e67ef7bf64354ce1ff5d8c3f6ce3",
-    "whisper-linux-mipsle": "c76fe92fa6162c3d2409b942e702338cc4730d02dd94ae9aa40da19a14117d42",
-    "whisper-linux-riscv64": "3be5544b3bdb0c0dc4c3c3970a5b3b944f7dc5855baa5aca785fada18e8fe20a",
-    "whisper-windows-amd64.exe": "af61d922da1eda2872e130939de01322f4f275a77258d3f03c912eadd1fd16d7",
-    "whisper-windows-arm64.exe": "ee94742e07ea85a6b93b7a8babac48684b0819bbcd4eb027c0a5dcdf0e7c2511"
+    "whisper-darwin-amd64": "891bf6f4e1cbc085bb4df249cfe51b33d8ca025f93b5c8703df9d48707cf9dfb",
+    "whisper-darwin-arm64": "2645508ff585cb15a0b3e1cd54d8089f33c5dca40dfd6f0f2b5fdacc00d29360",
+    "whisper-linux-386": "2517ff24b47e31cceb87fbf56f4987cdb721f8df914cc4d2aaf8b73f13f0bdfa",
+    "whisper-linux-amd64": "c5341e24c4d577ad4e3ff4719c12e3df19a56168eb26dc6176ec7fda92ab4596",
+    "whisper-linux-arm": "f939e1f781f10e501209be17d92c31c67cabb3cd35ea77be1537b616d337c238",
+    "whisper-linux-arm64": "ef2d8ca4ceb5cacf5bf91b4bd1f4034f1cf344b2800fa1c2f7e8efec8c3b09a2",
+    "whisper-linux-mips": "de9143c73be6dfffd66b2ee5b829d50a8b8b9dd04fb349f11ea225e7d19c267d",
+    "whisper-linux-mipsle": "4ff777c99fd10ab243d40b5644b15ba630d4e391571e94f0e8bced5064c2fe9c",
+    "whisper-linux-riscv64": "9d30d5b36c8dd83ef3bd8955be1a81e44da78b11ac1b5015799344169e939ee8",
+    "whisper-windows-amd64.exe": "a5ae3fc9cc4cb1cb7d45b074a9e2b7b8acfbf2ad302b2f2ba3530f3bbee8b0e4",
+    "whisper-windows-arm64.exe": "5dcff99eee2efbfb7da731654525e26dc89c5a086566e065fe16e72a3a3c7770"
   }
 }

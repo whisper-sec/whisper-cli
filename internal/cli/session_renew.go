@@ -771,12 +771,16 @@ var (
 		t := time.NewTicker(superviseEvery)
 		return t.C, t.Stop
 	}
-	superviseSignals = func() (<-chan os.Signal, func()) {
-		ch := make(chan os.Signal, 1)
-		signal.Notify(ch, os.Interrupt, syscall.SIGTERM)
-		return ch, func() { signal.Stop(ch) }
-	}
+	superviseSignals = notifyStopSignals
 )
+
+// notifyStopSignals subscribes a fresh channel to SIGINT and SIGTERM and returns it with its
+// unsubscribe.
+func notifyStopSignals() (<-chan os.Signal, func()) {
+	ch := make(chan os.Signal, 1)
+	signal.Notify(ch, os.Interrupt, syscall.SIGTERM)
+	return ch, func() { signal.Stop(ch) }
+}
 
 // superviseUntilSignal is the holders' wait: watch the session until SIGINT or SIGTERM, then
 // stop whatever is current. It replaces a bare wait on the signal, which held a dead tunnel as

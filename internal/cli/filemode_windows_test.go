@@ -10,6 +10,7 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"unsafe"
@@ -77,11 +78,13 @@ func winOpenParentDir(t *testing.T) string {
 			},
 		}
 	}
+	users := winUsersSID(t)
 	entries := []windows.EXPLICIT_ACCESS{
 		inheritable(me, uint32(windows.GENERIC_ALL), uint32(windows.TRUSTEE_IS_USER)),
-		inheritable(winUsersSID(t), uint32(windows.GENERIC_READ), uint32(windows.TRUSTEE_IS_GROUP)),
+		inheritable(users, uint32(windows.GENERIC_READ), uint32(windows.TRUSTEE_IS_GROUP)),
 	}
 	acl, err := windows.ACLFromEntries(entries, nil)
+	runtime.KeepAlive(users) // the trustee holds it as a uintptr, which keeps nothing alive
 	if err != nil {
 		t.Fatalf("ACLFromEntries: %v", err)
 	}

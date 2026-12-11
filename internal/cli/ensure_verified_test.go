@@ -172,7 +172,7 @@ func TestRunConnectDaemon_RetriesFailedVerifyThenHolds(t *testing.T) {
 	})
 	var held *egressSession
 	savedHold := holdDaemonUntilSignal
-	holdDaemonUntilSignal = func(_ projcfg.Paths, sess *egressSession) { held = sess; sess.Stop() }
+	holdDaemonUntilSignal = func(_ projcfg.Paths, sess *egressSession, _ <-chan struct{}) { held = sess; sess.Stop() }
 	t.Cleanup(func() { holdDaemonUntilSignal = savedHold })
 
 	// The daemon binds its pinned port on every attempt, so the number goes to it by
@@ -181,7 +181,7 @@ func TestRunConnectDaemon_RetriesFailedVerifyThenHolds(t *testing.T) {
 	testenv.NumberedPort(t, func(port int) error {
 		*verifies, held = 0, nil // each attempt starts clean
 		p := projcfg.PathsFor(t.TempDir())
-		err = runConnectDaemon(p, projcfg.Config{Port: port, Agent: "2a04:2a01:9::abcd", Tier: "socks5"}, false)
+		err = runConnectDaemon(p, projcfg.Config{Port: port, Agent: "2a04:2a01:9::abcd", Tier: "socks5"}, false, nil)
 		if lost := pinnedPortLost(err); lost != nil {
 			return lost
 		}
@@ -222,7 +222,7 @@ func TestRunConnectDaemon_RetryIsBounded(t *testing.T) {
 		return &client.ProblemError{Status: 502, Detail: "your traffic isn't going through Whisper yet"}
 	})
 	savedHold := holdDaemonUntilSignal
-	holdDaemonUntilSignal = func(_ projcfg.Paths, _ *egressSession) {
+	holdDaemonUntilSignal = func(_ projcfg.Paths, _ *egressSession, _ <-chan struct{}) {
 		t.Fatal("a daemon that never verified must not hold")
 	}
 	t.Cleanup(func() { holdDaemonUntilSignal = savedHold })
@@ -231,7 +231,7 @@ func TestRunConnectDaemon_RetryIsBounded(t *testing.T) {
 	testenv.NumberedPort(t, func(port int) error {
 		*verifies = 0 // each attempt starts clean
 		p := projcfg.PathsFor(t.TempDir())
-		err = runConnectDaemon(p, projcfg.Config{Port: port, Agent: "2a04:2a01:9::abcd", Tier: "socks5"}, false)
+		err = runConnectDaemon(p, projcfg.Config{Port: port, Agent: "2a04:2a01:9::abcd", Tier: "socks5"}, false, nil)
 		return pinnedPortLost(err)
 	})
 	if err == nil {

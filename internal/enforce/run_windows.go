@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"os/signal"
+	"runtime"
 	"time"
 	"unsafe"
 
@@ -343,6 +344,7 @@ func editWindowACL(h windows.Handle, sid *windows.SID, mode windows.ACCESS_MODE)
 		Trustee: windows.TRUSTEE{TrusteeForm: windows.TRUSTEE_IS_SID, TrusteeType: windows.TRUSTEE_IS_GROUP,
 			TrusteeValue: windows.TrusteeValueFromSID(sid)},
 	}}, old)
+	runtime.KeepAlive(sid) // the trustee holds it as a uintptr, which keeps nothing alive
 	if err != nil {
 		return err
 	}

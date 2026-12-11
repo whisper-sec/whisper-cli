@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sync"
 	"time"
 	"unsafe"
@@ -114,6 +115,7 @@ func apply(path string, wantDir bool, inheritance uint32, withUser bool) error {
 	if err != nil {
 		return fmt.Errorf("Administrators SID: %w", err)
 	}
+	sids := []*windows.SID{sys, adm}
 	entries := []windows.EXPLICIT_ACCESS{grant(sys, inheritance), grant(adm, inheritance)}
 	if withUser && elevatedFn() {
 		// Elevated, the account is named only inside its own profile. Anywhere else (the
@@ -125,14 +127,19 @@ func apply(path string, wantDir bool, inheritance uint32, withUser bool) error {
 		}
 	}
 	if u := CurrentUserSID(); withUser && u != nil {
+		sids = append(sids, u)
 		entries = append(entries, grant(u, inheritance))
 	}
 	acl, err := windows.ACLFromEntries(entries, nil)
+	// A trustee holds its SID as a uintptr, which the collector does not count as a reference, and
+	// sys and adm are Go memory (CreateWellKnownSid allocates them). Until ACLFromEntries has copied
+	// them into the new ACL, sids is the only thing keeping them alive; without this a collection
+	// between grant() and the call freed one, and SetEntriesInAcl answered "The parameter is
+	// incorrect". After the call the ACL holds its own copies.
+	runtime.KeepAlive(sids)
 	if err != nil {
 		return fmt.Errorf("building the DACL: %w", err)
 	}
-	// ACLFromEntries copies the trustee SIDs into the new ACL, so the source
-	// SIDs need not outlive this call.
 	return windows.SetNamedSecurityInfo(path, windows.SE_FILE_OBJECT,
 		windows.DACL_SECURITY_INFORMATION|windows.PROTECTED_DACL_SECURITY_INFORMATION,
 		nil, nil, acl, nil)

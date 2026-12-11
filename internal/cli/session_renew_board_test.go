@@ -502,7 +502,7 @@ func TestBothRealHoldLoopsRenewWithAFreshProofForTheHeldAddress(t *testing.T) {
 			if holder == "daemon" {
 				sess.renew = renewerFor(c, base, sess, false, "")
 				p := projcfg.PathsFor(t.TempDir())
-				go func() { holdDaemonUntilSignalLive(p, sess); close(done) }()
+				go func() { holdDaemonUntilSignalLive(p, sess, make(chan struct{})); close(done) }()
 			} else {
 				sess.renew = renewerFor(c, base, sess, true, "")
 				go func() { holdUntilSignalLive(sess); close(done) }()
@@ -553,7 +553,7 @@ func TestASignalDuringARenewalIsHonouredPromptly(t *testing.T) {
 	sess.renew = renewerFor(c, map[string]any{"tier": "wireguard"}, sess, false, "")
 	done := make(chan struct{})
 	p := projcfg.PathsFor(t.TempDir())
-	go func() { holdDaemonUntilSignalLive(p, sess); close(done) }()
+	go func() { holdDaemonUntilSignalLive(p, sess, make(chan struct{})); close(done) }()
 	tick <- time.Now()
 	select {
 	case <-entered:

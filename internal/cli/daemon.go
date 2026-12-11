@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/spf13/cobra"
@@ -47,7 +48,7 @@ func newConnectDaemonCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			return runConnectDaemon(p, cfg, false)
+			return runConnectDaemon(p, cfg, false, nil)
 		},
 	}
 	cmd.Flags().StringVar(&configFlag, "config", "", "path to the project's .whisper/config")
@@ -61,7 +62,16 @@ func newConnectDaemonCmd() *cobra.Command {
 //
 // It is a package var so a command test can stub the daemon body (assert the daemon WOULD run
 // without a live network).
-var runConnectDaemon = func(p projcfg.Paths, cfg projcfg.Config, supervised bool) error {
+//
+// asked is the runner's own stop, closed when the service manager stops the service (nil for the
+// rootless daemon, which has only signals). The daemon takes its stop ONCE, here, before any
+// network work, and every wait it makes from then on watches that one stop: the agent lookup, each
+// connect attempt, the backoff between them, the refused and down holds, and the serving
+// hold.
+var runConnectDaemon = func(p projcfg.Paths, cfg projcfg.Config, supervised bool, asked <-chan struct{}) error {
+	stop, releaseStop := watchDaemonStop(asked)
+	defer releaseStop()
+
 	// Fail-fast idempotency guard. If another daemon already holds the pinned port, this is a
 	// duplicate spawn - a raced or false-negative `--ensure` probe. The connection is already
 	// up, so exit cleanly and INSTANTLY: no wasted op:connect, no half-built tunnel, and above
@@ -91,9 +101,12 @@ var runConnectDaemon = func(p projcfg.Paths, cfg projcfg.Config, supervised bool
 		return errNoProjectAgent
 	}
 	for {
-		cxSel, cancelSel := ctx()
+		cxSel, cancelSel := ctxUntilStop(stop)
 		resolved, rerr := resolveAgentArg(c, cxSel, sel, false, "")
 		cancelSel()
+		if stopAsked(stop) {
+			return nil // asked to stop while looking the agent up: nothing is held, nothing published
+		}
 		if rerr == nil {
 			sel = resolved
 			break
@@ -108,12 +121,12 @@ var runConnectDaemon = func(p projcfg.Paths, cfg projcfg.Config, supervised bool
 		// Returning here used to leave the service "active" with no connection behind it until
 		// someone restarted it.
 		if classifyRenewErr(rerr) != renewFinal {
-			if stopped := holdDownFn(sel, cfg.Port, rerr); stopped {
+			if stopped := holdDownFn(sel, cfg.Port, rerr, stop); stopped {
 				return nil
 			}
 			continue
 		}
-		if stopped := holdRefusedFn(sel, cfg.Port, rerr); stopped {
+		if stopped := holdRefusedFn(sel, cfg.Port, rerr, stop); stopped {
 			return nil
 		}
 	}
@@ -170,7 +183,16 @@ var runConnectDaemon = func(p projcfg.Paths, cfg projcfg.Config, supervised bool
 	var sess *egressSession
 	for attempt := 0; ; attempt++ {
 		var aerr error
-		sess, aerr = daemonConnectAttempt(c, cfg, keys, args)
+		sess, aerr = daemonConnectAttempt(c, cfg, keys, args, stop)
+		if stopAsked(stop) {
+			// The stop landed during the attempt, which it cancelled. Whatever the attempt
+			// brought up is taken down here, before any record names it, and the daemon ends
+			// now rather than at the service manager's stop grace with its record left behind.
+			if aerr == nil && sess != nil {
+				sess.Stop()
+			}
+			return nil
+		}
 		if aerr == nil {
 			break
 		}
@@ -178,7 +200,7 @@ var runConnectDaemon = func(p projcfg.Paths, cfg projcfg.Config, supervised bool
 		// publishes it and asks again on the slow one (holdRefused). Transient errors (no route,
 		// the control plane unreachable, a 5xx) keep the backoff below.
 		if supervised && classifyRenewErr(aerr) == renewFinal {
-			if stopped := holdRefusedFn(sel, cfg.Port, aerr); stopped {
+			if stopped := holdRefusedFn(sel, cfg.Port, aerr, stop); stopped {
 				return nil
 			}
 			attempt = -1
@@ -191,7 +213,7 @@ var runConnectDaemon = func(p projcfg.Paths, cfg projcfg.Config, supervised bool
 			// A supervised daemon never gives up on a transient fault: it publishes that it is
 			// down and why, and keeps asking on the slow schedule. Returning used to end the
 			// connection for good while the unit stayed "active".
-			if stopped := holdDownFn(sel, cfg.Port, aerr); stopped {
+			if stopped := holdDownFn(sel, cfg.Port, aerr, stop); stopped {
 				return nil
 			}
 			attempt = len(daemonRetryBackoff) - 1
@@ -200,7 +222,13 @@ var runConnectDaemon = func(p projcfg.Paths, cfg projcfg.Config, supervised bool
 			}
 			continue
 		}
-		time.Sleep(daemonRetryBackoff[attempt])
+		backoff := time.NewTimer(daemonRetryBackoff[attempt])
+		select {
+		case <-stop:
+			backoff.Stop()
+			return nil
+		case <-backoff.C:
+		}
 		if cfg.Port > 0 && probeWhisperProxy(cfg.Port) {
 			return nil // another live daemon took the port while we backed off - already ensured
 		}
@@ -249,7 +277,7 @@ var runConnectDaemon = func(p projcfg.Paths, cfg projcfg.Config, supervised bool
 		sess.pidfileRefused = note
 	}
 
-	holdDaemonUntilSignal(p, sess)
+	holdDaemonUntilSignal(p, sess, stop)
 	return nil
 }
 
@@ -269,8 +297,11 @@ var daemonRetryBackoff = []time.Duration{
 // NOT via the connectAndVerify stub seam - the daemon binds a REAL port. On any failure the
 // attempt's session is already torn down (connectAndVerifyOnPort stops it on a failed verify),
 // so the caller may retry cleanly.
-func daemonConnectAttempt(c *client.Client, cfg projcfg.Config, keys *connectKeys, args map[string]any) (*egressSession, error) {
-	cx, cancel := ctx()
+//
+// A stop cancels the attempt's context, so a stop that lands mid-connect ends it at once instead of
+// after the attempt's own timeout.
+func daemonConnectAttempt(c *client.Client, cfg projcfg.Config, keys *connectKeys, args map[string]any, stop <-chan struct{}) (*egressSession, error) {
+	cx, cancel := ctxUntilStop(stop)
 	defer cancel()
 	// Each attempt declares the socket it will bind. A failed attempt's tunnel took its socket
 	// down with it, so the next one opens and declares another rather than resending a port that
@@ -302,15 +333,88 @@ func daemonConnectAttempt(c *client.Client, cfg projcfg.Config, keys *connectKey
 // teardown), so a one-shot never opens a competing op:connect for the /128 this daemon serves.
 var holdDaemonUntilSignal = holdDaemonUntilSignalLive
 
-func holdDaemonUntilSignalLive(p projcfg.Paths, sess *egressSession) {
-	stopping := holdsStopping() // before the record is visible, so no stop can be missed
-	writeSessionRecord(sess)
+func holdDaemonUntilSignalLive(p projcfg.Paths, sess *egressSession, stop <-chan struct{}) {
 	defer removeOwnPIDFile(p.PIDFile)
-	// Watch the session until the signal, renewing a Tier 1 tunnel whose box has dropped it,
+	if stopAsked(stop) {
+		// Asked to stop before the hold began: publish nothing, take the session down.
+		sess.Stop()
+		return
+	}
+	// stop was taken when the daemon started, before this record is visible, so no stop can
+	// be missed: one that lands after the write ends the supervisor below, which clears it.
+	writeSessionRecord(sess)
+	// Watch the session until the stop, renewing a Tier 1 tunnel whose box has dropped it,
 	// then stop whatever session is current and clear its record. The supervisor also returns
 	// when another Whisper proxy has taken this port over, which for a daemon means the
 	// connection is already ensured.
-	superviseUntilSignalFrom(sess, daemonLogf, stopping)
+	superviseUntilSignalFrom(sess, daemonLogf, stop)
+}
+
+// watchDaemonStop is the daemon's one stop, taken when it starts and kept for its whole life. It
+// closes on SIGINT or SIGTERM, on a service manager's stopAllHolds, or when asked closes. The
+// daemon logs that it received the stop, so the journal carries its own receipt and not only the
+// service manager's "Stopping".
+//
+// Taking it once, before the first connect attempt, is the point. The holds used to take their stop channel and their signal subscription themselves, as
+// they began. A stop that landed while the daemon was still in its first connect attempt closed a
+// channel no hold held and delivered a signal nobody was subscribed to, so the hold that began
+// next waited out its whole retry. The process then ended at the service manager's stop grace,
+// and the hold's deferred cleanup never ran, which left a record naming a dead pid.
+func watchDaemonStop(asked <-chan struct{}) (stop <-chan struct{}, release func()) {
+	stopping := holdsStopping()
+	sigs, stopSigs := daemonStopSignals()
+	logf := daemonLogf
+	out := make(chan struct{})
+	quit := make(chan struct{})
+	go func() {
+		select {
+		case <-sigs:
+		case <-stopping:
+		case <-asked: // nil for the rootless daemon: never ready
+		case <-quit:
+			return
+		}
+		logf("whisper: connection daemon: stop received, closing the connection")
+		close(out)
+	}()
+	var once sync.Once
+	return out, func() {
+		once.Do(func() {
+			stopSigs()
+			close(quit)
+		})
+	}
+}
+
+// daemonStopSignals subscribes the daemon's stop to SIGINT and SIGTERM; a seam so a test can
+// deliver one. It is its own seam, not superviseSignals, so a test that drives the serving hold's
+// signals does not also end the daemon around it.
+var daemonStopSignals = notifyStopSignals
+
+// stopAsked reports whether stop has closed, without waiting.
+func stopAsked(stop <-chan struct{}) bool {
+	select {
+	case <-stop:
+		return true
+	default:
+		return false
+	}
+}
+
+// ctxUntilStop is ctx() that a stop also cancels: a call in flight when the daemon is asked to
+// stop ends then, not at its own timeout.
+func ctxUntilStop(stop <-chan struct{}) (context.Context, context.CancelFunc) {
+	cx, cancel := ctx()
+	if stop != nil {
+		go func() {
+			select {
+			case <-stop:
+				cancel()
+			case <-cx.Done():
+			}
+		}()
+	}
+	return cx, cancel
 }
 
 // removeOwnPIDFile removes the pidfile only while it still names this process. A daemon that
@@ -508,26 +612,29 @@ var holdDownFn = holdDown
 // holdRefused publishes a "refused" holder record for this daemon's port, so `whisper service
 // status` and `service install --now` see the refusal and its reason at once, then waits for a
 // stop or the next try. It returns true when the daemon was asked to stop, with the record removed.
-func holdRefused(addr string, port int, err error) (stopped bool) {
+// stop is the daemon's (watchDaemonStop).
+func holdRefused(addr string, port int, err error, stop <-chan struct{}) (stopped bool) {
 	reason := refusalReason(err)
 	daemonLogf("whisper: connection daemon: the Whisper side refused this connection (%s); asking again in %s. "+
 		"Fix the cause (the agent in the config, or the key), or `whisper service install --agent <id>`", reason, refusedRetryEvery)
-	return holdState(addr, port, tunnelRefused, reason, refusedRetryEvery)
+	return holdState(addr, port, tunnelRefused, reason, refusedRetryEvery, stop)
 }
 
 // holdDown is holdRefused for a transient fault: published as "down", tried again sooner.
-func holdDown(addr string, port int, err error) (stopped bool) {
+func holdDown(addr string, port int, err error, stop <-chan struct{}) (stopped bool) {
 	reason := refusalReason(err)
 	daemonLogf("whisper: connection daemon: could not connect (%s); trying again in %s", reason, downRetryEvery)
-	return holdState(addr, port, tunnelDown, reason, downRetryEvery)
+	return holdState(addr, port, tunnelDown, reason, downRetryEvery, stop)
 }
 
-func holdState(addr string, port int, state, reason string, wait time.Duration) (stopped bool) {
-	// Both stop paths are taken before the record is visible, as the serving holders do: a stop
-	// that lands after the publish must reach this holder, not a channel it never saw.
-	stopping := holdsStopping()
-	sigs, stopSigs := superviseSignals()
-	defer stopSigs()
+// holdState publishes the holder record and waits for the next try or the stop. The stop is the
+// daemon's, taken when it started and so before this record is visible: a stop that landed at any
+// point since during a connect attempt included, reaches this holder. One that already
+// landed publishes nothing.
+func holdState(addr string, port int, state, reason string, wait time.Duration, stop <-chan struct{}) (stopped bool) {
+	if stopAsked(stop) {
+		return true
+	}
 	now := time.Now()
 	path := publishHolderRecord(addr, port, state, reason, now, now.Add(wait))
 	defer func() {
@@ -539,9 +646,7 @@ func holdState(addr string, port int, state, reason string, wait time.Duration) 
 	t := time.NewTimer(wait)
 	defer t.Stop()
 	select {
-	case <-sigs:
-		return true
-	case <-stopping:
+	case <-stop:
 		return true
 	case <-t.C:
 		return false
