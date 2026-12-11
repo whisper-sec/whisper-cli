@@ -10,6 +10,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/whisper-sec/whisper-cli/internal/privilege"
 )
 
 // resetRecording forgets what HardenProcessPath recorded and restores PATH, for the rest of the
@@ -56,9 +58,7 @@ func TestHardenProcessPathPrivilegedInstallsTheTrustedPath(t *testing.T) {
 
 func TestHardenProcessPathUnprivilegedLeavesPathAlone(t *testing.T) {
 	resetRecording(t)
-	saved := privileged
-	privileged = func() bool { return false }
-	t.Cleanup(func() { privileged = saved })
+	privilege.SetForTest(t, privilege.None)
 	user := "/home/someone/bin:/usr/bin"
 	t.Setenv("PATH", user)
 	HardenProcessPath()

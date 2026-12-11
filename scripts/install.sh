@@ -57,18 +57,29 @@ vsay() { if [ "${VERBOSE:-0}" = "1" ]; then printf 'whisper: %s\n' "$*" >&2; fi;
 
 # path_trust PATH -> "root", "user NAME" or "open", judged over every directory from PATH up to
 # /, twice: as written, each component as itself (so a link counts as its owner's), and as the
-# kernel resolves the part that exists. "user NAME" is the deepest component another account
-# owns. "open" means root owns them all but one can be changed by a group, or by everyone without
-# the sticky bit, so there is nobody to become and root has to stay out. "root" means only root
+# kernel resolves the part that exists. "user NAME" is the one account other than root that owns
+# components, the deepest of them. "open" means there is nobody to become and root has to stay
+# out: a root-owned component can be changed by a group, or by everyone without the sticky bit; a
+# component another account owns can be changed by everyone without the sticky bit; or two
+# different accounts other than root own components, so the higher one can rename the lower one's
+# directory away and put its own in its place. A component another account owns that its group
+# may write is open unless that group is the owner's own (same name, the group per user that
+# umask 002 gives ~/.local/bin). "root" means only root
 # can change any of them; a directory writable only by group 0 (root on Linux, wheel on macOS)
 # counts as root's, because that group is root's own. A missing component is skipped: whoever controls the existing directory
-# above it decides what will appear there.
+# above it decides what will appear there, so a missing name under a directory everyone may write
+# (sticky or not, whoever owns it, /tmp included) is open: anyone can create it first.
 path_trust() {
   case "$1" in /*) _pt_a="$1" ;; *) _pt_a="$(pwd)/$1" ;; esac
   _pt_e="$_pt_a"
   while [ ! -d "$_pt_e" ] && [ "$_pt_e" != / ]; do _pt_e="$(dirname "$_pt_e")"; done
   _pt_r="$(cd "$_pt_e" 2>/dev/null && pwd -P)" || _pt_r=""
-  _pt_user=""; _pt_open=0
+  _pt_user=""; _pt_uid=""; _pt_open=0
+  if [ "$_pt_e" != "$_pt_a" ]; then
+    case "$(ls -ldn "$_pt_e" 2>/dev/null | awk 'NR==1{print $1}')" in
+      d???????w*) _pt_open=1 ;;                 # a directory everyone may write
+    esac
+  fi
   for _pt_walk in written resolved; do
     if [ "$_pt_walk" = written ]; then _pt_p="$_pt_a"; else _pt_p="$_pt_r"; fi
     [ -n "$_pt_p" ] || { _pt_open=1; continue; }
@@ -79,7 +90,18 @@ path_trust() {
         if [ -z "$_pt_i" ]; then
           _pt_open=1
         elif [ "$_pt_u" != 0 ]; then
-          [ -n "$_pt_user" ] || _pt_user="$(ls -ld "$_pt_p" 2>/dev/null | awk 'NR==1{print $3}')"
+          if [ -z "$_pt_uid" ]; then
+            _pt_uid="$_pt_u"; _pt_user="$(ls -ld "$_pt_p" 2>/dev/null | awk 'NR==1{print $3}')"
+          elif [ "$_pt_u" != "$_pt_uid" ]; then
+            _pt_open=1                            # a second account above the first can swap its directory
+          fi
+          case "$_pt_m" in
+            l*|d????????[tT]*) : ;;
+            ????????w*) _pt_open=1 ;;             # everyone may rename what it holds
+            ?????w*)                              # its group may: fine only if the group is the owner's own
+              _pt_on="$(ls -ld "$_pt_p" 2>/dev/null | awk 'NR==1{print $3" "$4}')"
+              [ -n "$_pt_on" ] && [ "${_pt_on%% *}" = "${_pt_on#* }" ] || _pt_open=1 ;;
+          esac
         else
           case "$_pt_m" in
             l*) : ;;                              # a link's mode means nothing; its owner and target do
@@ -93,8 +115,8 @@ path_trust() {
       _pt_p="$(dirname "$_pt_p")"
     done
   done
-  if [ -n "$_pt_user" ]; then printf 'user %s' "$_pt_user"
-  elif [ "$_pt_open" = 1 ]; then printf 'open'
+  if [ "$_pt_open" = 1 ]; then printf 'open'
+  elif [ -n "$_pt_user" ]; then printf 'user %s' "$_pt_user"
   else printf 'root'; fi
 }
 

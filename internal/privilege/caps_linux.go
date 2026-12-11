@@ -3,7 +3,7 @@
 
 //go:build linux
 
-package sysexec
+package privilege
 
 import (
 	"os"
@@ -20,7 +20,7 @@ import (
 // keeps being treated as holding it, which only ever errs toward the careful path.
 var effectiveCaps = sync.OnceValues(func() (uint64, bool) {
 	if b, err := os.ReadFile("/proc/self/status"); err == nil {
-		if caps, ok := ParseCapEff(b); ok {
+		if caps, ok := parseCapEff(b); ok {
 			return caps, true
 		}
 	}

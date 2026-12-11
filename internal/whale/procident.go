@@ -7,8 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"os"
-
-	"github.com/whisper-sec/whisper-cli/internal/secfile"
 )
 
 // procident.go is how `funnel off` makes sure the pid in a serve record is still the process
@@ -73,6 +71,3 @@ func holderCheck(st ServeState, recordOwner string, elevated, callersOwn bool) (
 	}
 	return false, nil
 }
-
-// elevatedFn is secfile.Elevated, a variable so a test can take the elevated side.
-var elevatedFn = secfile.Elevated

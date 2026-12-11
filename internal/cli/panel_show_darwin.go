@@ -7,7 +7,10 @@ package cli
 
 import (
 	"context"
+	"errors"
+	"os"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/whisper-sec/whisper-cli/internal/client"
@@ -51,4 +54,19 @@ var openPanelApp = func(argv []string) error {
 	}
 	return &client.ProblemError{Status: 500,
 		Detail: "could not open the panel: " + detail}
+}
+
+// panelConsoleUID is the uid that owns /dev/console: the user signed in at the screen, or root
+// while the login window has it. What `stat -f %u /dev/console` prints. A variable so a test can
+// stand a console user in.
+var panelConsoleUID = func() (int, error) {
+	fi, err := os.Stat("/dev/console")
+	if err != nil {
+		return 0, err
+	}
+	st, ok := fi.Sys().(*syscall.Stat_t)
+	if !ok {
+		return 0, errors.New("no owner in the console's stat")
+	}
+	return int(st.Uid), nil
 }

@@ -46,9 +46,9 @@ import (
 	"time"
 
 	"golang.zx2c4.com/wireguard/device"
-	"golang.zx2c4.com/wireguard/tun/netstack"
 
 	"github.com/whisper-sec/whisper-cli/internal/egress"
+	"github.com/whisper-sec/whisper-cli/internal/netstack"
 )
 
 // Config is the resolved input to bring up a userspace WireGuard tunnel. It is derived from

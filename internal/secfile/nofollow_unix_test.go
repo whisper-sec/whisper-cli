@@ -16,6 +16,7 @@ import (
 
 	"golang.org/x/sys/unix"
 
+	"github.com/whisper-sec/whisper-cli/internal/privilege"
 	"github.com/whisper-sec/whisper-cli/internal/testenv"
 )
 
@@ -28,9 +29,9 @@ const canaryText = "canary: must never change"
 // asRoot makes this test take the path a root process takes.
 func asRoot(t *testing.T) {
 	t.Helper()
-	saved, savedTrust := privileged, trustedDir
-	privileged = func() bool { return true }
-	t.Cleanup(func() { privileged, trustedDir = saved, savedTrust })
+	savedTrust := trustedDir
+	privilege.SetForTest(t, privilege.Root)
+	t.Cleanup(func() { trustedDir = savedTrust })
 }
 
 // trustMine stands this test's own closed directories in for root's: a test cannot create

@@ -77,6 +77,9 @@ type sessionRecord struct {
 	// session marked so, on whatever port it serves; the port the config pins can be held by
 	// some other proxy after the service moved off it.
 	Service bool `json:"service,omitempty"`
+	// PIDFileRefused is the holder's own line when it could not write the project's pidfile
+	// (pidfileRefusal), so `whisper status` can say why there is none. Absent when it was written.
+	PIDFileRefused string `json:"pidfile_refused,omitempty"`
 	// Accept / AcceptScope are the TCP ports this holder opened on its /128 and who may reach
 	// them. On disk because a node answering on a port is a fact about the HOST that
 	// `whisper whale status` must show from any shell, and above all a public one. Absent when
@@ -181,6 +184,8 @@ func writeSessionRecord(sess *egressSession) {
 		Port:     endpointPort(sess.endpoint),
 		PID:      os.Getpid(),
 		Auth:     sess.share.String(),
+		// The holder's own words when it wrote no pidfile, so status can say why there is none.
+		PIDFileRefused: sess.pidfileRefused,
 	}
 	if len(sess.accepts) > 0 {
 		rec.Accept, rec.AcceptScope, rec.AcceptFrom = sess.accepts, sess.acceptScope, sess.acceptFrom

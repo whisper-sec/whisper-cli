@@ -243,6 +243,10 @@ type sessionSupervisor struct {
 
 	published string // what was last written into the record, so a write happens only on a change
 	since     time.Time
+
+	// pidfileRefused is the held session's pidfile refusal, kept here so the outage record and
+	// every fresh session's record still say it after the session that wrote it is gone.
+	pidfileRefused string
 }
 
 func newSessionSupervisor(sess *egressSession, logf func(string, ...any)) *sessionSupervisor {
@@ -250,6 +254,7 @@ func newSessionSupervisor(sess *egressSession, logf func(string, ...any)) *sessi
 	if sess != nil {
 		s.renew = sess.renew
 		s.addr, s.endpoint, s.tier, s.recordPath = sess.addr, sess.endpoint, sess.tier, sess.recordPath
+		s.pidfileRefused = sess.pidfileRefused
 		s.listen = endpointPort(sess.endpoint)
 		if s.renew != nil && s.renew.port > 0 {
 			s.listen = s.renew.port
@@ -519,6 +524,11 @@ func (s *sessionSupervisor) adopt(fresh *egressSession, now time.Time) {
 			s.renew.keys = fresh.keys
 		}
 	}
+	if fresh.pidfileRefused == "" {
+		// The project's pidfile is no more writable for the fresh session than it was for the
+		// old one; its record keeps saying so.
+		fresh.pidfileRefused = s.pidfileRefused
+	}
 	s.sess = fresh
 	s.tier = fresh.tier
 	s.renewedAt = now
@@ -704,7 +714,7 @@ func (s *sessionSupervisor) publishHolder(state, reason string, now time.Time) {
 		Addr: s.addr, Endpoint: s.endpoint, Tier: firstNonBlank(s.tier, "wireguard"),
 		Port: s.port(), PID: os.Getpid(), TunnelState: state, TunnelSince: since.UTC(),
 		TunnelReason: reason, ReconnectingAt: next, NoProxy: true, Renews: s.renew != nil,
-		Service: s.renew != nil && s.renew.supervised,
+		Service: s.renew != nil && s.renew.supervised, PIDFileRefused: s.pidfileRefused,
 	}
 	if rec.Port <= 0 || rec.Addr == "" || rec.Endpoint == "" {
 		return

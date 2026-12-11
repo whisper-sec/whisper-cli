@@ -20,6 +20,8 @@ import (
 	"unsafe"
 
 	"golang.org/x/sys/windows"
+
+	"github.com/whisper-sec/whisper-cli/internal/privilege"
 )
 
 // machine_windows.go is how this package writes when the process is elevated or
@@ -87,17 +89,10 @@ const (
 	volumeNameDOS      = 0x0
 )
 
-// elevatedFn reports whether this process writes with more than its user's own
-// reach: an elevated token, or LocalSystem. A variable so a test can take either
-// side; production never assigns it.
-var elevatedFn = func() bool {
-	t := windows.GetCurrentProcessToken()
-	if t.IsElevated() {
-		return true
-	}
-	u := CurrentUserSID()
-	return u != nil && u.IsWellKnown(windows.WinLocalSystemSid)
-}
+// elevatedFn reports whether this process writes with more than its user's own reach: an elevated
+// token, or LocalSystem. The privilege package's TrustedPathsForFiles, whose one test seam takes
+// either side.
+func elevatedFn() bool { return privilege.TrustedPathsForFiles() }
 
 // programDataFn is %ProgramData%, the tree the directory guard covers. A variable
 // so a test can stand a scratch directory in for it.
@@ -1005,11 +1000,6 @@ func OpenNoReparse(path string, flag int) (*os.File, error) {
 	}
 	return openNoReparse(path, flag)
 }
-
-// Elevated reports whether this process is elevated or is LocalSystem, the case the guard in
-// this file is for, so a caller with its own raw open for an ordinary process can take
-// OpenNoReparse only when it matters.
-func Elevated() bool { return elevatedFn() }
 
 // guardNamed is what Rename, Link, Remove, Secure and the atomic replace run
 // before they act on a name: elevated, the directory holding it must be one

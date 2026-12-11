@@ -6,6 +6,7 @@ package wgtun
 import (
 	"bytes"
 	"crypto/rand"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -97,31 +98,176 @@ type carried struct {
 	answeredWith, sentAs []byte
 }
 
+// deviceState is what a failed exchange reports about one side: the tunnel's own view of its direct
+// peers and the device's peer sections (keys and counters, never a private key).
+func deviceState(n *natNode, since time.Time) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "%s reports %+v\n", n.addr, n.tun.DirectPeers())
+	dump, err := n.tun.dev.IpcGet()
+	if err != nil {
+		fmt.Fprintf(&b, "  device read failed: %v\n", err)
+		return b.String()
+	}
+	for _, line := range strings.Split(dump, "\n") {
+		k, _, _ := strings.Cut(line, "=")
+		switch k {
+		case "public_key", "endpoint", "last_handshake_time_sec", "last_handshake_time_nsec", "tx_bytes", "rx_bytes", "allowed_ip", "persistent_keepalive_interval":
+			fmt.Fprintf(&b, "  %s\n", line)
+		}
+	}
+	if n.nat != nil {
+		n.nat.mu.Lock()
+		srcs := map[string]bool{}
+		for k := range n.nat.sentTo {
+			srcs[k] = true
+		}
+		for k := range n.nat.recvd {
+			srcs[k] = true
+		}
+		for k := range n.nat.droppedAt {
+			srcs[k] = true
+		}
+		last := func(ks []sentKind) string {
+			if len(ks) == 0 {
+				return "never"
+			}
+			return ks[len(ks)-1].at.Format("15:04:05.000")
+		}
+		data := func(ks []sentKind) (msgs, bytes int) {
+			for _, k := range ks {
+				if k.typ == 4 && k.size > keepaliveMessageSize {
+					msgs++
+					bytes += k.size
+				}
+			}
+			return msgs, bytes
+		}
+		// every packet since the exchange began, both ways, in ms from its start: where a gap opens, and
+		// whether what one side sent ever came out of the other's socket
+		timeline := func(ks []sentKind) string {
+			var t strings.Builder
+			for i, k := range ks {
+				if k.at.Before(since) || i < len(ks)-200 {
+					continue // the last 200 at most: the counts below cover the rest
+				}
+				fmt.Fprintf(&t, " %d:%d/%d", k.at.Sub(since).Milliseconds(), k.typ, k.size)
+			}
+			return t.String()
+		}
+		for k := range srcs {
+			fmt.Fprintf(&b, "  nat %s since the exchange began, sent:%s\n    let through:%s\n    dropped:%s\n", k,
+				timeline(n.nat.kinds[k]), timeline(n.nat.recvd[k]), timeline(n.nat.droppedAt[k]))
+		}
+		for k := range srcs {
+			sm, sb := data(n.nat.kinds[k])
+			rm, rb := data(n.nat.recvd[k])
+			fmt.Fprintf(&b, "  nat %s: last sent %s, %d let through (last %s), %d dropped (last %s); data messages sent %d (%d B), let through %d (%d B)\n", k,
+				n.nat.sentTo[k].Format("15:04:05.000"), len(n.nat.recvd[k]), last(n.nat.recvd[k]),
+				len(n.nat.droppedAt[k]), last(n.nat.droppedAt[k]), sm, sb, rm, rb)
+		}
+		n.nat.mu.Unlock()
+	}
+	fmt.Fprintf(&b, "  read at %s\n", time.Now().Format("15:04:05.000"))
+	return b.String()
+}
+
+// exchangeQuiet is how long an exchange waits with no data packet moving through the sender's NAT before it
+// calls the path dead, and exchangeHang the most a whole exchange may take before the run is called broken.
+const (
+	exchangeQuiet = 15 * time.Second
+	exchangeHang  = 5 * time.Minute
+)
+
+// pathMeter counts the data packets (WireGuard transport messages that carry one) n's NAT has sent to and let
+// through from one endpoint: the path a step asserts, and nothing else n carries. It scans only what was
+// recorded since its last read, so polling it costs nothing on the starved box it exists for.
+type pathMeter struct {
+	n          *natNode
+	ep         string
+	sent, rcvd int // entries already scanned
+	moved      int
+}
+
+func (m *pathMeter) read() int {
+	m.n.nat.mu.Lock()
+	defer m.n.nat.mu.Unlock()
+	for _, side := range []struct {
+		ks   []sentKind
+		upto *int
+	}{{m.n.nat.kinds[m.ep], &m.sent}, {m.n.nat.recvd[m.ep], &m.rcvd}} {
+		for _, k := range side.ks[*side.upto:] {
+			if k.typ == 4 && k.size > keepaliveMessageSize {
+				m.moved++
+			}
+		}
+		*side.upto = len(side.ks)
+	}
+	return m.moved
+}
+
+// boxEndpoint is n's box as n's NAT names it.
+func boxEndpoint(n *natNode) string {
+	return netip.AddrPortFrom(netip.IPv6Loopback(), uint16(n.box.udpPort)).String()
+}
+
 // exchange moves dataSize random bytes from a's tunnel to b's /128 and back, and accounts for them.
-func exchange(t *testing.T, a *natNode, bKey string, bAddr netip.Addr, port int) carried {
+// A failure names the step and says what both devices held when it happened.
+func exchange(t *testing.T, step string, a, b *natNode, via string, port int) carried {
 	t.Helper()
+	bKey, bAddr := b.pubHex, b.addr
+	since := time.Now()
+	failed := func(what string, err error) {
+		t.Helper()
+		t.Fatalf("%s: %s: %v\n%s%s", step, what, err, deviceState(a, since), deviceState(b, since))
+	}
 	dTx0, dRx0 := peerCounters(t, a.tun, bKey)
 	xTx0, xRx0 := peerCounters(t, a.tun, a.tun.cfg.ServerPublicKeyHex)
 	c, err := socks5Dial(a.tun.Addr(), net.JoinHostPort(bAddr.String(), strconv.Itoa(port)))
 	if err != nil {
-		t.Fatalf("dial through the tunnel: %v", err)
+		failed("dial through the tunnel", err)
 	}
 	defer c.Close()
-	_ = c.SetDeadline(time.Now().Add(15 * time.Second))
+	// How fast the bytes cross is the scheduler's, not the test's: on a starved box a packet a's NAT sends
+	// over loopback comes off b's socket a second and a half later (measured), and the TCP inside the tunnel
+	// paces itself on that, so one exchange can take longer than any fixed bound while every packet arrives.
+	// The read gives up only when a's NAT records no data packet moving either way on the path the step
+	// asserts (via: b's endpoint for a direct exchange, the box's for a relayed one) for exchangeQuiet: that
+	// path carries nothing, and traffic on the other one cannot make it look alive. exchangeHang only keeps a
+	// broken run from hanging.
+	_ = c.SetWriteDeadline(since.Add(exchangeHang))
 	payload := make([]byte, dataSize)
 	_, _ = rand.Read(payload)
 	go func() { _, _ = c.Write(payload) }()
+	meter := &pathMeter{n: a, ep: via}
+	moved := meter.read()
+	readAll := func(buf []byte) error {
+		for got := 0; got < len(buf); {
+			_ = c.SetReadDeadline(time.Now().Add(exchangeQuiet))
+			n, err := c.Read(buf[got:])
+			got += n
+			if err == nil {
+				continue
+			}
+			var ne net.Error
+			if now := meter.read(); errors.As(err, &ne) && ne.Timeout() && now != moved && time.Since(since) < exchangeHang {
+				moved = now // still moving: slow, not stuck
+				continue
+			}
+			return err
+		}
+		return nil
+	}
 	// The far node's answer is the tag and then the echo; the box's is the echo alone. Read the
 	// echo's length first, then whatever a tag adds.
 	got := make([]byte, dataSize)
-	if _, err := io.ReadFull(c, got); err != nil {
-		t.Fatalf("read the answer: %v", err)
+	if err := readAll(got); err != nil {
+		failed("read the answer", err)
 	}
 	tagged := bytes.HasPrefix(got, []byte("B|"))
 	if tagged {
 		rest := make([]byte, 2)
-		if _, err := io.ReadFull(c, rest); err != nil {
-			t.Fatalf("read the tagged answer's tail: %v", err)
+		if err := readAll(rest); err != nil {
+			failed("read the tagged answer's tail", err)
 		}
 		got = append(got[2:], rest...)
 	}
@@ -137,9 +283,9 @@ func exchange(t *testing.T, a *natNode, bKey string, bAddr netip.Addr, port int)
 }
 
 // mustGoDirect asserts an exchange crossed on the direct peer, both ways, and the box carried none of it.
-func mustGoDirect(t *testing.T, step string, a *natNode, bKey string, bAddr netip.Addr, port int) {
+func mustGoDirect(t *testing.T, step string, a, b *natNode, port int) {
 	t.Helper()
-	got := exchange(t, a, bKey, bAddr, port)
+	got := exchange(t, step, a, b, b.endpoint(t), port)
 	if !got.tagged {
 		t.Fatalf("%s: the box answered for the far /128, so the data was relayed: %+v", step, got)
 	}
@@ -152,9 +298,9 @@ func mustGoDirect(t *testing.T, step string, a *natNode, bKey string, bAddr neti
 }
 
 // mustGoThroughTheBox asserts an exchange was carried by the box and not by the direct peer.
-func mustGoThroughTheBox(t *testing.T, step string, a *natNode, bKey string, bAddr netip.Addr, port int) {
+func mustGoThroughTheBox(t *testing.T, step string, a, b *natNode, port int) {
 	t.Helper()
-	got := exchange(t, a, bKey, bAddr, port)
+	got := exchange(t, step, a, b, boxEndpoint(a), port)
 	if got.tagged {
 		t.Fatalf("%s: the far node answered, so the data went direct: %+v", step, got)
 	}
@@ -268,6 +414,44 @@ func (o *routeOracle) check(t *testing.T) {
 	}
 }
 
+// awaitDirect waits for a direct path between a and b, cond, which may drive a pass itself. These tests
+// assert where the data goes once a pair is direct, not how fast it gets there (the punch tests own that), and
+// on a starved box a train's attempts go out late and land late: a pair that goes direct in under a second on
+// an idle one has been seen still punching, attempt four of twelve, twenty seconds in. So the clock starts at
+// the event the tunnel acts on, a handshake completed on both devices since the wait began, and the wait fails
+// when the pair is still not direct exchangeQuiet after that: a handshake that landed and was not promoted.
+// Before a handshake lands, exchangeHang only keeps a broken run from hanging.
+func awaitDirect(t *testing.T, cond func() bool, a, b *natNode) bool {
+	t.Helper()
+	start := time.Now()
+	landed := func(n, far *natNode) bool {
+		dump, err := n.tun.dev.IpcGet()
+		if err != nil {
+			return false
+		}
+		hs, ok := parseHandshakeDump(dump)[far.pubHex]
+		return ok && hs.After(start)
+	}
+	var both time.Time
+	for {
+		if cond() {
+			return true
+		}
+		now := time.Now()
+		if both.IsZero() && landed(a, b) && landed(b, a) {
+			both = now
+		}
+		if (!both.IsZero() && now.Sub(both) > exchangeQuiet) || now.Sub(start) > exchangeHang {
+			if !both.IsZero() {
+				t.Logf("a handshake landed on both devices %v in and the pair was not direct %v after it",
+					both.Sub(start).Round(time.Millisecond), now.Sub(both).Round(time.Millisecond))
+			}
+			return cond()
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+}
+
 // dataPair is two NATed nodes, each with a box that also answers for the other's /128, the far node
 // serving the tagged echo on port, and a publishing a record into a directory the test can read. optsA
 // are a's options; its PathStateDir is set here.
@@ -294,9 +478,9 @@ func goDirect(t *testing.T, a, b *natNode) {
 	if err := b.tun.SetDirectPeers([]Peer{directRowTo(t, a)}); err != nil {
 		t.Fatal(err)
 	}
-	if !waitFor(20*time.Second, func() bool {
+	if !awaitDirect(t, func() bool {
 		return a.tun.PathTo(b.addr) == pathDirectLocal && b.tun.PathTo(a.addr) == pathDirectLocal
-	}) {
+	}, a, b) {
 		t.Fatalf("the pair never went direct: %+v / %+v", a.tun.DirectPeers(), b.tun.DirectPeers())
 	}
 }
@@ -315,7 +499,7 @@ func TestDirectData_TheDirectPeerCarriesTheBytesAfterPromoteRefreshRearmAndRenew
 	goDirect(t, a, b)
 	oracle := startRouteOracle(a.tun, dir, a.addr, b.addr)
 	defer oracle.check(t)
-	mustGoDirect(t, "after promote", a, b.pubHex, b.addr, port)
+	mustGoDirect(t, "after promote", a, b, port)
 	st, _ := stateOf(a.tun, b.addr)
 	if !st.Promoted || st.RouteEpoch == 0 || !routedTo(t, a.tun, b.pubHex, b.addr) {
 		t.Fatalf("a direct path is reported without the device read back: %+v", st)
@@ -352,7 +536,7 @@ func TestDirectData_TheDirectPeerCarriesTheBytesAfterPromoteRefreshRearmAndRenew
 			t.Fatal(err)
 		}
 		time.Sleep(200 * time.Millisecond) // a few monitor ticks: a re-arm, had there been one, would show
-		mustGoDirect(t, "after a refresh with "+r.name, a, b.pubHex, b.addr, port)
+		mustGoDirect(t, "after a refresh with "+r.name, a, b, port)
 		if st, _ := stateOf(a.tun, b.addr); st.RouteEpoch != epoch {
 			t.Fatalf("a refresh with %s re-routed a promoted peer (epoch %d -> %d)", r.name, epoch, st.RouteEpoch)
 		}
@@ -368,10 +552,10 @@ func TestDirectData_TheDirectPeerCarriesTheBytesAfterPromoteRefreshRearmAndRenew
 	if err := a.tun.SetDirectPeers([]Peer{row}); err != nil {
 		t.Fatal(err)
 	}
-	if !waitFor(20*time.Second, func() bool { return a.tun.PathTo(b.addr) == pathDirectLocal }) {
+	if !awaitDirect(t, func() bool { return a.tun.PathTo(b.addr) == pathDirectLocal }, a, b) {
 		t.Fatalf("never re-promoted after the re-arm: %+v", a.tun.DirectPeers())
 	}
-	mustGoDirect(t, "after the re-arm", a, b.pubHex, b.addr, port)
+	mustGoDirect(t, "after the re-arm", a, b, port)
 	if st, _ := stateOf(a.tun, b.addr); st.RouteEpoch <= epoch {
 		t.Fatalf("a re-armed peer kept the old routed period %d (now %d)", epoch, st.RouteEpoch)
 	}
@@ -387,12 +571,12 @@ func TestDirectData_TheDirectPeerCarriesTheBytesAfterPromoteRefreshRearmAndRenew
 	if err := a.tun.SetDirectPeers([]Peer{directRowTo(t, b2)}); err != nil {
 		t.Fatal(err)
 	}
-	if !waitFor(20*time.Second, func() bool {
+	if !awaitDirect(t, func() bool {
 		return a.tun.PathTo(b2.addr) == pathDirectLocal && b2.tun.PathTo(a.addr) == pathDirectLocal
-	}) {
+	}, a, b2) {
 		t.Fatalf("never went direct after the renewal: %+v / %+v", a.tun.DirectPeers(), b2.tun.DirectPeers())
 	}
-	mustGoDirect(t, "after the renewal", a, b2.pubHex, b2.addr, port)
+	mustGoDirect(t, "after the renewal", a, b2, port)
 	if present, _, _ := peerSection(t, a.tun, b.pubHex); present {
 		t.Fatal("the far node's old key outlived its renewal on the device")
 	}
@@ -411,7 +595,7 @@ func TestDirectData_AnArmedPeerThatNeverAnsweredIsRelayedAndSaysSo(t *testing.T)
 		t.Fatal(err)
 	}
 	time.Sleep(time.Second) // several punch attempts, none answered
-	mustGoThroughTheBox(t, "an armed peer", a, b.pubHex, b.addr, port)
+	mustGoThroughTheBox(t, "an armed peer", a, b, port)
 	st, ok := stateOf(a.tun, b.addr)
 	if !ok || st.Promoted || st.RouteEpoch != 0 || st.Path != "relayed" || a.tun.PathTo(b.addr) != "relayed" {
 		t.Fatalf("an unanswered peer is reported as %+v", st)
@@ -457,7 +641,7 @@ func TestDirectData_ARouteTheDeviceLostIsCarriedByTheBoxReportedAndHealed(t *tes
 	}
 	a, b, dir := dataPair(t, port, opts)
 	goDirect(t, a, b)
-	mustGoDirect(t, "before the loss", a, b.pubHex, b.addr, port)
+	mustGoDirect(t, "before the loss", a, b, port)
 	before, _ := stateOf(a.tun, b.addr)
 
 	a.tun.peerWrite.Lock()
@@ -481,14 +665,14 @@ func TestDirectData_ARouteTheDeviceLostIsCarriedByTheBoxReportedAndHealed(t *tes
 		rec, _ := recordOf(t, dir, a.addr, b.addr)
 		t.Fatalf("the published record still claims the lost route: %+v", rec)
 	}
-	mustGoThroughTheBox(t, "after the device lost the route", a, b.pubHex, b.addr, port)
+	mustGoThroughTheBox(t, "after the device lost the route", a, b, port)
 
 	a.tun.peerWrite.Unlock()
 	held = false
 	if !waitFor(5*time.Second, func() bool { return a.tun.PathTo(b.addr) == pathDirectLocal }) {
 		t.Fatalf("the lost route was never handed back on fresh evidence: %+v", a.tun.DirectPeers())
 	}
-	mustGoDirect(t, "after the heal", a, b.pubHex, b.addr, port)
+	mustGoDirect(t, "after the heal", a, b, port)
 	after, _ := stateOf(a.tun, b.addr)
 	if after.RouteEpoch <= before.RouteEpoch {
 		t.Fatalf("the healed route kept the routed period %d it had before the loss (now %d)", before.RouteEpoch, after.RouteEpoch)
@@ -536,7 +720,7 @@ func TestDirectData_TheRecordLeadsTheDeviceWhenARouteIsTakenAway(t *testing.T) {
 			if err := b.tun.SetDirectPeers([]Peer{directRowTo(t, a)}); err != nil {
 				t.Fatal(err)
 			}
-			if !waitFor(20*time.Second, func() bool { pump(time.Now()); return a.tun.PathTo(b.addr) == pathDirectLocal }) {
+			if !awaitDirect(t, func() bool { pump(time.Now()); return a.tun.PathTo(b.addr) == pathDirectLocal }, a, b) {
 				t.Fatalf("never went direct: %+v", a.tun.DirectPeers())
 			}
 
@@ -642,8 +826,12 @@ func TestDirectData_TheTunnelsProxySaysRefusedOnlyForARefusal(t *testing.T) {
 	if testing.Short() {
 		t.Skip("skipping the real-device data-path test in -short")
 	}
+	// The two answers are told apart by their code, not by how fast they come: on a starved box the refusal
+	// itself crosses a second or more late (measured), and a one-second dial timeout turned it into 0x06. The
+	// timeout is the time a dial nothing answers waits, so the 0x06 below must take at least that long (15 s of
+	// this test's run, on purpose), and the refusal must come inside it.
 	opts := fastOpts()
-	opts.DialTimeout = time.Second
+	opts.DialTimeout = exchangeQuiet
 	a, b, _ := dataPair(t, 7098, opts)
 	goDirect(t, a, b)
 	reply := func(target string) (byte, time.Duration) {
@@ -653,7 +841,7 @@ func TestDirectData_TheTunnelsProxySaysRefusedOnlyForARefusal(t *testing.T) {
 			t.Fatal(err)
 		}
 		defer c.Close()
-		_ = c.SetDeadline(time.Now().Add(10 * time.Second))
+		_ = c.SetDeadline(time.Now().Add(opts.DialTimeout + exchangeQuiet))
 		if _, err := c.Write([]byte{0x05, 0x01, 0x00}); err != nil {
 			t.Fatal(err)
 		}
@@ -680,8 +868,8 @@ func TestDirectData_TheTunnelsProxySaysRefusedOnlyForARefusal(t *testing.T) {
 	// (wireguard-go adds it after the send returns), and failed a pair that had gone direct.
 	far := b.endpoint(t)
 	sent0, got0 := a.nat.dataMessages(far)
-	if code, took := reply(netip.AddrPortFrom(b.addr, 7099).String()); code != 0x05 || took > 2*time.Second {
-		t.Fatalf("a closed port on b's /128 replied 0x%02x after %v, want 0x05 at once", code, took)
+	if code, took := reply(netip.AddrPortFrom(b.addr, 7099).String()); code != 0x05 || took >= opts.DialTimeout {
+		t.Fatalf("a closed port on b's /128 replied 0x%02x after %v, want 0x05 (refused) inside the %v dial timeout", code, took, opts.DialTimeout)
 	}
 	sent1, got1 := a.nat.dataMessages(far)
 	if sent1 == sent0 {
@@ -691,8 +879,8 @@ func TestDirectData_TheTunnelsProxySaysRefusedOnlyForARefusal(t *testing.T) {
 		t.Fatal("the refusal did not come back from b over the direct peer, so this proves nothing about it")
 	}
 	// An agent address that no peer holds and a's box does not answer for: nothing comes back.
-	if code, _ := reply("[2a04:2a01:4::dead]:443"); code != 0x06 {
-		t.Fatalf("a dial nothing answered replied 0x%02x, want 0x06 (timed out), never 0x05", code)
+	if code, took := reply("[2a04:2a01:4::dead]:443"); code != 0x06 || took < opts.DialTimeout {
+		t.Fatalf("a dial nothing answered replied 0x%02x after %v, want 0x06 (timed out) after the %v dial timeout, never 0x05", code, took, opts.DialTimeout)
 	}
 }
 
@@ -772,7 +960,7 @@ func idlePair(t *testing.T, port int, logf func(string, ...any)) (a, b *natNode,
 	if err := b.tun.SetDirectPeers([]Peer{directRowTo(t, a)}); err != nil {
 		t.Fatal(err)
 	}
-	if !waitFor(20*time.Second, func() bool { pump(time.Now()); return a.tun.PathTo(b.addr) == pathDirectLocal }) {
+	if !awaitDirect(t, func() bool { pump(time.Now()); return a.tun.PathTo(b.addr) == pathDirectLocal }, a, b) {
 		t.Fatalf("never went direct: %+v", a.tun.DirectPeers())
 	}
 	return a, b, dir, pump
@@ -976,7 +1164,7 @@ func TestDirectData_TheDeviceIsBroughtBackInLineWithoutDroppingTheRoute(t *testi
 	if present, _, allowed := peerSection(t, a.tun, b.pubHex); !present || len(allowed) != 0 || a.tun.PathTo(b.addr) != "relayed" {
 		t.Fatalf("a peer missing from the device: present=%v allowed=%v path=%s", present, allowed, a.tun.PathTo(b.addr))
 	}
-	if !waitFor(20*time.Second, func() bool { pump(time.Now()); return a.tun.PathTo(b.addr) == pathDirectLocal }) {
+	if !awaitDirect(t, func() bool { pump(time.Now()); return a.tun.PathTo(b.addr) == pathDirectLocal }, a, b) {
 		t.Fatalf("the re-armed peer never went direct again: %+v", a.tun.DirectPeers())
 	}
 

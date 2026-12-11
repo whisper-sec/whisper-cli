@@ -13,6 +13,18 @@
 #
 # To remove it again: irm https://get.whisper.online/uninstall.ps1 | iex
 #
+# To download from another base (a mirror, or a build under test), set $WhisperCliBase in the
+# same session first. It takes the same forms as WHISPER_CLI_BASE:
+#
+#   $WhisperCliBase = 'https://cli.example.net'; irm https://get.whisper.online/install.ps1 | iex
+#
+# An elevated run ignores WHISPER_CLI_BASE (see "defaults" below) but honours $WhisperCliBase: a
+# variable of the running session is set by whoever runs this script, not inherited from the
+# user's environment. It stays set for the rest of that session, so a later install in the same
+# window uses the same base until it is removed. It is a variable rather than a parameter so that nothing has to come first
+# in the file: the gateway puts the caller's key on the first line, and a param block that is not
+# the first statement stops being one.
+#
 # Mirrors install.sh: get the right whisper.exe onto disk (sha256-VERIFIED, atomic,
 # and PGP-checked against the pinned AS219419 release key when gpg is present; "the
 # PGP layer" below says what each level proves), put it on the USER PATH (no admin; elevated,
@@ -460,9 +472,24 @@ public static extern bool GetFileInformationByHandle(Microsoft.Win32.SafeHandles
 # Resolve-WhisperOwnEntry: Get-WhisperEntryVerdict for an entry of one of whisper's own
 # directories. When that directory was already locked ($DirLocked) and the entry is a real
 # directory, or a file with one name, owned by the running account, it is re-owned to
-# Administrators and kept (see the owner rule above). Everything else is judged as before.
+# Administrators and kept (see the owner rule above). In a directory that was open, a file with a
+# second name is set aside even when a trusted account owns it: the other name can sit where
+# another account may change it. Everything else is judged as before.
 function Resolve-WhisperOwnEntry([string]$Path, [bool]$DirLocked) {
     $why = Get-WhisperEntryVerdict $Path
+    if (-not $why -and -not $DirLocked) {
+        # The entry can vanish between the listing and here; then there is nothing to judge.
+        # Any other failure to read it (access denied, say) is a reason to set it aside.
+        try { $attr = [IO.File]::GetAttributes($Path) }
+        catch [IO.FileNotFoundException], [IO.DirectoryNotFoundException] { return $null }
+        catch { return 'could not be inspected' }
+        if (-not ($attr -band [IO.FileAttributes]::Directory)) {
+            $links = try { Get-WhisperLinkCount $Path } catch { 0 }
+            if ($links -lt 1) { return 'could not read its name count' }
+            if ($links -ne 1) { return "has $links names" }
+        }
+        return $null
+    }
     if (-not $why -or -not $DirLocked) { return $why }
     $attr = [IO.File]::GetAttributes($Path)
     if ($attr -band [IO.FileAttributes]::ReparsePoint) { return $why }
@@ -583,11 +610,14 @@ try {
         if ($heldEnv.Count) { Say "ignoring $(@($heldEnv.Keys | Sort-Object) -join ', '): an elevated run does not take these from the environment" }
     }
 
-    # --- defaults (overridable via env; zero-config by default) ------------------
+    # --- defaults (overridable via $WhisperCliBase or env; zero-config by default) --
     # DEFAULT = our own /dl. GitHub "latest" only moves when a person pushes a
     # tag, so it sat at v0.210.1 for eight days while /dl served 0.211.0. /dl comes out
     # of the same build as the service we run, so it cannot drift. Both layouts accepted below.
-    $cliBase = if ($env:WHISPER_CLI_BASE) { $env:WHISPER_CLI_BASE } else { 'https://get.whisper.online/dl' }
+    # $WhisperCliBase comes first: whoever runs this script set it for this run. Get-Variable, so
+    # a caller under Set-StrictMode, where an unset variable is an error, is not refused.
+    $chosenBase = Get-Variable -Name WhisperCliBase -ValueOnly -ErrorAction SilentlyContinue
+    $cliBase = if ($chosenBase) { [string]$chosenBase } elseif ($env:WHISPER_CLI_BASE) { $env:WHISPER_CLI_BASE } else { 'https://get.whisper.online/dl' }
     # Normalise the base exactly as install.sh does (Postel: liberal in what we accept).
     # Someone who exports WHISPER_CLI_BASE reaches for the HOST they know
     # (https://cli.whisper.online), not that host plus the /dl path segment.

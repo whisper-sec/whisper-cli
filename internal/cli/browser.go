@@ -8,6 +8,7 @@ import (
 	"os/exec"
 	"runtime"
 
+	"github.com/whisper-sec/whisper-cli/internal/privilege"
 	"github.com/whisper-sec/whisper-cli/internal/sysexec"
 )
 
@@ -17,7 +18,7 @@ var errBrowserWhilePrivileged = errors.New("not opening a browser as root")
 
 // browserPrivileged reports whether openBrowser must stand down. A variable so a test can model
 // a root run without being root.
-var browserPrivileged = sysexec.Privileged
+var browserPrivileged = privilege.BeyondUserReach
 
 // openBrowser makes a BEST-EFFORT attempt to open url in the user's default browser. It
 // NEVER blocks (it does not wait for the browser to exit) and NEVER errors fatally -

@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/whisper-sec/whisper-cli/internal/privilege"
 	"github.com/whisper-sec/whisper-cli/internal/secfile"
 )
 
@@ -71,10 +72,10 @@ func ReadAgentFileChecked(path string) (string, error) {
 // or the process is not elevated and keeps the fail-soft read). The error names the file and
 // the reason and never its content.
 func elevatedRefusal(what, path string, err error) error {
-	if err == nil || errors.Is(err, os.ErrNotExist) || !secfile.Elevated() {
+	if err == nil || errors.Is(err, os.ErrNotExist) || !privilege.TrustedPathsForFiles() {
 		return nil
 	}
-	if secfile.ActingAsRoot() {
+	if privilege.FollowsNoLinks() {
 		return fmt.Errorf("could not read the %s file %s as root: %w (move the real file into place, or run without sudo)", what, path, err)
 	}
 	return fmt.Errorf("could not read the %s file %s while elevated: %w (move the real file into place, or run without elevation)", what, path, err)
@@ -186,12 +187,12 @@ func ResolveCredential(opts KeyLadderOptions) (Credential, error) {
 			if v := strings.TrimSpace(string(b)); v != "" {
 				return Credential{Value: v, Source: SourceFile}, nil
 			}
-		} else if secfile.Elevated() && !errors.Is(err, os.ErrNotExist) {
+		} else if privilege.TrustedPathsForFiles() && !errors.Is(err, os.ErrNotExist) {
 			// Acting as root the key file is read without following a link and only as a
 			// regular file with one name; elevated on Windows, through secfile's closed chain
 			// (see secfile.ReadFileTrusted). A refusal is reported, never passed over in silence:
 			// falling through would hide the reason and send the run off without its key.
-			if secfile.ActingAsRoot() {
+			if privilege.FollowsNoLinks() {
 				return Credential{}, fmt.Errorf("could not read the key file %s as root: %w (point --key-file at the real file, or run without sudo)", path, err)
 			}
 			return Credential{}, fmt.Errorf("could not read the key file %s while elevated: %w (point --key-file at the real file, or run without elevation)", path, err)

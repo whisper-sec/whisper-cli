@@ -909,6 +909,9 @@ type egressSession struct {
 	clientEndpoint string
 	// share is the admission mode the forwarder was armed with, for the record.
 	share egress.ShareMode
+	// pidfileRefused is the holder's line when it could not write the project's pidfile
+	// (pidfileRefusal), carried into every record it writes, renewals included.
+	pidfileRefused string
 	// refused is set on a REUSED live session whose forwarder does not admit this caller and
 	// whose credential it may not use (findLiveSession). The session is live, so nothing may open
 	// a competing one; anything that would connect through it returns this instead.

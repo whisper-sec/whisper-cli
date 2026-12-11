@@ -17,7 +17,8 @@ import (
 
 	"golang.zx2c4.com/wireguard/conn"
 	"golang.zx2c4.com/wireguard/device"
-	"golang.zx2c4.com/wireguard/tun/netstack"
+
+	"github.com/whisper-sec/whisper-cli/internal/netstack"
 )
 
 // These tests stand up a REAL second wireguard-go device on loopback (the "box" side) and run

@@ -10,6 +10,7 @@ import (
 	"os"
 	"syscall"
 
+	"github.com/whisper-sec/whisper-cli/internal/privilege"
 	"github.com/whisper-sec/whisper-cli/internal/secfile"
 )
 
@@ -61,7 +62,7 @@ func hardenSessionsDir(string, bool) error { return nil }
 // only the system can change (root, and on macOS the daemon group, whose only member is root),
 // so the plain call there follows nothing a user put down.
 func makeSessionsDir(dir string, mode os.FileMode) error {
-	if secfile.ActingAsRoot() && mode.Perm()&0o077 == 0 {
+	if privilege.FollowsNoLinks() && mode.Perm()&0o077 == 0 {
 		return secfile.MkdirAll(dir)
 	}
 	return os.MkdirAll(dir, mode)

@@ -6,5 +6,5 @@
 package projcfg
 
 // RootMayTrustDir is the unix ownership test for the upward config search; it only matters for
-// a process acting as root, which this platform never is (see secfile.Elevated).
+// a process acting as root, which this platform never is (see privilege.TrustedPathsForFiles).
 func RootMayTrustDir(string) bool { return true }

@@ -6,6 +6,7 @@ package cli
 import (
 	"errors"
 	"os"
+	"os/user"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -242,6 +243,7 @@ func TestPanelOpenArgvIsTheCommandThatOpensTheRunningPanel(t *testing.T) {
 // platform, the filesystem and the exec all injected, which is the only way any of this
 // runs on the lane the suite runs on.
 func TestPanelShowOpensWhatItFound(t *testing.T) {
+	actPanelPrivilege(t, false, 0, nil)
 	root := t.TempDir()
 	app := stageBundle(t, root)
 
@@ -293,6 +295,7 @@ func TestPanelShowRefusesOffMacOSBeforeItLooksForABundle(t *testing.T) {
 // TestPanelShowReportsAFailedLaunchRatherThanClaimingItOpened is the honesty rule the
 // panel surface is built on: a leg we could not do is never reported as done.
 func TestPanelShowReportsAFailedLaunchRatherThanClaimingItOpened(t *testing.T) {
+	actPanelPrivilege(t, false, 0, nil)
 	app := stageBundle(t, t.TempDir())
 	boom := errors.New("Unable to find application named 'Whisper Panel'")
 	res, err := panelShow(true, app, "", panelBundleInstalled, func([]string) error { return boom })
@@ -304,5 +307,126 @@ func TestPanelShowReportsAFailedLaunchRatherThanClaimingItOpened(t *testing.T) {
 	}
 	if !errors.Is(err, boom) && !strings.Contains(err.Error(), boom.Error()) {
 		t.Fatalf("the reason from macOS must survive to the caller: %v", err)
+	}
+}
+
+// actPanelPrivilege stands in a privilege level and a console owner for the rest of the test, so
+// both arms run on any lane and as any user, root included.
+func actPanelPrivilege(t *testing.T, privileged bool, consoleUID int, consoleErr error) {
+	t.Helper()
+	savedPriv, savedUID := panelPrivileged, panelConsoleUID
+	panelPrivileged = func() bool { return privileged }
+	panelConsoleUID = func() (int, error) { return consoleUID, consoleErr }
+	t.Cleanup(func() { panelPrivileged, panelConsoleUID = savedPriv, savedUID })
+}
+
+// TestPanelShowPrivilegedOpensAsTheConsoleUser: under sudo the panel is started as the person at
+// the screen, in their launchd session, with root dropped before open runs; the open argv itself
+// is unchanged, at the tail.
+func TestPanelShowPrivilegedOpensAsTheConsoleUser(t *testing.T) {
+	actPanelPrivilege(t, true, 501, nil)
+	app := stageBundle(t, t.TempDir())
+	var ran [][]string
+	res, err := panelShow(true, app, "", panelBundleInstalled, func(argv []string) error {
+		ran = append(ran, argv)
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("panelShow: %v", err)
+	}
+	if !res.Opened || len(ran) != 1 {
+		t.Fatalf("want one launch reported opened, got %+v and %v", res, ran)
+	}
+	// sudo's numeric-user form is "#" and the uid, built here so the line reads as the argv it is.
+	uid := "501"
+	want := append([]string{"/bin/launchctl", "asuser", uid, "/usr/bin/sudo", "-H", "-u", "#" + uid, "--"}, panelOpenArgv(app)...)
+	if strings.Join(ran[0], "\x00") != strings.Join(want, "\x00") {
+		t.Fatalf("argv = %q, want %q", ran[0], want)
+	}
+}
+
+// TestPanelShowPrivilegedWithNobodyAtTheConsoleOpensNothing: the login window owns the console as
+// root, or its owner cannot be read. Nothing is launched (a root panel is the one outcome to
+// avoid), and the refusal says what to run instead.
+func TestPanelShowPrivilegedWithNobodyAtTheConsoleOpensNothing(t *testing.T) {
+	for name, c := range map[string]struct {
+		uid int
+		err error
+	}{
+		"login window": {0, nil},
+		"unreadable":   {0, errors.New("no such file")},
+	} {
+		t.Run(name, func(t *testing.T) {
+			actPanelPrivilege(t, true, c.uid, c.err)
+			app := stageBundle(t, t.TempDir())
+			opened := false
+			res, err := panelShow(true, app, "", panelBundleInstalled, func([]string) error { opened = true; return nil })
+			if err == nil || opened || res.Opened {
+				t.Fatalf("want a refusal and no launch, got err=%v opened=%v res=%+v", err, opened, res)
+			}
+			if !strings.Contains(err.Error(), "whisper panel show") || !strings.Contains(err.Error(), "elevated rights") {
+				t.Fatalf("the refusal must say why and what to run: %v", err)
+			}
+		})
+	}
+}
+
+// TestPanelShowUnprivilegedArgvIsUnchanged: an ordinary run launches exactly what it always did,
+// once, even when a console owner is readable.
+func TestPanelShowUnprivilegedArgvIsUnchanged(t *testing.T) {
+	actPanelPrivilege(t, false, 501, nil)
+	app := stageBundle(t, t.TempDir())
+	var ran [][]string
+	if _, err := panelShow(true, app, "", panelBundleInstalled, func(argv []string) error {
+		ran = append(ran, argv)
+		return nil
+	}); err != nil {
+		t.Fatalf("panelShow: %v", err)
+	}
+	if len(ran) != 1 || strings.Join(ran[0], " ") != strings.Join(panelOpenArgv(app), " ") {
+		t.Fatalf("argv = %v, want %v once", ran, panelOpenArgv(app))
+	}
+}
+
+// TestPanelSearchHomeIsTheConsoleUsersWhenPrivileged: the per-user Applications folder searched
+// is the person at the screen's, from the same console reading the launch uses; unprivileged, or
+// with no usable reading, it is this process's own home.
+func TestPanelSearchHomeIsTheConsoleUsersWhenPrivileged(t *testing.T) {
+	saved := panelLookupUser
+	panelLookupUser = func(uid string) (*user.User, error) {
+		if uid != "501" {
+			return nil, errors.New("no such user")
+		}
+		return &user.User{Uid: uid, HomeDir: "/Users/console"}, nil
+	}
+	t.Cleanup(func() { panelLookupUser = saved })
+	own, _ := os.UserHomeDir()
+	for name, c := range map[string]struct {
+		console panelConsole
+		want    string
+	}{
+		"privileged":   {panelConsole{privileged: true, uid: 501}, "/Users/console"},
+		"unprivileged": {panelConsole{uid: 501}, own},
+		"login window": {panelConsole{privileged: true}, own},
+		"unreadable":   {panelConsole{privileged: true, uid: 501, err: errors.New("x")}, own},
+		"unknown uid":  {panelConsole{privileged: true, uid: 502}, own},
+	} {
+		if got := panelSearchHome(c.console); got != c.want {
+			t.Errorf("%s: home %q, want %q", name, got, c.want)
+		}
+	}
+}
+
+// TestPanelShowPrivilegedHonoursTheEnvBundleAsTheConsoleUser: a bundle named by the environment
+// is still launched as the console user, never as root.
+func TestPanelShowPrivilegedHonoursTheEnvBundleAsTheConsoleUser(t *testing.T) {
+	app := stageBundle(t, t.TempDir())
+	var ran []string
+	if _, err := panelShowAs(panelConsole{privileged: true, uid: 501}, true, app, "", panelBundleInstalled,
+		func(argv []string) error { ran = argv; return nil }); err != nil {
+		t.Fatal(err)
+	}
+	if len(ran) < 3 || ran[0] != "/bin/launchctl" || !hasString(ran, app) {
+		t.Fatalf("argv %q: want the console-user launch of %s", ran, app)
 	}
 }

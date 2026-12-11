@@ -14,6 +14,8 @@ import (
 	"testing"
 
 	"golang.org/x/sys/windows"
+
+	"github.com/whisper-sec/whisper-cli/internal/privilege"
 )
 
 // read_windows_test.go drives the elevated closed-chain read on a real Windows host: a file in
@@ -196,9 +198,7 @@ func TestOpenReadTrustedNeverTrustsABroadProjectOwner(t *testing.T) {
 
 // The control: not elevated, OpenReadTrusted is os.Open and follows the user's own junction.
 func TestOpenReadTrustedFollowsWhenNotElevated(t *testing.T) {
-	saved := elevatedFn
-	elevatedFn = func() bool { return false }
-	t.Cleanup(func() { elevatedFn = saved })
+	privilege.SetForTest(t, privilege.None)
 	realDir := longPath(t.TempDir())
 	writeBody(t, filepath.Join(realDir, "key"), trustedBody)
 	base := longPath(t.TempDir())

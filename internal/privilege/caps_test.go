@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 viaGraph B.V. (Whisper Security)
 
-package sysexec
+package privilege
 
 import "testing"
 
@@ -29,19 +29,19 @@ CapAmb:	0000000000000000
 `
 
 func TestParseCapEff(t *testing.T) {
-	caps, ok := ParseCapEff([]byte(statusWithAmbientCaps))
+	caps, ok := parseCapEff([]byte(statusWithAmbientCaps))
 	if !ok || caps != 0x000001c0010032c4 {
 		t.Fatalf("got %#x %v", caps, ok)
 	}
 	if caps&(1<<CapDACReadSearch) == 0 || caps&fileDACMask == 0 {
 		t.Fatal("CAP_DAC_READ_SEARCH must be seen in that set")
 	}
-	caps, ok = ParseCapEff([]byte(statusPlainUser))
+	caps, ok = parseCapEff([]byte(statusPlainUser))
 	if !ok || caps != 0 || caps&fileDACMask != 0 {
 		t.Fatalf("plain user: got %#x %v", caps, ok)
 	}
 	for _, bad := range []string{"", "Name:\tx\n", "CapEff:\tzz\n", "CapEffx:\t1\n"} {
-		if _, ok := ParseCapEff([]byte(bad)); ok {
+		if _, ok := parseCapEff([]byte(bad)); ok {
 			t.Fatalf("%q must not parse", bad)
 		}
 	}

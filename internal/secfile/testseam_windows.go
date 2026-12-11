@@ -5,6 +5,8 @@
 
 package secfile
 
+import "github.com/whisper-sec/whisper-cli/internal/privilege"
+
 // Cleanuper is the part of testing.TB the test seams need, so this file does not import testing
 // into the production binary.
 type Cleanuper interface{ Cleanup(func()) }
@@ -24,9 +26,11 @@ func ActElevatedForTest(t Cleanuper) { setElevatedForTest(t, true) }
 func ActUnelevatedForTest(t Cleanuper) { setElevatedForTest(t, false) }
 
 func setElevatedForTest(t Cleanuper, on bool) {
-	saved := elevatedFn
-	elevatedFn = func() bool { return on }
-	t.Cleanup(func() { elevatedFn = saved })
+	if on {
+		privilege.SetForTest(t, privilege.WindowsElevated)
+		return
+	}
+	privilege.SetForTest(t, privilege.None)
 }
 
 // StandInProgramDataForTest makes dir stand in for %ProgramData% for the rest of the calling

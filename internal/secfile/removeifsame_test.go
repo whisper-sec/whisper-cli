@@ -8,6 +8,8 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+
+	"github.com/whisper-sec/whisper-cli/internal/privilege"
 )
 
 // removeifsame_test.go: RemoveIfSame removes the file that was read and nothing that took its
@@ -68,16 +70,14 @@ func removeIfSameCases(t *testing.T) {
 }
 
 func TestRemoveIfSameRemovesOnlyTheFileRead(t *testing.T) {
-	saved := privileged
-	privileged = func() bool { return false }
-	t.Cleanup(func() { privileged = saved })
+	privilege.SetForTest(t, privilege.None)
 	removeIfSameCases(t)
 }
 
 // An ordinary user's key may be a link they made themselves; the read follows it, and the
 // removal must still recognise the file it read and remove the link, not refuse it as replaced.
 func TestRemoveIfSameRemovesAUsersOwnLinkToTheFileRead(t *testing.T) {
-	if Elevated() {
+	if privilege.TrustedPathsForFiles() {
 		t.Skip("as root or elevated the link is refused before it is read")
 	}
 	d := t.TempDir()

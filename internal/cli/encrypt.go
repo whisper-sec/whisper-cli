@@ -37,6 +37,7 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/whisper-sec/whisper-cli/internal/client"
+	"github.com/whisper-sec/whisper-cli/internal/privilege"
 	"github.com/whisper-sec/whisper-cli/internal/secfile"
 	"github.com/whisper-sec/whisper-cli/internal/trustverify"
 )
@@ -474,7 +475,7 @@ func writeOutput(target string, data []byte) error {
 // descriptor: 0644 for a file this call made, the mode it already had for one it replaced. An
 // ordinary user keeps os.WriteFile, because writing through their own link is their business.
 func writeNamedOutput(target string, data []byte) error {
-	if !secfile.ActingAsRoot() {
+	if !privilege.FollowsNoLinks() {
 		return os.WriteFile(target, data, 0o644)
 	}
 	before, _ := os.Lstat(target)

@@ -5,7 +5,11 @@
 
 package cli
 
-import "github.com/whisper-sec/whisper-cli/internal/client"
+import (
+	"errors"
+
+	"github.com/whisper-sec/whisper-cli/internal/client"
+)
 
 // panel_show_other.go is the non-macOS side of `whisper panel show`.
 //
@@ -27,4 +31,10 @@ const panelAppSupported = false
 var openPanelApp = func(argv []string) error {
 	return &client.ProblemError{Status: 501, Detail: "the menu bar panel is a macOS app, so " +
 		"there is nothing to open on this platform"}
+}
+
+// panelConsoleUID: there is no macOS console session to read here. Unreachable in practice, like
+// openPanelApp, and a variable so the privileged decision in panel_show.go is tested on every lane.
+var panelConsoleUID = func() (int, error) {
+	return 0, errors.New("there is no macOS console on this platform")
 }

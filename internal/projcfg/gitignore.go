@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/whisper-sec/whisper-cli/internal/privilege"
 	"github.com/whisper-sec/whisper-cli/internal/secfile"
 )
 
@@ -80,7 +81,7 @@ func EnsureGitignoredEntries(p Paths, entries []string) ([]string, error) {
 // no link planted there and replaces the file by rename; the user keeps ownership of a file they
 // owned (secfile.KeepOwner).
 func readProjectFile(path string) ([]byte, error) {
-	if secfile.Elevated() {
+	if privilege.TrustedPathsForFiles() {
 		// Root on unix: the no-follow read. Elevated or LocalSystem on Windows: the closed-chain
 		// read, so a config another account wrote, or one reached through a junction, is refused
 		// rather than adopted.
@@ -94,14 +95,14 @@ func readProjectFile(path string) ([]byte, error) {
 // followed at any level, a fifo never blocks the open, and only a regular file is handed back.
 // Elevated or LocalSystem on Windows: the closed-chain open of secfile.OpenReadTrusted.
 func openProjectFile(path string) (*os.File, error) {
-	if secfile.Elevated() {
+	if privilege.TrustedPathsForFiles() {
 		return secfile.OpenReadTrusted(path, "")
 	}
 	return os.Open(path)
 }
 
 func writeProjectFile(path string, data []byte, mode os.FileMode) error {
-	if !secfile.ActingAsRoot() {
+	if !privilege.FollowsNoLinks() {
 		return os.WriteFile(path, data, mode)
 	}
 	before, _ := os.Lstat(path)

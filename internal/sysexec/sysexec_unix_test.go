@@ -15,15 +15,14 @@ import (
 	"syscall"
 	"testing"
 
+	"github.com/whisper-sec/whisper-cli/internal/privilege"
 	"github.com/whisper-sec/whisper-cli/internal/testenv"
 )
 
 // actPrivileged makes this package resolve as a privileged process for the rest of the test.
 func actPrivileged(t *testing.T) {
 	t.Helper()
-	saved := privileged
-	privileged = func() bool { return true }
-	t.Cleanup(func() { privileged = saved })
+	privilege.SetForTest(t, privilege.Root)
 }
 
 // trustDirs replaces the system directories with the test's own, and trusts files the test's
@@ -257,9 +256,7 @@ func TestPrivilegedKeepsTheCallersArgvZero(t *testing.T) {
 
 // Unprivileged, nothing changes: the inherited PATH and environment, exactly as exec.Command.
 func TestUnprivilegedIsExecCommand(t *testing.T) {
-	saved := privileged
-	privileged = func() bool { return false }
-	t.Cleanup(func() { privileged = saved })
+	privilege.SetForTest(t, privilege.None)
 	planted := t.TempDir()
 	writeTool(t, planted, "systool", "echo planted-$WHISPER_SYSEXEC_T")
 	t.Setenv("PATH", planted+string(os.PathListSeparator)+os.Getenv("PATH"))
@@ -275,7 +272,7 @@ func TestAsRootTheRealRuleHolds(t *testing.T) {
 	if os.Geteuid() != 0 {
 		t.Skip("needs root")
 	}
-	if !Privileged() {
+	if !privileged() {
 		t.Fatal("root must be privileged")
 	}
 	// Not sticky and open to everyone: the sticky /tmp above it would, by the path_trust rule,

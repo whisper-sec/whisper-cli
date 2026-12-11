@@ -15,8 +15,8 @@ import (
 	"time"
 
 	"github.com/whisper-sec/whisper-cli/internal/client"
+	"github.com/whisper-sec/whisper-cli/internal/privilege"
 	"github.com/whisper-sec/whisper-cli/internal/projcfg"
-	"github.com/whisper-sec/whisper-cli/internal/secfile"
 )
 
 // ensure.go is the IDEMPOTENT, detached-daemon backbone behind `whisper connect --ensure`
@@ -242,19 +242,50 @@ var spawnConnectDaemon = func(p projcfg.Paths) error {
 		return &client.ProblemError{Status: 500,
 			Detail: "couldn't start the Whisper connection daemon - please try again"}
 	}
-	// Record the PID so `whisper status` / a teardown can find the daemon. Best-effort: a
-	// failure to write the pidfile must not fail the ensure (the daemon is already running).
+	// Record the PID so `whisper status` / a teardown can find the daemon. A failure to write
+	// the pidfile must not fail the ensure (the daemon is already running), and must not pass in
+	// silence either: the refusal is kept for the verdict, which says it (ensurePIDFileNote).
 	pid := 0
 	if cmd.Process != nil {
 		pid = cmd.Process.Pid
 	}
-	_ = writePIDFile(p.PIDFile, pid)
+	spawnPIDFileRefused = ""
+	if err := writePIDFile(p.PIDFile, pid); err != nil {
+		spawnPIDFileRefused = pidfileRefusal(p.PIDFile, err)
+	}
 	// We deliberately do NOT Wait() the child - it is a detached daemon that must outlive us.
 	// Releasing it avoids leaving a zombie if the parent lingers.
 	if cmd.Process != nil {
 		_ = cmd.Process.Release()
 	}
 	return nil
+}
+
+// spawnPIDFileRefused is the pidfile refusal of this process's own spawn, "" when the write went
+// through or nothing was spawned. One ensure runs per process, so one value is the whole story.
+var spawnPIDFileRefused string
+
+// ensurePIDFileNote is the pidfile refusal an --ensure verdict carries for the project's session
+// on port: the daemon's own, from its record, which is the authoritative write, else the spawn's.
+// "" when the pidfile was written.
+//
+// Only a record whose holder is alive counts, so a crashed daemon's leftover cannot put its old
+// refusal on a healthy connection, and only one serving this project's agent, so another
+// project's daemon on the same port cannot put its pidfile path in this project's verdict. The
+// daemon marks its record a moment after it is verified, so the first ensure after a spawn may
+// read the spawn's refusal instead; the two name the same path for the same reason.
+func ensurePIDFileNote(port int, agent string) string {
+	agent = strings.TrimSpace(agent)
+	for _, rec := range readSessionRecords() {
+		if rec.Port != port || rec.PIDFileRefused == "" || !pidAlive(rec.PID) {
+			continue
+		}
+		if looksLikeV6(agent) && !sameAddr(rec.Addr, agent) {
+			continue
+		}
+		return rec.PIDFileRefused
+	}
+	return spawnPIDFileRefused
 }
 
 // daemonEnv forwards the parent environment to the daemon, injecting the raw --key value as
@@ -316,8 +347,8 @@ func discoverProjectConfig() (string, projcfg.Config, error) {
 		return "", projcfg.Config{}, &client.ProblemError{Status: 500, Detail: "couldn't determine the working directory"}
 	}
 	dir := cwd
-	// Root on unix, elevated or LocalSystem on Windows (secfile.Elevated is both).
-	asRoot := secfile.Elevated()
+	// Root on unix, elevated or LocalSystem on Windows (privilege.TrustedPathsForFiles is both).
+	asRoot := privilege.TrustedPathsForFiles()
 	for {
 		if asRoot && !projcfg.RootMayTrustDir(dir) {
 			// Acting as root, a config is adopted only from a directory that just root or the

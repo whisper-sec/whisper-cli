@@ -14,6 +14,8 @@ import (
 	"testing"
 
 	"golang.org/x/sys/windows"
+
+	"github.com/whisper-sec/whisper-cli/internal/privilege"
 )
 
 // machine_windows_test.go drives the elevated-writer guard on a real Windows host: the open
@@ -24,9 +26,7 @@ const keepBody = "must never change\n"
 
 func actElevated(t *testing.T) {
 	t.Helper()
-	saved := elevatedFn
-	elevatedFn = func() bool { return true }
-	t.Cleanup(func() { elevatedFn = saved })
+	privilege.SetForTest(t, privilege.WindowsElevated)
 }
 
 func standInProgramData(t *testing.T) string {
@@ -164,9 +164,7 @@ func TestOpenNoReparseRefusesAJunctionedParentAndGrandparent(t *testing.T) {
 
 // The control: not elevated, OpenNoReparse is os.OpenFile and follows the user's own link.
 func TestOpenNoReparseFollowsWhenNotElevated(t *testing.T) {
-	saved := elevatedFn
-	elevatedFn = func() bool { return false }
-	t.Cleanup(func() { elevatedFn = saved })
+	privilege.SetForTest(t, privilege.None)
 	target := keepFile(t)
 	p := filepath.Join(longPath(t.TempDir()), "spool.ndjson")
 	symlinkOrSkip(t, target, p)

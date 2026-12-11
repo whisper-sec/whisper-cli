@@ -23,7 +23,7 @@ import (
 	xssh "golang.org/x/crypto/ssh"
 
 	"github.com/whisper-sec/whisper-cli/internal/client"
-	"github.com/whisper-sec/whisper-cli/internal/secfile"
+	"github.com/whisper-sec/whisper-cli/internal/privilege"
 	"github.com/whisper-sec/whisper-cli/internal/sysexec"
 	"github.com/whisper-sec/whisper-cli/internal/trustverify"
 	"github.com/whisper-sec/whisper-cli/internal/whale"
@@ -513,7 +513,7 @@ var knownHostsPinRootParent = "/tmp"
 // puts the file in a fresh directory of its own, made by os.MkdirTemp (0700, an unpredictable
 // name), where the pin ssh reads is the pin this process wrote.
 func createKnownHostsPin() (*os.File, error) {
-	if !secfile.ActingAsRoot() {
+	if !privilege.FollowsNoLinks() {
 		return os.CreateTemp("", knownHostsPinDirPrefix+"*")
 	}
 	dir, err := os.MkdirTemp(knownHostsPinRootParent, knownHostsPinDirPrefix)

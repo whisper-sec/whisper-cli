@@ -319,16 +319,32 @@ func runEnsure(configFile string, portOverride int) error {
 		// Said here, before a daemon is spawned to say it where nobody reads it.
 		return errNoProjectAgent
 	}
+	spawnPIDFileRefused = "" // this run's spawn, if any, says its own
 	_, alreadyLive, derr := ensureDaemon(p, cfg)
+	// A pidfile that was refused is part of the verdict, success or not: the refusal itself is
+	// unchanged, and the one line saying so travels with the answer instead of beside it.
+	note := ensurePIDFileNote(cfg.Port, cfg.Agent)
 	if derr != nil {
-		return derr
-	}
-	if !g.quiet {
-		if alreadyLive {
-			fmt.Fprintf(os.Stderr, "whisper: connection already live on 127.0.0.1:%d\n", cfg.Port)
-		} else {
-			fmt.Fprintf(os.Stderr, "whisper: connection up on 127.0.0.1:%d\n", cfg.Port)
+		if note == "" {
+			return derr
 		}
+		var pe *client.ProblemError
+		if errors.As(derr, &pe) {
+			folded := *pe
+			folded.Detail = pe.Detail + "; " + note
+			return &folded
+		}
+		return fmt.Errorf("%w; %s", derr, note)
+	}
+	if !g.quiet || note != "" {
+		verdict := fmt.Sprintf("whisper: connection up on 127.0.0.1:%d", cfg.Port)
+		if alreadyLive {
+			verdict = fmt.Sprintf("whisper: connection already live on 127.0.0.1:%d", cfg.Port)
+		}
+		if note != "" {
+			verdict += "; " + note
+		}
+		fmt.Fprintln(os.Stderr, verdict)
 	}
 	return nil
 }

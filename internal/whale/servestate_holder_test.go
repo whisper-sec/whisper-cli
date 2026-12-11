@@ -13,6 +13,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/whisper-sec/whisper-cli/internal/privilege"
 )
 
 // servestate_holder_test.go pins that `funnel off` signals only the process that wrote the serve
@@ -75,9 +77,11 @@ func recordFor(t *testing.T, pid int) ServeState {
 
 func elevatedForTest(t *testing.T, v bool) {
 	t.Helper()
-	saved := elevatedFn
-	elevatedFn = func() bool { return v }
-	t.Cleanup(func() { elevatedFn = saved })
+	if v {
+		privilege.SetForTest(t, privilege.Root)
+	} else {
+		privilege.SetForTest(t, privilege.None)
+	}
 }
 
 func TestTheHolderRecordsWhoItIs(t *testing.T) {

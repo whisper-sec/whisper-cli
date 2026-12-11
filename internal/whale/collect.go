@@ -14,6 +14,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/whisper-sec/whisper-cli/internal/privilege"
 	"github.com/whisper-sec/whisper-cli/internal/secfile"
 	"github.com/whisper-sec/whisper-cli/internal/sysexec"
 )
@@ -136,7 +137,7 @@ func SaveCollected(path string, c *Collected) error {
 		return fmt.Errorf("serialising the collected state: %w", err)
 	}
 	b = append(b, '\n')
-	if secfile.ActingAsRoot() {
+	if privilege.FollowsNoLinks() {
 		// As SavePlan: a sudo run follows no link planted at the name or above it.
 		return secfile.WriteFileAtomicMode(path, b, 0o600)
 	}

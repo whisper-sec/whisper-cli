@@ -14,6 +14,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/whisper-sec/whisper-cli/internal/privilege"
 	"github.com/whisper-sec/whisper-cli/internal/secfile"
 )
 
@@ -337,7 +338,7 @@ func SavePlan(path string, p *Plan) error {
 		return fmt.Errorf("serialising the plan: %w", err)
 	}
 	b = append(b, '\n')
-	if secfile.ActingAsRoot() {
+	if privilege.FollowsNoLinks() {
 		// Nothing here needs root, but a sudo run in a directory another user controls must not
 		// follow a link they planted at the plan's name or above it: secfile walks without
 		// following one, creates the temp file and renames it through the verified directory.
@@ -421,7 +422,7 @@ func sortedKeys[V any](m map[string]V) []string {
 // another user controls) it follows no link at any level and never blocks on a fifo at the name;
 // an ordinary user keeps os.ReadFile.
 func readOperatorFile(path string) ([]byte, error) {
-	if secfile.ActingAsRoot() {
+	if privilege.FollowsNoLinks() {
 		return secfile.ReadFile(path)
 	}
 	return os.ReadFile(path)

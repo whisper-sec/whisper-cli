@@ -14,9 +14,9 @@ import (
 
 	"golang.zx2c4.com/wireguard/conn"
 	"golang.zx2c4.com/wireguard/device"
-	"golang.zx2c4.com/wireguard/tun/netstack"
 
 	"github.com/whisper-sec/whisper-cli/internal/egress"
+	"github.com/whisper-sec/whisper-cli/internal/netstack"
 )
 
 // defaultMTU is the IPv6 minimum link MTU. Using it for the netstack interface is the

@@ -128,6 +128,9 @@ func newStatusCmd() *cobra.Command {
 			}
 			for _, s := range live {
 				rows = append(rows, []string{"connection", connectionCell(s)})
+				if s.PIDFileRefused != "" {
+					rows = append(rows, []string{"pidfile", s.PIDFileRefused})
+				}
 			}
 			if hostSensorStatus != nil {
 				rows = append(rows, []string{"sensor", sensorRow})
@@ -190,6 +193,8 @@ type statusSession struct {
 	Accept      []acceptRecord `json:"accept,omitempty"`
 	AcceptScope string         `json:"accept_scope,omitempty"`
 	AcceptFrom  []string       `json:"accept_from,omitempty"`
+	// PIDFileRefused is why the holder wrote no pidfile, in its own line, "" when it wrote one.
+	PIDFileRefused string `json:"pidfile_refused,omitempty"`
 }
 
 // sessionUp reports whether a live session is carrying traffic as far as anyone can tell. A
@@ -309,6 +314,7 @@ func liveStatusSessions() []statusSession {
 			Accept:         rec.Accept,
 			AcceptScope:    rec.AcceptScope,
 			AcceptFrom:     rec.AcceptFrom,
+			PIDFileRefused: rec.PIDFileRefused,
 		})
 	}
 	return out

@@ -9,14 +9,16 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+
+	"github.com/whisper-sec/whisper-cli/internal/privilege"
 )
 
 // A service that is not root but holds CAP_DAC_READ_SEARCH (the sensor unit's ambient set under an
 // operator's User= drop-in) reads past file permissions, so it must take the no-follow walk too: a
 // link a user left in a directory it reads is refused, not followed.
 func TestACapableNonRootServiceNeverReadsThroughALink(t *testing.T) {
-	savedCaps, savedTrust := bypassesFileDAC, trustedDir
-	t.Cleanup(func() { bypassesFileDAC, trustedDir = savedCaps, savedTrust })
+	savedTrust := trustedDir
+	t.Cleanup(func() { trustedDir = savedTrust })
 	trustMine(t)
 	target, _ := canary(t)
 	link := filepath.Join(userDir(t), "rules.yml")
@@ -24,8 +26,8 @@ func TestACapableNonRootServiceNeverReadsThroughALink(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	bypassesFileDAC = func() bool { return true }
-	if !privileged() || !ActingAsRoot() {
+	privilege.SetForTest(t, privilege.FileCaps)
+	if !privileged() || !privilege.FollowsNoLinks() {
 		t.Fatal("a process holding a file-DAC capability must count as privileged")
 	}
 	if _, err := ReadFile(link); err == nil {
@@ -37,7 +39,7 @@ func TestACapableNonRootServiceNeverReadsThroughALink(t *testing.T) {
 	if os.Geteuid() == 0 {
 		return // the control below is the plain-user half, which root never takes
 	}
-	bypassesFileDAC = func() bool { return false }
+	privilege.SetForTest(t, privilege.None)
 	if privileged() {
 		t.Fatal("a plain user without capabilities is not privileged")
 	}

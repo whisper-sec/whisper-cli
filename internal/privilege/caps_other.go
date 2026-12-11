@@ -3,7 +3,7 @@
 
 //go:build !linux
 
-package sysexec
+package privilege
 
 // effectiveCaps: only Linux has per-process capabilities that pass through exec; elsewhere the
 // effective user id alone says whether a process is privileged.

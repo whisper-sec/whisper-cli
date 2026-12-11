@@ -309,7 +309,7 @@ func TestNameOperationsForAnOrdinaryUser(t *testing.T) {
 	if os.Geteuid() == 0 {
 		t.Skip("running as root: the root path is what runs, and the tests above cover it")
 	}
-	if ActingAsRoot() {
+	if privileged() {
 		t.Fatal("not root, so not walking")
 	}
 	dir := t.TempDir()

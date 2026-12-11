@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/whisper-sec/whisper-cli/internal/privilege"
 	"github.com/whisper-sec/whisper-cli/internal/secfile"
 )
 
@@ -195,7 +196,7 @@ func StopServeState(dir string) (stopped ServeState, wasRunning bool, err error)
 	if !st.Live() {
 		return st, false, ClearServeState(dir)
 	}
-	stale, herr := holderCheck(st, recordOwner(fi), elevatedFn(), recordIsCallers(fi))
+	stale, herr := holderCheck(st, recordOwner(fi), privilege.TrustedPathsForFiles(), recordIsCallers(fi))
 	if herr != nil {
 		return st, true, herr
 	}

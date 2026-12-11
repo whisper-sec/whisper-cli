@@ -14,6 +14,8 @@ import (
 	"testing"
 
 	"golang.org/x/sys/unix"
+
+	"github.com/whisper-sec/whisper-cli/internal/privilege"
 )
 
 // An operator who names /proc/self/fd/N (what /dev/stdout resolves to) as an output still gets
@@ -67,11 +69,11 @@ func TestKernelTrustIsProcfsOnly(t *testing.T) {
 	}
 	proc, pst := open("/proc")
 	asRoot(t)
-	privileged = func() bool { return false }
+	privilege.SetForTest(t, privilege.None)
 	if kernelTrusted(proc, pst) {
 		t.Fatal("trusted with no root walk to trust it for")
 	}
-	privileged = func() bool { return true }
+	privilege.SetForTest(t, privilege.Root)
 	if !kernelTrusted(proc, pst) {
 		t.Fatalf("/proc (uid %d, mode %04o) must be trusted", pst.Uid, uint32(pst.Mode)&0o7777)
 	}

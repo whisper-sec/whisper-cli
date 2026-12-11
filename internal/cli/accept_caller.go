@@ -17,6 +17,7 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/whisper-sec/whisper-cli/internal/client"
+	"github.com/whisper-sec/whisper-cli/internal/privilege"
 	"github.com/whisper-sec/whisper-cli/internal/secfile"
 	"github.com/whisper-sec/whisper-cli/internal/wgtun"
 )
@@ -136,7 +137,7 @@ func recordAcceptCaller(rule wgtun.AcceptRule, caller netip.Addr, local net.Addr
 // swapped for a link after the record was written cannot steer the unlink to a file of the same
 // name somewhere else. An ordinary user keeps the plain calls: their own link is theirs to follow.
 func removeOwnAcceptCaller(dir, path string, rec acceptCallerRecord) {
-	if !secfile.ActingAsRoot() {
+	if !privilege.FollowsNoLinks() {
 		if cur, ok := readAcceptCaller(dir, path); ok && cur.PID == rec.PID && cur.Since.Equal(rec.Since) {
 			_ = os.Remove(path)
 		}

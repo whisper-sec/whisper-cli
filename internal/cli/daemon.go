@@ -6,6 +6,7 @@ package cli
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
 	"os"
@@ -18,6 +19,7 @@ import (
 
 	"github.com/whisper-sec/whisper-cli/internal/client"
 	"github.com/whisper-sec/whisper-cli/internal/idkey"
+	"github.com/whisper-sec/whisper-cli/internal/privilege"
 	"github.com/whisper-sec/whisper-cli/internal/projcfg"
 	"github.com/whisper-sec/whisper-cli/internal/secfile"
 	"github.com/whisper-sec/whisper-cli/internal/wgtun"
@@ -236,8 +238,16 @@ var runConnectDaemon = func(p projcfg.Paths, cfg projcfg.Config, supervised bool
 	}
 
 	// Refresh the pidfile with OUR pid (the spawn wrote the parent-observed child pid; this is
-	// the authoritative one and lets `whisper status` / teardown find the live daemon).
-	_ = writePIDFile(p.PIDFile, os.Getpid())
+	// the authoritative one and lets `whisper status` / teardown find the live daemon). A refused
+	// write stays refused, and is said: on stderr, which a service manager keeps, and in the
+	// session record, so `whisper status` names it from any shell.
+	if err := writePIDFile(p.PIDFile, os.Getpid()); err != nil {
+		note := pidfileRefusal(p.PIDFile, err)
+		daemonLogf("whisper: %s", note)
+		// On the session, not in a record update: the hold writes the record from the session,
+		// and a renewal writes a fresh one, so this is the one place it survives both.
+		sess.pidfileRefused = note
+	}
 
 	holdDaemonUntilSignal(p, sess)
 	return nil
@@ -311,7 +321,7 @@ func removeOwnPIDFile(path string) {
 		return
 	}
 	if pid, perr := strconv.Atoi(strings.TrimSpace(string(b))); perr == nil && pid == os.Getpid() {
-		if secfile.Elevated() {
+		if privilege.TrustedPathsForFiles() {
 			_ = secfile.Remove(path)
 			return
 		}
@@ -328,7 +338,7 @@ func removeOwnPIDFile(path string) {
 // an ordinary user the plain calls stay, because writing through the user's own link is harmless.
 func writePIDFile(path string, pid int) error {
 	data := []byte(strconv.Itoa(pid) + "\n")
-	if secfile.Elevated() {
+	if privilege.TrustedPathsForFiles() {
 		if err := secfile.MkdirAllFor(path); err != nil {
 			return err
 		}
@@ -340,11 +350,26 @@ func writePIDFile(path string, pid int) error {
 	return os.WriteFile(path, data, 0o600)
 }
 
+// pidfileRefusal is the one line that says a pidfile was not written: the path, then the reason
+// in the words of whatever refused it. The reason is the error's own text with its path taken off
+// when that is the path already named, so the line reads "<path>: <reason>" once, not twice.
+func pidfileRefusal(path string, err error) string {
+	reason := err.Error()
+	var pe *os.PathError
+	if errors.As(err, &pe) {
+		reason = pe.Err.Error()
+		if pe.Path != path {
+			reason = pe.Path + ": " + reason
+		}
+	}
+	return "not writing the pidfile: " + path + ": " + reason
+}
+
 // removeRootSafe is os.Remove that, running as root, reaches the name without following a link a
 // user could have planted above it, so a directory swapped for a link cannot send the unlink to a
 // file of the same name elsewhere. An ordinary user, and Windows, keep the plain call.
 func removeRootSafe(path string) error {
-	if secfile.ActingAsRoot() {
+	if privilege.FollowsNoLinks() {
 		return secfile.Remove(path)
 	}
 	return os.Remove(path)

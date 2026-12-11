@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 viaGraph B.V. (Whisper Security)
 
-package sysexec
+package privilege
 
 import (
 	"bufio"
@@ -21,17 +21,9 @@ const (
 // fileDACMask is the three capabilities above as a set.
 const fileDACMask = uint64(1)<<CapDACOverride | uint64(1)<<CapDACReadSearch | uint64(1)<<CapFowner
 
-// BypassesFileDAC reports whether this process holds, in its effective set, a capability that
-// overrides file permissions (CAP_DAC_OVERRIDE, CAP_DAC_READ_SEARCH or CAP_FOWNER). Always false
-// off Linux, and false where the set cannot be read.
-func BypassesFileDAC() bool {
-	caps, _ := effectiveCaps()
-	return caps&fileDACMask != 0
-}
-
-// ParseCapEff reads the CapEff line of a /proc/<pid>/status file: the effective capability set,
+// parseCapEff reads the CapEff line of a /proc/<pid>/status file: the effective capability set,
 // as the kernel prints it, in hex. ok is false when the line is missing or does not parse.
-func ParseCapEff(status []byte) (caps uint64, ok bool) {
+func parseCapEff(status []byte) (caps uint64, ok bool) {
 	sc := bufio.NewScanner(bytes.NewReader(status))
 	for sc.Scan() {
 		key, val, found := strings.Cut(sc.Text(), ":")

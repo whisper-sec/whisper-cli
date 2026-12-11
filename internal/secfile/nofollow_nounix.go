@@ -8,6 +8,8 @@ package secfile
 import (
 	"errors"
 	"os"
+
+	"github.com/whisper-sec/whisper-cli/internal/privilege"
 )
 
 // nofollow_nounix.go is the side of nofollow_unix.go for every platform without unix permissions:
@@ -25,7 +27,7 @@ import (
 // FILE_FLAG_OPEN_REPARSE_POINT, reading the handle's final path back, and owning and locking the
 // directories it writes in under %ProgramData%), in machine_windows.go.
 
-var privileged = func() bool { return false }
+func privileged() bool { return privilege.FollowsNoLinks() }
 
 var errNoFollowUnreachable = errors.New("secfile: the no-follow path is unix only")
 

@@ -12,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/whisper-sec/whisper-cli/internal/privilege"
 	"github.com/whisper-sec/whisper-cli/internal/secfile"
 )
 
@@ -57,7 +58,7 @@ func BoundFileUnreadable(path string) bool {
 	if _, err := os.Stat(path); err != nil {
 		return false // absent, or unstattable: not the case this names
 	}
-	if secfile.ActingAsRoot() {
+	if privilege.FollowsNoLinks() {
 		// Root can read any file, so the only shut door is one secfile refuses: a link, a
 		// fifo (which a plain open would block on) or a second name.
 		_, err := secfile.ReadFile(path)

@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 
+	"github.com/whisper-sec/whisper-cli/internal/privilege"
 	"github.com/whisper-sec/whisper-cli/internal/secfile"
 )
 
@@ -116,7 +117,7 @@ func proxyEnvContent(port int) []byte {
 // os.Rename, so a crash mid-write can never leave a truncated/empty file and the rename replaces
 // the target name atomically (on the same volume). The temp file carries the final perms.
 func writeFileAtomic(path string, data []byte, perm os.FileMode) error {
-	if secfile.ActingAsRoot() {
+	if privilege.FollowsNoLinks() {
 		// The Lstat checks every caller makes first are the clear error, not the guard: run as
 		// root, .whisper (or a leaf) may become a link after them, and a path based temp file
 		// and rename would follow it. secfile walks fd-relative without following a
@@ -173,7 +174,7 @@ func refuseSymlink(path string) error {
 // secfile, which creates each missing component without following a link a user could have
 // planted above it; for the user themselves it is the plain call.
 func mkdirProject(dir string, perm os.FileMode) error {
-	if secfile.ActingAsRoot() {
+	if privilege.FollowsNoLinks() {
 		return secfile.MkdirAll(dir)
 	}
 	return os.MkdirAll(dir, perm)

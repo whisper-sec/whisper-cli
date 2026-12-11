@@ -829,10 +829,12 @@ func (t *Tunnel) kickEvery() time.Duration {
 	return max(tick, orDur(t.directDead, directDeadAfter)/2-tick)
 }
 
-// kickKeepalive sends one keepalive to a routed peer now: the keepalive turned off and on again, which is
-// what makes wireguard-go send one at once (punchDoc does the same). Under the peer-write lock and only
-// while the entry is still the tracked one and still promoted, so it cannot land on a peer a demotion has
-// just silenced. It changes nothing else.
+// kickKeepalive sends one keepalive to a routed peer now: the device's own SendKeepalive, which is what
+// wireguard-go itself calls when the persistent keepalive fires or is turned on. Turning it on also starts the
+// peer first, which a promoted peer never needs, and every removal in this package holds the same lock. Under
+// the peer-write lock and only while the entry is still the tracked one and still promoted, so it cannot land
+// on a peer a demotion has just silenced. It writes nothing to the peer's configuration: the keepalive
+// interval, and so the device's own timer, is left exactly as it was, and a kick is one packet and nothing else.
 func (t *Tunnel) kickKeepalive(p Peer, decided *directPeer) {
 	t.peerWrite.Lock()
 	defer t.peerWrite.Unlock()
@@ -843,8 +845,13 @@ func (t *Tunnel) kickKeepalive(p Peer, decided *directPeer) {
 	if !ok {
 		return
 	}
-	_ = t.dev.IpcSet("public_key=" + p.PublicKeyHex + "\nupdate_only=true\npersistent_keepalive_interval=0\n" +
-		fmt.Sprintf("persistent_keepalive_interval=%d\n", t.directKeepaliveSecs()))
+	var key device.NoisePublicKey
+	if key.FromHex(p.PublicKeyHex) != nil {
+		return
+	}
+	if peer := t.dev.LookupPeer(key); peer != nil {
+		peer.SendKeepalive()
+	}
 }
 
 // quietHold is how long an end that withdrew a direct path stays silent towards the peer. The far

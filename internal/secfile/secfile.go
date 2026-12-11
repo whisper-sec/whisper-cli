@@ -61,20 +61,11 @@
 // package set out to do; the thing to do meanwhile is to say what the window is
 // rather than to imply there is none.
 //
-// Four predicates of privilege, which differ on purpose. The package-private privileged is
-// whether this package walks paths without following a link: root on unix, or on Linux a process
-// holding a capability that overrides file permissions (CAP_DAC_OVERRIDE, CAP_DAC_READ_SEARCH,
-// CAP_FOWNER), the reach that makes a user's symlink dangerous; it is always false on Windows.
-// ActingAsRoot is that same predicate, exported for a caller that keeps a plain os call for an
-// ordinary user and must know when not to. Elevated is the cross-platform question "does this
-// process write and read with more than its user's reach": privileged on unix, an elevated token
-// or LocalSystem on Windows, and it is what selects the trusted paths (ReadFileTrusted,
-// MkdirAllFor, the machine-file guard). sysexec.Privileged answers a different question, whether
-// a tool must come from the trusted PATH, and is broader on Linux: root or ANY effective
-// capability, because an exec hands capabilities on, so a process holding only CAP_NET_ADMIN is
-// privileged to sysexec and not to this package; it is false on Windows, where sysexec does not
-// apply. The two are meant to become one; until then a caller picks the one whose question it
-// is asking.
+// How much this process reaches is package privilege's answer, not this package's. The walk that
+// never follows a link runs when privilege.FollowsNoLinks holds (root, or a Linux process holding a
+// capability that overrides file permissions); the trusted forms (ReadFileTrusted, MkdirAllFor,
+// the machine-file guard) run when privilege.TrustedPathsForFiles holds, which on Windows is an
+// elevated token or LocalSystem.
 package secfile
 
 import (
@@ -353,12 +344,6 @@ func WriteFileAtomicMode(path string, data []byte, mode os.FileMode) error {
 	ReownForSudo(path)
 	return nil
 }
-
-// ActingAsRoot reports whether this package is walking paths without following user links,
-// that is, whether the process is root on unix or holds a capability that overrides file
-// permissions on Linux. A caller that keeps a plain os call for an
-// ordinary user (writing through the user's own link is harmless) asks this to know when not to.
-func ActingAsRoot() bool { return privileged() }
 
 // ReadFile is os.ReadFile that, running as root, never follows a symlink a user could have
 // planted and refuses a second name for a file, so a root process cannot be made to read a

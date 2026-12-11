@@ -21,7 +21,8 @@ import (
 	"golang.zx2c4.com/wireguard/conn"
 	"golang.zx2c4.com/wireguard/device"
 	"golang.zx2c4.com/wireguard/tun"
-	"golang.zx2c4.com/wireguard/tun/netstack"
+
+	"github.com/whisper-sec/whisper-cli/internal/netstack"
 )
 
 // direct_oneway_test.go is a direct path that dies in ONE direction, on real devices.
@@ -1396,7 +1397,7 @@ func TestOneWay_AShortLivedPathWaitsForItsWindowItDoesNotGiveUp(t *testing.T) {
 // TestOneWay_AnEndWhoseKeepaliveNeverFiresIsStillHeard: WireGuard re-arms a peer's persistent keepalive on
 // every packet it receives, so an end whose timer keeps losing the race to the far end's keepalives sends
 // nothing on an idle path, and the far end, which keeps the path on what it hears, withdraws a path that
-// works. Here b's keepalive is switched off over and over, which is that end as the far end sees it, and the
+// works. Here b's keepalive for a is switched off, which is that end as the far end sees it, and the
 // pair is left idle for three dead-path windows: b must still be heard (keepHeard), neither end may withdraw,
 // and every kick b's monitor makes must come on the pass its rule names, with a send on the wire for each.
 // Once with the fast test tick, and once at production's ratio, where the tick is a keepalive interval and a
@@ -1440,20 +1441,16 @@ func TestOneWay_AnEndWhoseKeepaliveNeverFiresIsStillHeard(t *testing.T) {
 				trMu.Unlock()
 			}
 			p.b.tun.mu.Unlock()
-			stop := make(chan struct{})
-			done := make(chan struct{})
-			go func() {
-				defer close(done)
-				for {
-					_ = p.b.tun.dev.IpcSet("public_key=" + p.a.pubHex + "\nupdate_only=true\npersistent_keepalive_interval=0\n")
-					select {
-					case <-stop:
-						return
-					case <-time.After(300 * time.Millisecond):
-					}
-				}
-			}()
-			defer func() { close(stop); <-done }()
+			// b's own timer is switched off once, here, and nothing may switch it on again: a kick is the device's
+			// SendKeepalive and writes no configuration, and the path stays promoted, so no arm or demotion writes
+			// the peer either. With the interval at zero wireguard-go's persistent-keepalive timer cannot send,
+			// whenever it expires, so on the idle path b's transport sends to a are its monitor's kicks and what
+			// wireguard-go sends on its own (a rekey's confirmation, a passive keepalive after data), none of them the
+			// persistent timer. This used to be re-written every 300 ms, after a kick had switched the timer
+			// back on; a starved writer let it fire, and the gap control below read a send 1.26 s after another.
+			if err := p.b.tun.dev.IpcSet("public_key=" + p.a.pubHex + "\nupdate_only=true\npersistent_keepalive_interval=0\n"); err != nil {
+				t.Fatalf("switch b's keepalive for a off: %v", err)
+			}
 			began := time.Now()
 			until := began.Add(3 * o.DirectDeadAfter)
 			// The path is held for three windows AND until the records hold the evidence the judgments below
@@ -1462,6 +1459,14 @@ func TestOneWay_AnEndWhoseKeepaliveNeverFiresIsStillHeard(t *testing.T) {
 			// The liveness bound only stops a monitor that never kicks from hanging the test.
 			giveUp := began.Add(12 * o.DirectDeadAfter)
 			for time.Now().Before(until) || !p.keepaliveEvidence(t, &trMu, &trace, began) {
+				// The control, read from b's device on every poll: its keepalive for a is still off, so its own timer
+				// cannot have sent anything and this is an end whose timer never fires.
+				if present, ka, _ := peerSection(t, p.b.tun, p.a.pubHex); !present {
+					t.Fatalf("%v in, b's device no longer holds a peer for a: %s", time.Since(began).Round(time.Millisecond), p.describe(t))
+				} else if ka != "0" {
+					t.Fatalf("%v in, b's keepalive for a reads %q, so something switched its own timer back on and this no longer tests an end whose timer never fires",
+						time.Since(began).Round(time.Millisecond), ka)
+				}
 				if !p.directEverywhere(t) {
 					t.Fatalf("%v in, a path whose one end is never sent a keepalive by its own timer was withdrawn: %s",
 						time.Since(began).Round(time.Millisecond), p.describe(t))
@@ -1471,6 +1476,18 @@ func TestOneWay_AnEndWhoseKeepaliveNeverFiresIsStillHeard(t *testing.T) {
 				}
 				time.Sleep(100 * time.Millisecond)
 			}
+			// b's kicks stop here: every kick takes the peer-write lock before it sends, so with it held nothing new is
+			// queued and the wait below sees only the backlog. A pass that traced its kick and is now blocked on the lock
+			// owes exactly one packet, the one the judgment allows. Released once the count is read, and on any failure.
+			p.b.tun.peerWrite.Lock()
+			held := true
+			release := func() {
+				if held {
+					held = false
+					p.b.tun.peerWrite.Unlock()
+				}
+			}
+			defer release()
 			p.b.tun.mu.Lock()
 			every := p.b.tun.kickEvery()
 			p.b.tun.keepHeardTrace = nil
@@ -1489,12 +1506,39 @@ func TestOneWay_AnEndWhoseKeepaliveNeverFiresIsStillHeard(t *testing.T) {
 					}
 				}
 			}
+			// A kick's packet leaves through wireguard-go's encryption and send routines, which run on their own and on a
+			// starved box can hold several queued kicks' packets at once (seen: seven kicks, five on the wire when read).
+			// So the count is read once that backlog has drained: when b has sent a packet for every traced kick but the
+			// one a blocked pass may owe (a rekey's confirmation counts too, at most one per rekey), or when nothing more
+			// has left for a in exchangeQuiet. No new kick can add to it while the lock above is held. The judgment below
+			// is unchanged.
+			// One rule decides which of b's packets count, for the wait and for the judgment alike, so the wait ends
+			// exactly when the judgment could pass.
+			counts := func(k sentKind) bool {
+				return k.typ == 4 && !k.at.Before(began.Add(time.Second)) && !firstKick.IsZero() && !k.at.Before(firstKick)
+			}
+			sentSince := func() int {
+				n := 0
+				p.b.nat.mu.Lock()
+				defer p.b.nat.mu.Unlock()
+				for _, k := range p.b.nat.kinds[p.a.endpoint(t)] {
+					if counts(k) {
+						n++
+					}
+				}
+				return n
+			}
+			for seen, at := sentSince(), time.Now(); seen < kicks-1 && time.Since(at) < exchangeQuiet; time.Sleep(100 * time.Millisecond) {
+				if n := sentSince(); n != seen {
+					seen, at = n, time.Now()
+				}
+			}
 			p.b.nat.mu.Lock()
 			for _, k := range p.b.nat.kinds[p.a.endpoint(t)] {
 				if k.typ != 4 || k.at.Before(began.Add(time.Second)) {
 					continue
 				}
-				if !firstKick.IsZero() && !k.at.Before(firstKick) {
+				if counts(k) {
 					sentAfter++
 				}
 				if !last.IsZero() {
@@ -1503,6 +1547,7 @@ func TestOneWay_AnEndWhoseKeepaliveNeverFiresIsStillHeard(t *testing.T) {
 				last = k.at
 			}
 			p.b.nat.mu.Unlock()
+			release()
 			if len(gaps) < 3 || kicks < 3 {
 				t.Fatalf("b sent a %d times and kicked %d times in %v, so a stayed promoted on something else",
 					len(gaps)+1, kicks, time.Since(began).Round(time.Millisecond))
@@ -1523,11 +1568,11 @@ func TestOneWay_AnEndWhoseKeepaliveNeverFiresIsStillHeard(t *testing.T) {
 				t.Fatalf("b's monitor kicked %d times and only %d transport packets left for a from the first kick on",
 					kicks, sentAfter)
 			}
-			// The control, from the send record rather than a racing read: with the fast tick, kickEvery is
-			// well over b's own keepalive interval, so sends never closer than about kickEvery mean b's own
-			// timer never fired in the whole window. At production's ratio the two intervals are the same.
-			if o.HealthInterval < o.DirectKeepalive && lo < every-time.Second/2 {
-				t.Fatalf("b sent twice %v apart, so its own keepalive fired and this did not test an end whose timer never does", lo)
+			// The control is the device read in the hold loop above, made on every poll, once more here at the end.
+			// The gaps between b's sends used to stand in for it, and they measure the scheduler as well: a kick a
+			// pass late and a rekey's confirmation can both put two sends closer than kickEvery with b's timer off.
+			if _, ka, _ := peerSection(t, p.b.tun, p.a.pubHex); ka != "0" {
+				t.Fatalf("b's keepalive for a reads %q at the end of the window, so its own timer was switched back on", ka)
 			}
 		})
 	}

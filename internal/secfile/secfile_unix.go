@@ -155,10 +155,6 @@ func guardNamed(string) error { return nil }
 func renameGuarded(oldpath, newpath string) error { return os.Rename(oldpath, newpath) }
 func removeGuarded(path string) error             { return os.Remove(path) }
 
-// Elevated reports whether this process writes with more than its user's own
-// reach. On unix that is running as root, ActingAsRoot.
-func Elevated() bool { return privileged() }
-
 // OpenReadTrusted is OpenRead here. Running as root that is the no-follow read (no link at the
 // file or above it, no fifo, one name); who may own what root reads is the caller's rule, read
 // from the descriptor's uid, because a unix owner is a number the caller can compare itself.

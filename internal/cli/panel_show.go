@@ -6,12 +6,15 @@ package cli
 import (
 	"fmt"
 	"os"
+	"os/user"
 	"path/filepath"
+	"strconv"
 	"strings"
 
 	"github.com/spf13/cobra"
 
 	"github.com/whisper-sec/whisper-cli/internal/client"
+	"github.com/whisper-sec/whisper-cli/internal/privilege"
 )
 
 // panel_show.go is `whisper panel show`, the scriptable way to bring the menu bar
@@ -177,6 +180,13 @@ func newPanelShowCmd() *cobra.Command {
 // up.
 func panelShow(supported bool, env, home string, installed func(string) bool,
 	open func([]string) error) (panelShowResult, error) {
+	return panelShowAs(readPanelConsole(), supported, env, home, installed, open)
+}
+
+// panelShowAs is panelShow with the console reading supplied, so runPanelShow can hand the same
+// reading to the bundle search (the home it searches) and to the launch.
+func panelShowAs(console panelConsole, supported bool, env, home string, installed func(string) bool,
+	open func([]string) error) (panelShowResult, error) {
 	if !supported {
 		return panelShowResult{}, &client.ProblemError{Status: 501, Detail: "the menu bar panel is a " +
 			"macOS app, so there is nothing to open on this platform. `whisper status` is the same " +
@@ -186,17 +196,79 @@ func panelShow(supported bool, env, home string, installed func(string) bool,
 	if err != nil {
 		return panelShowResult{}, err
 	}
-	if err := open(panelOpenArgv(app)); err != nil {
+	argv, err := panelLaunchArgv(app, console)
+	if err != nil {
+		return panelShowResult{}, err
+	}
+	if err := open(argv); err != nil {
 		return panelShowResult{}, err
 	}
 	return panelShowResult{Opened: true, App: app,
 		Detail: "if the panel was already running, the running one came forward"}, nil
 }
 
+// panelPrivileged reports whether this process holds more than its user's reach. A variable so a
+// test can model a root run without being root, as browserPrivileged does for login.
+var panelPrivileged = privilege.BeyondUserReach
+
+// panelLaunchArgv is the argv that brings the panel up for the person at the screen.
+//
+// An ordinary run is panelOpenArgv as it stands. A privileged one (`sudo whisper panel show`)
+// must not hand `open` to Launch Services as root: the app would start with root's uid inside the
+// signed-in user's session, read and write root's home and preferences instead of theirs, and sit
+// beside the user's own panel as a second one with its own state. So it starts the app as the
+// user who owns the console, in that user's launchd session:
+//
+//	/bin/launchctl asuser <uid> /usr/bin/sudo -H -u #<uid> -- /usr/bin/open -a <bundle> --args --open
+//
+// `launchctl asuser` puts the command in the user's bootstrap namespace, which is where their
+// Launch Services and their menu bar live, and `sudo -u` drops root's uid before `open` runs (-H
+// so not even HOME is root's or the sudo caller's). The
+// uid is the console's owner, never SUDO_UID: the person looking at the screen is who the panel is
+// for, and SUDO_UID names whoever typed sudo, perhaps over ssh. With nobody signed in at the
+// console (the login window owns it as root) there is no session to put the panel in, so it says
+// that and names the command to run, the way login declines to open a browser as root.
+func panelLaunchArgv(app string, console panelConsole) ([]string, error) {
+	argv := panelOpenArgv(app)
+	if !console.privileged {
+		return argv, nil
+	}
+	uid, err := console.uid, console.err
+	if err != nil || uid <= 0 {
+		why := "nobody is signed in at the console"
+		if err != nil {
+			why = "the console's owner could not be read (" + err.Error() + ")"
+		}
+		return nil, &client.ProblemError{Status: 409, Detail: "running with elevated rights and " + why +
+			", so the panel is not opened as root. Run `whisper panel show` without sudo in your own session"}
+	}
+	id := strconv.Itoa(uid)
+	return append([]string{"/bin/launchctl", "asuser", id, "/usr/bin/sudo", "-H", "-u", "#" + id, "--"}, argv...), nil
+}
+
+// panelConsole is one reading of who the panel is for: whether this process is privileged and,
+// if so, who owns the console. Read once per command and handed to both the bundle search and the
+// launch, so a fast user switch between them cannot find one user's bundle and start it as another.
+type panelConsole struct {
+	privileged bool
+	uid        int
+	err        error
+}
+
+// readPanelConsole takes that one reading.
+func readPanelConsole() panelConsole {
+	if !panelPrivileged() {
+		return panelConsole{}
+	}
+	uid, err := panelConsoleUID()
+	return panelConsole{privileged: true, uid: uid, err: err}
+}
+
 // runPanelShow supplies the real seams and renders the answer.
 func runPanelShow() error {
-	home, _ := os.UserHomeDir()
-	res, err := panelShow(panelAppSupported, os.Getenv(panelAppEnv), home, panelBundleInstalled, openPanelApp)
+	console := readPanelConsole()
+	res, err := panelShowAs(console, panelAppSupported, os.Getenv(panelAppEnv), panelSearchHome(console),
+		panelBundleInstalled, openPanelApp)
 	if err != nil {
 		return err
 	}
@@ -207,3 +279,20 @@ func runPanelShow() error {
 	fmt.Fprintf(os.Stderr, "opened the Whisper panel (%s)\n", res.App)
 	return nil
 }
+
+// panelSearchHome is the home whose Applications folder is searched. Privileged, it is the console
+// user's, because that is whose panel is being opened; a root shell's home holds no panel and
+// sudo's may be either. Unprivileged, or when the console's owner cannot be read, it is this
+// process's own.
+func panelSearchHome(console panelConsole) string {
+	if console.privileged && console.err == nil && console.uid > 0 {
+		if u, uerr := panelLookupUser(strconv.Itoa(console.uid)); uerr == nil && u.HomeDir != "" {
+			return u.HomeDir
+		}
+	}
+	home, _ := os.UserHomeDir()
+	return home
+}
+
+// panelLookupUser is user.LookupId, a variable so a test can stand a console user in.
+var panelLookupUser = user.LookupId

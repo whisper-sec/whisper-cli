@@ -13,6 +13,8 @@ import (
 	"runtime"
 	"strings"
 	"syscall"
+
+	"github.com/whisper-sec/whisper-cli/internal/privilege"
 )
 
 // trustedDirs is where a privileged process looks for a tool named without a slash, in order.
@@ -50,9 +52,10 @@ var extra = map[string][]string{
 // TrustedPath is the PATH a privileged process resolves tools from, and the PATH it hands them.
 func TrustedPath() string { return strings.Join(trustedDirs, ":") }
 
-// privileged reports whether tools must come from TrustedPath. A variable so a test can stand in
-// for a privileged process; production never assigns it.
-var privileged = Privileged
+// privileged reports whether tools must come from TrustedPath: the privilege package's
+// TrustedPathForTools (root, or on Linux any effective capability, which an exec would pass on to
+// the binary it runs). Its one test seam stands a test in for a privileged process.
+func privileged() bool { return privilege.TrustedPathForTools() }
 
 // trustedUID reports whether an owner is one a privileged process trusts: root. A variable so a
 // test, which cannot create root-owned files, can stand its own uid in; the mode rule in
@@ -94,17 +97,6 @@ func refuse(target, kind, node string, st *syscall.Stat_t) error {
 	}
 	return fmt.Errorf("sysexec: refusing to run %s as root: %w: the %s %s is owned by uid %d with mode %04o, so an account other than root can change it; fix: %s",
 		target, errUntrusted, kind, node, st.Uid, uint32(st.Mode)&0o7777, strings.Join(fix, " && "))
-}
-
-// Privileged reports whether this process holds more than an ordinary user's reach: it runs as
-// root, or (on Linux) it holds any effective capability, which an exec would pass on to the
-// binary it runs.
-func Privileged() bool {
-	if os.Geteuid() == 0 {
-		return true
-	}
-	caps, _ := effectiveCaps()
-	return caps != 0
 }
 
 // errUntrusted is wrapped by every refusal of a binary that fails the ownership check.

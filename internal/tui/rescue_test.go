@@ -277,9 +277,9 @@ func TestObserveBucketsByEventTime(t *testing.T) {
 func TestFrameNeverWiderThanTerminal(t *testing.T) {
 	a := newTestApp(t, 97, 31) // odd sizes shake out rounding
 	a.agents = []model.Agent{
-		{ID: "agent-long", Address: "2a04:2a01:c899:2496:2b9b:ccde:6a8e:2f64", State: "active",
+		{ID: "agent-long", Address: "2a04:2a01:ffff:ffff:ffff:ffff:ffff:ffff", State: "active",
 			Label: "a-very-long-label-that-wants-to-overflow", Detailed: true,
-			FQDN: "a2b9bccde6a8e2f64.t0123456789abcdef0123456789abcdef.agents.whisper.online."},
+			FQDN: "affffffffffffffff.t0123456789abcdef0123456789abcdef.agents.whisper.online."},
 	}
 	a.agentsView.syncRows()
 	for m := modeAgents; m <= modeConfig; m++ {

@@ -27,6 +27,7 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/whisper-sec/whisper-cli/internal/privilege"
 	"github.com/whisper-sec/whisper-cli/internal/secfile"
 )
 
@@ -101,7 +102,7 @@ func stageMobileconfig(steps []Step) ([]Step, string, error) {
 		return steps, "", nil
 	}
 	parent := ""
-	if secfile.ActingAsRoot() {
+	if privilege.FollowsNoLinks() {
 		parent = "/tmp"
 	}
 	dir, err := os.MkdirTemp(parent, "whisper-dns-")

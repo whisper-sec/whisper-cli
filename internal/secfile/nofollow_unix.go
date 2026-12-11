@@ -20,7 +20,7 @@ import (
 
 	"golang.org/x/sys/unix"
 
-	"github.com/whisper-sec/whisper-cli/internal/sysexec"
+	"github.com/whisper-sec/whisper-cli/internal/privilege"
 )
 
 // nofollow_unix.go is how this package acts on a path when it runs as root.
@@ -82,7 +82,10 @@ import (
 //   - a root-owned file this process did not make is read (or copied up) only after it has been
 //     moved, under the directory's own lock, into a private directory this process made beside it
 //     (pinLeaf), where its link count is the truth and no user can change it; it is put back
-//     under its name afterwards. A single look at a link count proves nothing: on Linux an unlink
+//     under its name afterwards. A file a third account owns (neither root nor the sudo user) is
+//     read or re-permissioned the same way: a second name for it is as easy to slip in where the
+//     kernel lets a user link a file they do not own (macOS does; Linux with protected_hardlinks
+//     does not). A single look at a link count proves nothing: on Linux an unlink
 //     drops the count before the name disappears, so a second name being removed is briefly
 //     visible with a count of one.
 //
@@ -107,13 +110,9 @@ import (
 // capability that overrides file permissions (CAP_DAC_OVERRIDE, CAP_DAC_READ_SEARCH, CAP_FOWNER;
 // Linux only). The second is a service run under an operator's User= with the sensor unit's
 // ambient capabilities: not root, but able to read what its user could not, so following a link a
-// user left in a directory it reads is as dangerous for it as for root. A variable so a test that
-// is not root can drive the walk; production never assigns it.
-var privileged = func() bool { return os.Geteuid() == 0 || bypassesFileDAC() }
-
-// bypassesFileDAC is the capability half of privileged, a variable so a test can model a service
-// that holds one without being granted it.
-var bypassesFileDAC = sysexec.BypassesFileDAC
+// user left in a directory it reads is as dangerous for it as for root. The answer is the privilege
+// package's FollowsNoLinks, whose one test seam lets a test that is not root drive the walk.
+func privileged() bool { return privilege.FollowsNoLinks() }
 
 // trustedDir reports whether a directory keeps the walk trusted: owned by root and writable by
 // nobody else. A variable so a test, which cannot create root-owned directories, can stand its
@@ -623,7 +622,27 @@ func writableHere(st *unix.Stat_t) bool { return madeHere(st, false) }
 // this process did not make: what a link swap hands root, and so never written, truncated,
 // re-permissioned or re-owned in place.
 func rootsForeign(st *unix.Stat_t) bool {
-	return isReg(st) && st.Uid == uint32(os.Geteuid()) && !writableHere(st)
+	return isReg(st) && st.Uid == uint32(effectiveUID()) && !writableHere(st)
+}
+
+// effectiveUID is os.Geteuid for rootsForeign and othersFile, a variable so a test, whose files
+// are all its own, can stand in for a process those files are foreign to. Production never
+// assigns it.
+var effectiveUID = os.Geteuid
+
+// othersFile reports whether st, found in a tainted directory, is a regular file of a third
+// account: neither this process's nor the sudo user's. Reading one, or changing its mode, could
+// land on a second name a user slipped in for that account's file, so both happen only once it is
+// pinned (openPinned), where its one name is the truth. The sudo user's own files need no pin: a
+// swap there can only show root another file that user already owns.
+func othersFile(st *unix.Stat_t) bool {
+	if !isReg(st) || st.Uid == uint32(effectiveUID()) {
+		return false
+	}
+	if uid, _, ok := sudoInvoker(); ok && st.Uid == uint32(uid) {
+		return false
+	}
+	return true
 }
 
 // errPinReadOnly is pinLeaf finding the directory on a read-only filesystem, where the leaf
@@ -649,7 +668,16 @@ type pinned struct {
 // directory no user can add or remove a name, so the link count read there is the object's
 // true one, and the object cannot be swapped before it is opened. The caller puts it back
 // (restore) or, having replaced it, drops it (discard).
+//
+// While a file is pinned its name is missing from the directory, for the few system calls between
+// the rename out and the link back. Another process that opens the name in that instant gets
+// ENOENT, the same answer it gets during any rewrite by rename; whisper's own readers retry or
+// treat it as absent. The pin directory is held under flock for as long as it is in use, so a pin
+// a crash left behind (the only way one outlives its process) is told from a live one exactly:
+// sweepPins, run before each pin and whenever a privileged open finds the name missing, puts the
+// stranded file back under its name.
 func pinLeaf(l *leaf) (*pinned, error) {
+	sweepPins(l)
 	var (
 		pname string
 		err   error
@@ -686,6 +714,13 @@ func pinLeaf(l *leaf) (*pinned, error) {
 		_ = unix.Close(pfd)
 		return nil, raced(l.real)
 	}
+	if err := unix.Flock(pfd, unix.LOCK_EX|unix.LOCK_NB); errors.Is(err, unix.EWOULDBLOCK) {
+		// A sweep holds it: it found the directory empty and is about to remove it.
+		p.dropDir()
+		return nil, raced(l.real)
+	}
+	// Any other flock error is a filesystem without locks: the pin goes on unlocked, and a
+	// sweep there cannot prove it stale, so it leaves it alone (sweepPin).
 	testHookBeforeLeafOpen()
 	if err := unix.Renameat(l.dir.fd, l.name, pfd, pinEntry); err != nil {
 		p.dropDir()
@@ -735,6 +770,221 @@ func (p *pinned) dropDir() {
 		_ = unix.Unlinkat(p.l.dir.fd, p.pname, unix.AT_REMOVEDIR)
 	}
 	_ = unix.Close(p.pfd)
+}
+
+// pinSuffixHex is the length of the random part of a pin or kept name: six bytes, hex.
+const pinSuffixHex = 12
+
+// ownPinName reports whether entry is name's pin directory (".<name>.whisper-pin-<12 hex>") or,
+// with kept, an older copy restore kept beside it (".<name>.whisper-kept-<12 hex>"), spelled
+// exactly as pinLeaf and restore spell them.
+func ownPinName(entry, name, kind string) bool {
+	prefix := "." + name + ".whisper-" + kind + "-"
+	if !strings.HasPrefix(entry, prefix) || len(entry) != len(prefix)+pinSuffixHex {
+		return false
+	}
+	_, err := hex.DecodeString(entry[len(prefix):])
+	return err == nil && strings.ToLower(entry[len(prefix):]) == entry[len(prefix):]
+}
+
+// sweepPins mends what a crash in the middle of a pin leaves beside l: a pin directory still
+// holding the file, and an older copy kept under a .whisper-kept- name. It reports whether a pin
+// of l's name is still in use by a live process (locked), which a caller that found the name
+// missing must treat as "being read right now", not as "absent". It reads only l's own
+// directory, through the descriptor the walk verified, and touches only entries spelled for l's
+// own name. A pin directory is acted on only when it is a real directory this process's account
+// owns, mode 0700, holding nothing but the pinned name, and nobody holds its lock: a live pin is
+// always locked, and the kernel drops the lock with the process that took it. The stranded file is
+// linked back under its name when the name is free (never over anything), or, when something has
+// taken the name since, moved to a .whisper-kept- name beside it: whatever took the name may be
+// anybody's (in a directory others can write, any account can create it while the pin holds the
+// name free), so the file is never dropped on the strength of a name existing. A kept copy is
+// removed only when it is the same bytes, with the same owner, as the file now at the name, so
+// nothing is lost; any other is left in place, and said once on stderr.
+// Best effort: whatever cannot be shown to be ours is left exactly as it is.
+func sweepPins(l *leaf) (live bool) {
+	fd, err := unix.Openat(l.dir.fd, ".", unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return false
+	}
+	d := os.NewFile(uintptr(fd), l.dir.real)
+	names, err := d.Readdirnames(-1)
+	_ = d.Close()
+	if err != nil {
+		return false
+	}
+	for _, n := range names {
+		if ownPinName(n, l.name, "pin") && sweepPin(l, n) {
+			live = true
+		}
+	}
+	// Kept copies after the pins, so one a pin was just moved to is judged too.
+	if names, err = readNames(l); err != nil {
+		return live
+	}
+	for _, n := range names {
+		if ownPinName(n, l.name, "kept") {
+			sweepKept(l, n)
+		}
+	}
+	return live
+}
+
+// readNames lists l's directory through the walk's descriptor.
+func readNames(l *leaf) ([]string, error) {
+	fd, err := unix.Openat(l.dir.fd, ".", unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return nil, err
+	}
+	d := os.NewFile(uintptr(fd), l.dir.real)
+	defer d.Close()
+	return d.Readdirnames(-1)
+}
+
+// keptReported holds the kept copies already named by this process, so a copy left in place is
+// reported once, not at every privileged open of its name.
+var keptReported sync.Map
+
+// keptNotice says where an older copy was left; a variable so a test can count it.
+var keptNotice = func(dir, kept, name string) {
+	fmt.Fprintf(os.Stderr, "whisper: kept an older copy of %s as %s; remove it if it is not needed\n",
+		filepath.Join(dir, name), filepath.Join(dir, kept))
+}
+
+// sweepKept removes the kept copy n only when it is a regular file with one name whose owner and
+// bytes match the regular file now at l's name; otherwise it leaves it and says so.
+func sweepKept(l *leaf, n string) {
+	var kst, nst unix.Stat_t
+	if unix.Fstatat(l.dir.fd, n, &kst, unix.AT_SYMLINK_NOFOLLOW) != nil || !isReg(&kst) {
+		return
+	}
+	if unix.Fstatat(l.dir.fd, l.name, &nst, unix.AT_SYMLINK_NOFOLLOW) == nil && isReg(&nst) &&
+		kst.Nlink == 1 && kst.Uid == nst.Uid && kst.Size == nst.Size && !sameFile(&kst, &nst) &&
+		sameBytes(l.dir.fd, n, l.name, &kst, &nst) {
+		_ = unix.Unlinkat(l.dir.fd, n, 0)
+		return
+	}
+	if _, seen := keptReported.LoadOrStore(filepath.Join(l.dir.real, n), true); !seen {
+		keptNotice(l.dir.real, n, l.name)
+	}
+}
+
+// maxCompare bounds how much sameBytes reads; a kept copy larger than this is simply kept.
+const maxCompare = 4 << 20
+
+// sameBytes reports whether names a and b in dirfd hold the same bytes, opened without following
+// a link and shown to be the inodes ast and bst.
+func sameBytes(dirfd int, a, b string, ast, bst *unix.Stat_t) bool {
+	if ast.Size > maxCompare {
+		return false
+	}
+	read := func(name string, want *unix.Stat_t) ([]byte, bool) {
+		fd, err := unix.Openat(dirfd, name, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
+		if err != nil {
+			return nil, false
+		}
+		f := os.NewFile(uintptr(fd), name)
+		defer f.Close()
+		var st unix.Stat_t
+		if unix.Fstat(fd, &st) != nil || !sameFile(&st, want) || !isReg(&st) {
+			return nil, false
+		}
+		b, err := io.ReadAll(io.LimitReader(f, maxCompare+1))
+		return b, err == nil
+	}
+	ab, ok := read(a, ast)
+	if !ok {
+		return false
+	}
+	bb, ok := read(b, bst)
+	return ok && string(ab) == string(bb)
+}
+
+// keepAside moves the entry from in dirfd from to a fresh .<name>.whisper-kept-<hex> name in
+// l's directory, never over anything, and reports whether it did.
+func keepAside(l *leaf, fromfd int, from string) bool {
+	for attempt := 0; attempt < 16; attempt++ {
+		var b [6]byte
+		if _, err := rand.Read(b[:]); err != nil {
+			return false
+		}
+		kept := "." + l.name + ".whisper-kept-" + hex.EncodeToString(b[:])
+		var st unix.Stat_t
+		if unix.Fstatat(l.dir.fd, kept, &st, unix.AT_SYMLINK_NOFOLLOW) == nil {
+			continue
+		}
+		// linkat never replaces, so a name that appears in between is not clobbered.
+		if err := unix.Linkat(fromfd, from, l.dir.fd, kept, 0); err != nil {
+			if errors.Is(err, unix.EEXIST) {
+				continue
+			}
+			return false
+		}
+		return unix.Unlinkat(fromfd, from, 0) == nil
+	}
+	return false
+}
+
+// sweepPin mends one stranded pin directory, as sweepPins describes, and reports whether it is a
+// live pin (a real pin directory of ours whose lock somebody holds).
+func sweepPin(l *leaf, pname string) (live bool) {
+	pfd, err := unix.Openat(l.dir.fd, pname, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return false
+	}
+	defer unix.Close(pfd)
+	var pst unix.Stat_t
+	if unix.Fstat(pfd, &pst) != nil || !isDir(&pst) || pst.Uid != uint32(os.Geteuid()) || pst.Mode&0o7777 != 0o700 {
+		return false
+	}
+	if err := unix.Flock(pfd, unix.LOCK_EX|unix.LOCK_NB); err != nil {
+		// Held: a live pin. Any other answer (no lock support here) proves nothing, and a pin
+		// that cannot be shown stale is left alone.
+		return errors.Is(err, unix.EWOULDBLOCK)
+	}
+	d := os.NewFile(uintptr(mustDup(pfd)), pname)
+	if d == nil {
+		return false
+	}
+	ents, err := d.Readdirnames(-1)
+	_ = d.Close()
+	if err != nil || len(ents) > 1 || (len(ents) == 1 && ents[0] != pinEntry) {
+		return false
+	}
+	if len(ents) == 1 {
+		var fst unix.Stat_t
+		if unix.Fstatat(pfd, pinEntry, &fst, unix.AT_SYMLINK_NOFOLLOW) != nil || !isReg(&fst) {
+			return false
+		}
+		var nst unix.Stat_t
+		if unix.Fstatat(l.dir.fd, l.name, &nst, unix.AT_SYMLINK_NOFOLLOW) != nil {
+			// The name is free: put the file back. linkat never replaces what is there.
+			if unix.Linkat(pfd, pinEntry, l.dir.fd, l.name, 0) != nil {
+				return false
+			}
+			if unix.Unlinkat(pfd, pinEntry, 0) != nil {
+				return false
+			}
+		} else if !keepAside(l, pfd, pinEntry) {
+			// Something holds the name. Whoever made it, the stranded file is kept beside it.
+			return false
+		}
+	}
+	var st unix.Stat_t
+	if unix.Fstatat(l.dir.fd, pname, &st, unix.AT_SYMLINK_NOFOLLOW) == nil && sameFile(&st, &pst) {
+		_ = unix.Unlinkat(l.dir.fd, pname, unix.AT_REMOVEDIR)
+	}
+	return false
+}
+
+// mustDup returns a duplicate of fd, or -1 (which os.NewFile turns into nil).
+func mustDup(fd int) int {
+	n, err := unix.Dup(fd)
+	if err != nil {
+		return -1
+	}
+	unix.CloseOnExec(n)
+	return n
 }
 
 // openPinned pins a root-owned file this process did not make and opens it read-only from the
@@ -805,6 +1055,11 @@ func hardenNoFollow(path string, wantDir bool) error {
 		defer l.close()
 		defer f.Close()
 		return fchmodRegular(f, FileMode)
+	case !wantDir && e.tainted && othersFile(&e.st):
+		// A third account's file: re-permissioned only once pinned, where its one name is the
+		// truth, so the chmod cannot land on a second name slipped in for another file.
+		e.close()
+		return fchmodPinned(path, FileMode)
 	}
 	mode := FileMode
 	if wantDir {
@@ -814,6 +1069,60 @@ func hardenNoFollow(path string, wantDir bool) error {
 		return &os.PathError{Op: "chmod", Path: e.real, Err: err}
 	}
 	return nil
+}
+
+// fchmodPinned sets the mode of a third account's file in a tainted directory on the descriptor
+// openPinned hands back, once the file is shown, alone in the pin directory, to be the inode the
+// walk looked at with exactly one name; then puts it back under its name.
+func fchmodPinned(path string, mode os.FileMode) error {
+	l, lst, err := walkLeaf(path)
+	if err != nil {
+		return err
+	}
+	defer l.close()
+	if lst == nil {
+		return &os.PathError{Op: "chmod", Path: l.real, Err: unix.ENOENT}
+	}
+	if !l.dir.tainted || !othersFile(lst) {
+		// The name changed between the two walks: refuse rather than judge it a third time.
+		return leafChanged(l.real)
+	}
+	p, fd, err := openPinned(l, lst)
+	if err != nil {
+		if errors.Is(err, errLeafRaced) {
+			return leafChanged(l.real)
+		}
+		return err
+	}
+	defer p.restore()
+	defer unix.Close(fd)
+	if err := unix.Fchmod(fd, uint32(mode)); err != nil {
+		return &os.PathError{Op: "chmod", Path: l.real, Err: err}
+	}
+	return nil
+}
+
+// sweepOutcome is what sweepRestored found for a missing leaf.
+type sweepOutcome int
+
+const (
+	sweepAbsent   sweepOutcome = iota // nothing there: the file does not exist
+	sweepNameBack                     // the name exists now (a stranded pin was put back): walk again
+	sweepPinLive                      // another process holds it pinned this instant: wait, then walk again
+)
+
+// sweepRestored runs sweepPins for a leaf the walk found missing and says what the caller should
+// do: the name exists now (a pin a crash left behind was put back), another process holds the
+// file pinned and will put it back in a moment, or there really is nothing.
+func sweepRestored(l *leaf) sweepOutcome {
+	if sweepPins(l) {
+		return sweepPinLive
+	}
+	var st unix.Stat_t
+	if unix.Fstatat(l.dir.fd, l.name, &st, unix.AT_SYMLINK_NOFOLLOW) == nil {
+		return sweepNameBack
+	}
+	return sweepAbsent
 }
 
 // reownNoFollow is ReownForSudo's chown for a root process: the decision is taken on the real
@@ -896,12 +1205,26 @@ func mayReceive(w *walker, real string, st *unix.Stat_t, read bool) error {
 // than written. created reports that the returned descriptor is a file this call made, the only
 // kind a caller may hand to another owner.
 func openFileNoFollow(path string, flag int, perm os.FileMode) (f *os.File, l *leaf, created bool, err error) {
-	for attempt := 0; ; attempt++ {
+	waited := time.Duration(0)
+	for attempt, busy := 0, 0; ; {
 		f, l, created, err = openFileOnce(path, flag, perm)
+		if errors.Is(err, errPinBusy) {
+			// Another process has the file pinned, for as long as a read or a copy takes. That
+			// is not the name changing underneath us, so it has its own budget, with a pause.
+			busy++
+			pause := min(time.Duration(busy)*time.Millisecond, maxPinPause)
+			if waited+pause > maxPinWait {
+				return nil, nil, false, err
+			}
+			pinSleep(pause)
+			waited += pause
+			continue
+		}
 		if !errors.Is(err, errLeafRaced) {
 			return f, l, created, err
 		}
-		if attempt >= maxLeafRetries {
+		attempt++
+		if attempt > maxLeafRetries {
 			var pe *os.PathError
 			real := path
 			if errors.As(err, &pe) {
@@ -911,6 +1234,21 @@ func openFileNoFollow(path string, flag int, perm os.FileMode) (f *os.File, l *l
 		}
 	}
 }
+
+// maxPinPause and maxPinWait bound the wait for a file another process holds pinned: the pause
+// grows a millisecond per try up to maxPinPause, and the whole wait stops at maxPinWait, after
+// which the open reports the file busy.
+const (
+	maxPinPause = 50 * time.Millisecond
+	maxPinWait  = 2 * time.Second
+)
+
+// pinSleep is time.Sleep, a variable so a test can count the pauses.
+var pinSleep = time.Sleep
+
+// errPinBusy marks an open that found its name missing because another process holds the file
+// pinned right now (see pinLeaf).
+var errPinBusy = fmt.Errorf("%w: another whisper process is reading it this moment; try again", unix.EBUSY)
 
 // maxLeafRetries is how many fresh walks an open takes when the name keeps changing between the
 // look and the open. A user who only renames their own files now and then never reaches it; a
@@ -960,6 +1298,13 @@ func openFileOnce(path string, flag int, perm os.FileMode) (*os.File, *leaf, boo
 		case lst == nil && flag&unix.O_CREAT == 0:
 			// Nothing was there when the walk looked. An open without O_CREAT that finds
 			// something now finds what a user linked in after the look, so it is not attempted.
+			// A pin a crash left behind is mended first, and the walk looks again.
+			switch sweepRestored(l) {
+			case sweepPinLive:
+				return fail(&os.PathError{Op: "open", Path: l.real, Err: errPinBusy})
+			case sweepNameBack:
+				return fail(raced(l.real))
+			}
 			return fail(&os.PathError{Op: "open", Path: l.real, Err: unix.ENOENT})
 		case lst == nil:
 			// Created, never found: the descriptor is a file this call made.
@@ -969,7 +1314,7 @@ func openFileOnce(path string, flag int, perm os.FileMode) (*os.File, *leaf, boo
 		case !read && rootsForeign(lst):
 			// A root-owned file this process did not make: never written in place.
 			return replaceLeaf(l, lst, flag, perm)
-		case read && rootsForeign(lst):
+		case read && (rootsForeign(lst) || othersFile(lst)):
 			// Read only once pinned, where its one name is the truth.
 			p, fd, err := openPinned(l, lst)
 			if err == nil {
@@ -1010,9 +1355,11 @@ func openFileOnce(path string, flag int, perm os.FileMode) (*os.File, *leaf, boo
 	if err := unix.Fstat(fd, &st); err != nil {
 		return failFD(&os.PathError{Op: "fstat", Path: l.real, Err: err})
 	}
-	if l.dir.tainted && lst != nil && (!sameFile(&st, lst) || st.Nlink != 1 || (rootsForeign(&st) && !rofs)) {
+	if l.dir.tainted && lst != nil && (!sameFile(&st, lst) || st.Nlink != 1 ||
+		((rootsForeign(&st) || (read && othersFile(&st))) && !rofs)) {
 		// Not the inode the walk judged, it gained a name on the way, or it is root's file this
-		// process did not make (which takes the pinned path): look again.
+		// process did not make, or a third account's file being read (both take the pinned
+		// path): look again.
 		_ = unix.Close(fd)
 		return fail(raced(l.real))
 	}

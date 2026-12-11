@@ -8,6 +8,8 @@ package secfile
 import (
 	"errors"
 	"os"
+
+	"github.com/whisper-sec/whisper-cli/internal/privilege"
 )
 
 // nofollow_unsupported.go covers the unix systems the root walk does not reach: aix, solaris,
@@ -20,7 +22,7 @@ import (
 // ordinary user is unaffected: privileged is false for them and the plain os calls run, as on
 // every other platform.
 
-var privileged = func() bool { return os.Geteuid() == 0 }
+func privileged() bool { return privilege.FollowsNoLinks() }
 
 var errNoFollowUnsupported = errors.New("secfile: writing as root is not supported on this platform, " +
 	"which cannot open paths without following links; run whisper as an ordinary user")
