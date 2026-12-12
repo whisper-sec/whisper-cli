@@ -10,7 +10,7 @@ import (
 
 // A gate for assertions on Unix mode bits.
 //
-// The Windows lane runs this package, and Windows has no mode bits: Go reports
+// This package runs on Windows too, and Windows has no mode bits: Go reports
 // 0666 for every file whatever the DACL says. Secret files are protected there
 // by an explicit DACL instead, applied in internal/secfile and asserted by its
 // own //go:build windows tests (TestWindowsVerifyCatchesTheInheritedRead,

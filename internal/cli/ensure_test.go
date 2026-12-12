@@ -181,10 +181,10 @@ func pinnedPortLost(err error) error {
 // The stand-in used to be a bare net.Listen, on the reading that a busy pinned port could
 // only ever be our own twin. That reading was safe while the port came from `whisper init`
 // and stopped being safe once a HOST install pinned the documented default, which other
-// things take: a stranger on the port must NOT be read as "already up" (see
-// TestABusyPortIsNotProofTheDaemonIsAlreadyUp). So the listener now answers the SOCKS5
-// probe, which is what actually makes it a stand-in for a live daemon rather than for any
-// process at all - and the guarantee this test exists for is unchanged.
+// things take: a stranger on the port must NOT be read as "already up". So the listener
+// now answers the SOCKS5 probe, which is what actually makes it a stand-in for a live
+// daemon rather than for any process at all - and the guarantee this test exists for is
+// unchanged.
 func TestRunConnectDaemon_BindFirstGuard(t *testing.T) {
 	ln, err := net.Listen("tcp", "127.0.0.1:0") // stand in for the live daemon holding the port
 	if err != nil {

@@ -136,7 +136,7 @@ func TestOpenReadTrustedRefusesADirectoryAnotherAccountOwns(t *testing.T) {
 func TestOpenReadTrustedRefusesADirectoryOthersCanChange(t *testing.T) {
 	actElevated(t)
 	d := longPath(t.TempDir())
-	p := filepath.Join(d, "knowngood-verdicts")
+	p := filepath.Join(d, "verdicts")
 	writeBody(t, p, trustedBody)
 	grantUsersWrite(t, d)
 	assertUntrusted(t, "a directory Users can change", p, "")
@@ -171,7 +171,7 @@ func TestOpenReadTrustedTrustsTheProjectOwnerOnlyWhenNamed(t *testing.T) {
 		t.Fatal(err)
 	}
 	project := filepath.Join(longPath(t.TempDir()), "proj")
-	rules := filepath.Join(project, ".whisper", "sigma")
+	rules := filepath.Join(project, ".whisper", "rules")
 	if err := os.MkdirAll(rules, 0o755); err != nil {
 		t.Fatal(err)
 	}

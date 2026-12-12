@@ -10,7 +10,7 @@ import (
 
 // Gates for assertions that are POSIX- or macOS-specific.
 //
-// The Windows lane runs this package, and a handful of tests here assert things
+// This package runs on Windows too, and a handful of tests here assert things
 // Windows does not have: Unix mode bits, a POSIX shell to spawn, signal
 // delivery, and macOS application paths. Left ungated they fail on Windows while
 // asserting nothing true about it.
@@ -30,7 +30,7 @@ func skipWithoutPOSIXPerms(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("asserts Unix mode bits, which Windows does not have (Go reports 0666 for every file). " +
 			"Windows protects the same secret files with a DACL instead, asserted in internal/secfile " +
-			"and internal/client, which the Windows lane runs as its own step")
+			"and internal/client, whose own tests run on Windows")
 	}
 }
 
