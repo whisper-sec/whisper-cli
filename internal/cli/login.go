@@ -342,6 +342,7 @@ func authScheme(c client.Credential) string {
 }
 
 // privilegedNoBrowserNote is what login says when it will not open a browser because the process
-// holds more than its user's reach. That is root, or on Linux a process holding only capabilities,
-// which is not root, so the note says "elevated rights" rather than naming root.
+// holds more than its user's reach. That is root, a Linux process holding only capabilities, or on
+// Windows an elevated token or LocalSystem, none of which is necessarily root, so the note says
+// "elevated rights" rather than naming root.
 const privilegedNoBrowserNote = "whisper: running with elevated rights, so no browser is opened - open the URL above in your own session"

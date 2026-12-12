@@ -213,6 +213,7 @@ func trustedOwner(sid *windows.SID) bool {
 	if sid == nil {
 		return false
 	}
+	// privilege:ok a file owner's SID, not this process's token
 	if sid.IsWellKnown(windows.WinLocalSystemSid) || sid.IsWellKnown(windows.WinBuiltinAdministratorsSid) {
 		return true
 	}

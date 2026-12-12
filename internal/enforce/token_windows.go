@@ -150,6 +150,7 @@ func tokenLogonSID(t windows.Token) (string, error) {
 // Elevated reports whether this process runs with administrator rights, which adding filters
 // to the engine and creating the agent's token both need.
 func Elevated() bool {
+	// privilege:ok whether the filtering platform takes a rule: one API's need, not files or tools
 	return windows.GetCurrentProcessToken().IsElevated()
 }
 
@@ -158,6 +159,7 @@ func Elevated() bool {
 // observation, so a process that only looks enforced cannot make a wrong source pass.
 func InsideEnforced() bool {
 	t := windows.GetCurrentProcessToken()
+	// privilege:ok an enforced child's token is never elevated: a fact whisper ip reads about this token
 	if t.IsElevated() {
 		return false
 	}

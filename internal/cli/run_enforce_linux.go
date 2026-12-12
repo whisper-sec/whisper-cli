@@ -121,6 +121,7 @@ func invokerFile(t enforceTarget, rootPath, leaf string) string {
 }
 
 func runEnforced(agent, agentFile, tier, flagUser, name string, childArgs []string) error {
+	// privilege:ok --enforce builds a network namespace as root and says so; it asks for uid 0 itself
 	if os.Geteuid() != 0 {
 		return usageErr("--enforce builds a network namespace for the agent, which needs root: " +
 			"run it as `sudo whisper run --enforce -- <command>`")

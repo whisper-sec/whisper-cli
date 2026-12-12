@@ -460,6 +460,7 @@ var pinnedForAddr = regexp.MustCompile(`pinned for ([0-9A-Fa-f:]+[0-9A-Fa-f])`)
 var sudoContext = defaultSudoContext
 
 func defaultSudoContext() (string, bool) {
+	// privilege:ok under sudo, uid 0 decides whose identity directory is read: scope, not reach
 	if os.Geteuid() != 0 {
 		return "", false
 	}

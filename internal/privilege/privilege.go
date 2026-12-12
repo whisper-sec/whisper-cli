@@ -10,7 +10,7 @@
 //		FollowsNoLinks          -      -        yes      yes        -               -
 //		TrustedPathsForFiles    -      -        yes      yes       yes             yes
 //		TrustedPathForTools     -     yes       yes      yes        -               -
-//		BeyondUserReach         -     yes       yes      yes        -               -
+//		BeyondUserReach         -     yes       yes      yes       yes             yes
 //
 //	  - FollowsNoLinks: walk paths without following a link a user could have planted (secfile's
 //	    no-follow walk). A link is only dangerous to a process that reads or writes past its user's
@@ -22,10 +22,10 @@
 //	    (sysexec). Any effective capability counts, because exec hands capabilities on to the tool.
 //	    Windows has no such lookup, so it is never true there.
 //	  - BeyondUserReach: decline what only makes sense inside the user's own session, such as
-//	    opening a browser or starting a GUI app. Today it answers as TrustedPathForTools does, so it
-//	    is false on Windows: an elevated or LocalSystem process still opens the browser there, as it
-//	    always has. It is a question of its own so a caller says which thing it is asking, and so
-//	    widening it to Windows is one change in one place.
+//	    opening a browser or starting a GUI app. It is every reach but None: TrustedPathForTools on
+//	    unix, and on Windows an elevated token or LocalSystem, since the browser an elevated
+//	    shell would start is the one the user's own URL associations choose, run with the token's
+//	    rights. It is a question of its own so a caller says which thing it is asking.
 //
 // One test seam sets the Reach (SetForTest), so a test models a process production can have, never
 // "root for one package and a plain user for another".
@@ -87,7 +87,9 @@ func (r Reach) TrustedPathsForFiles() bool {
 func (r Reach) TrustedPathForTools() bool { return r == Root || r == FileCaps || r == AnyCaps }
 
 // BeyondUserReach reports whether r should decline what belongs in the user's own session.
-func (r Reach) BeyondUserReach() bool { return r.TrustedPathForTools() }
+func (r Reach) BeyondUserReach() bool {
+	return r.TrustedPathForTools() || r == WindowsElevated || r == LocalSystem
+}
 
 // override is set only by SetForTest. Each value is a fresh pointer that is never written through.
 var override atomic.Pointer[Reach]
@@ -123,7 +125,14 @@ type Cleanuper interface{ Cleanup(func()) }
 // called from production code. Settings nest and must unwind in the order they were made, which
 // Cleanup gives a test and its subtests; two parallel tests setting it would unwind out of order,
 // and that panics rather than leave one test's reach standing for the rest of the binary.
+//
+// It refuses (panics on) a reach this platform cannot have (Root on Windows, an elevated
+// or LocalSystem token on unix, capabilities anywhere but Linux). A test that set one would prove
+// a branch production never takes, which is the "root for one package" the seam exists to stop.
 func SetForTest(t Cleanuper, r Reach) {
+	if !Possible(r) {
+		panic(fmt.Sprintf("privilege.SetForTest(%s): no process on this platform can hold that reach", r))
+	}
 	p := &r
 	saved := override.Swap(p)
 	t.Cleanup(func() {
@@ -131,6 +140,22 @@ func SetForTest(t Cleanuper, r Reach) {
 			panic(fmt.Sprintf("privilege.SetForTest(%s) unwound out of order: parallel tests must not set the reach", r))
 		}
 	})
+}
+
+// Possible reports whether a process on this platform can hold r: what SetForTest accepts, and
+// what a test that walks every reach should limit itself to.
+func Possible(r Reach) bool {
+	switch r {
+	case None:
+		return true
+	case AnyCaps, FileCaps:
+		return capsPossible
+	case Root:
+		return unixReach
+	case WindowsElevated, LocalSystem:
+		return windowsReach
+	}
+	return false
 }
 
 // classifyWindows is the Windows reach for a token: LocalSystem first (the service account, whether

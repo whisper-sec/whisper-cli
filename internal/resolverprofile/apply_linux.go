@@ -49,6 +49,7 @@ type linuxApplier struct{}
 
 // DetectHost gathers the facts the renderer needs; every probe is unprivileged.
 func (linuxApplier) DetectHost() Host {
+	// privilege:ok the host plan writes /etc and restarts units only as uid 0 itself
 	h := Host{Elevated: linuxGeteuid() == 0}
 	// `systemctl is-active` exits 0 only when the unit is active - the same probe
 	// the server's Linux template uses to pick drop-in vs resolv.conf.
@@ -250,6 +251,7 @@ func (linuxApplier) run(steps []Step) error {
 	if len(runnable) == 0 {
 		return nil
 	}
+	// privilege:ok writing under /etc and restarting systemd units needs uid 0 itself
 	if linuxGeteuid() != 0 {
 		return fmt.Errorf("%w (writing under /etc and restarting systemd units)", ErrNeedsRoot)
 	}

@@ -309,9 +309,13 @@ func TestDirectPeer_PromotesOnARealHandshakeAndFallsBackToTheRelayWhenItDies(t *
 	}
 
 	// A real handshake lands (the keepalive we set on arming forces one), and the monitor
-	// promotes on that evidence and no other.
-	if !waitFor(3*time.Second, func() bool { return tun.PathTo(peerIP) == "direct-local" }) {
+	// promotes on that evidence and no other. The wait is liveness: an initiation lost or late on a busy
+	// host is resent by WireGuard every RekeyTimeout (5 s), past the three seconds this used to allow.
+	if !waitFor(liveness, func() bool { return tun.PathTo(peerIP) == "direct-local" }) {
 		t.Fatalf("no direct path after a real handshake (state: %+v)", tun.DirectPeers())
+	}
+	if hs, ok := tun.readHandshakes(); !ok || hs[other.pubHex].IsZero() {
+		t.Fatal("the path was promoted with no completed handshake on the device")
 	}
 	if !routedTo(t, tun, other.pubHex, peerIP) {
 		t.Fatal("the tunnel reported a direct path the device was not actually routing")
@@ -324,12 +328,19 @@ func TestDirectPeer_PromotesOnARealHandshakeAndFallsBackToTheRelayWhenItDies(t *
 	// The direct path dies. The /128 must go back to the box within the health window, and the
 	// tunnel itself must NOT be reported as unhealthy: a dead peer is not a dead tunnel.
 	other.dev.Close()
-	if !waitFor(6*time.Second, func() bool { return tun.PathTo(peerIP) == "relayed" }) {
+	if !waitFor(liveness, func() bool { return tun.PathTo(peerIP) == "relayed" }) {
 		t.Fatalf("a dead direct path was never withdrawn - that /128 would black-hole (state: %+v)", tun.DirectPeers())
 	}
+	// The withdrawal was the dead-path rule, judged on the monitor's own clock: the pass that withdrew it
+	// had seen nothing from the peer for the whole window, so a live path is never withdrawn early.
+	dead := 3 * peerSideKeepalive * time.Second
+	if demotes, demotedAt, _, lastSeen := directDecision(tun, other.pubHex); demotes != 1 || demotedAt.Sub(lastSeen) < dead {
+		t.Fatalf("the withdrawal was not the dead-path rule: %d demotions, the last %v after the last evidence (window %v)",
+			demotes, demotedAt.Sub(lastSeen), dead)
+	}
 	// The report leads the device on a withdrawal by design (unroutePublish: the record says relayed
-	// before the write that takes the /128 away), so the device is given a moment to follow.
-	if !waitFor(time.Second, func() bool { return !routedTo(t, tun, other.pubHex, peerIP) }) {
+	// before the write that takes the /128 away), so the device is given until the write lands.
+	if !waitFor(liveness, func() bool { return !routedTo(t, tun, other.pubHex, peerIP) }) {
 		t.Fatal("the /128 is still routed to the dead peer on the device")
 	}
 	if !boxStillHasDefaultRoute(t, tun) {
@@ -373,10 +384,13 @@ func TestDirectPeer_AHealthyPathOutlivesDirectDeadAfter(t *testing.T) {
 	if err := tun.SetDirectPeers([]Peer{peer}); err != nil {
 		t.Fatalf("SetDirectPeers: %v", err)
 	}
-	if !waitFor(3*time.Second, func() bool { return tun.PathTo(peerIP) == "direct-local" }) {
+	if !waitFor(liveness, func() bool { return tun.PathTo(peerIP) == "direct-local" }) {
 		t.Fatalf("no direct path after a real handshake (state: %+v)", tun.DirectPeers())
 	}
-	// Two and a half windows, sampled: long past the point where the handshake's own age said dead.
+	// Two and a half windows, sampled: long past the point where the handshake's own age said dead. This
+	// window is the property (the path outlives the handshake's age), so it stays on the wall clock, with its
+	// margin stated: the far side keeps a keepalive every second against a three-second dead window, so a
+	// withdrawal here needs three keepalives in a row starved past the window, not one late tick.
 	for until := time.Now().Add(dead * 5 / 2); time.Now().Before(until); time.Sleep(100 * time.Millisecond) {
 		if got := tun.PathTo(peerIP); got != "direct-local" {
 			t.Fatalf("a healthy direct path was withdrawn while the far side kept talking: %q (state: %+v)",
@@ -444,7 +458,7 @@ func TestSetDirectPeers_RemovingARowRemovesThePeerFromTheDevice(t *testing.T) {
 	if err := tun.SetDirectPeers([]Peer{peer}); err != nil {
 		t.Fatalf("SetDirectPeers: %v", err)
 	}
-	if !waitFor(3*time.Second, func() bool { return len(tun.DirectPeers()) == 1 }) {
+	if !waitFor(liveness, func() bool { return len(tun.DirectPeers()) == 1 }) {
 		t.Fatal("the peer was never installed")
 	}
 
@@ -518,6 +532,27 @@ func boxStillHasDefaultRoute(t *testing.T, tun *Tunnel) bool {
 		}
 	}
 	return false
+}
+
+// liveness bounds a wait for a state the code reaches by itself (a handshake that lands, a monitor pass that
+// acts on what it read, a write that follows a decision). It is not the property under test: the property is
+// the state waited for, and where the timing IS the property it is asserted afterwards on the tunnel's own
+// stamps (the monitor's clock), which a starved scheduler delays on both sides alike. The wait only has to tell
+// "late" from "never". Under the race detector, with every package's test binary on the same CPUs, monitor
+// passes have been seen to run seconds apart and one exchange to take thirteen seconds; a minute is several
+// times the worst seen, and a mutant that never reaches the state still fails here.
+const liveness = 60 * time.Second
+
+// directDecision is the monitor's own bookkeeping for one direct peer: when it last promoted and demoted
+// it, how many demotions it has made, and when it last saw evidence the path works. Every stamp is the
+// `now` of the monitor pass that set it, so timing asserted on these is the code's, not the test's.
+func directDecision(tun *Tunnel, peerHex string) (demotes int, demotedAt, promotedAt, lastSeen time.Time) {
+	tun.mu.Lock()
+	defer tun.mu.Unlock()
+	if d := tun.direct[peerHex]; d != nil {
+		return d.demotes, d.demotedAt, d.promotedAt, d.lastSeen
+	}
+	return 0, time.Time{}, time.Time{}, time.Time{}
 }
 
 func waitFor(within time.Duration, cond func() bool) bool {

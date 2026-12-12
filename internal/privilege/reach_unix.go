@@ -12,3 +12,6 @@ func currentReach() Reach {
 	caps, _ := effectiveCaps()
 	return classifyUnix(os.Geteuid(), caps)
 }
+
+// unixReach: effective uid 0 is a reach a process here can hold; a Windows token is not.
+const unixReach, windowsReach = true, false

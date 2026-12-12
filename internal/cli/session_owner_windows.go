@@ -66,6 +66,7 @@ func windowsOwnerTrusted(owner, caller, dirOwner *windows.SID) bool {
 	if owner == nil || !owner.IsValid() {
 		return false
 	}
+	// privilege:ok a session record owner's SID, not this process's token
 	if owner.IsWellKnown(windows.WinLocalSystemSid) || owner.IsWellKnown(windows.WinBuiltinAdministratorsSid) {
 		return true
 	}

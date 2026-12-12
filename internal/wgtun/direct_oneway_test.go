@@ -199,9 +199,12 @@ func onewayOpts(dir string) Options {
 	// again, so only the train starts the device again, at its rearm (two minutes). Production's keepalive
 	// equals RekeyTimeout and keeps retrying. The rearm is compressed with the rest.
 	o.DirectRearmAfter = 10 * time.Second
-	// A cut pair's dial fails in seconds rather than the production half-minute, with room for the race
-	// detector, which slows the netstack's data path about a thousandfold (an exchange takes 3 s under it).
-	o.DialTimeout = 15 * time.Second
+	// A dial through the tunnel is given the liveness bound. The only dials here are the exchanges that
+	// assert a path carries (carried), the soak's, and describe's on a failure, so a long bound costs time only
+	// on a failure. A short one measured the host: the race detector slows the netstack's data path about a
+	// thousandfold, and with the other packages' binaries on the same CPUs a relayed dial has taken more than
+	// fifteen seconds and been refused as timed out (SOCKS rep 6) on a path that was carrying.
+	o.DialTimeout = liveness
 	o.PathStateDir = dir
 	return o
 }
@@ -267,8 +270,9 @@ func startSharedPairDelayed(t *testing.T, opts func(dir string) Options, delay t
 }
 
 // exchangeWithin bounds one exchange: three seconds under the race detector alone, and several times that
-// with the other pairs of a parallel run on the same CPUs.
-const exchangeWithin = 30 * time.Second
+// with the other pairs of a parallel run on the same CPUs; past thirty seconds on a loaded host. It is the
+// liveness bound: what an exchange proves is which path carried it, not how fast.
+const exchangeWithin = liveness
 
 // loudPast is every initiation or transport packet this node sent at anything but its box inside
 // [since, until): the two kinds a quiet end must not send. A handshake response (or a cookie) is allowed,
@@ -474,13 +478,14 @@ func (p *sharedPair) goDirectWith(t *testing.T, forA, forB Peer) {
 	if err := p.a.tun.SetDirectPeers([]Peer{forA}); err != nil {
 		t.Fatal(err)
 	}
-	time.Sleep(time.Second)
+	time.Sleep(time.Second) // a stagger between the two arms (see goDirectWith), an ordering and not a wait
 	if err := p.b.tun.SetDirectPeers([]Peer{forB}); err != nil {
 		t.Fatal(err)
 	}
 	// A row with no window goes direct on its first attempts. A windowed one meets only in windows both ends
 	// attend, and each window one end misses backs it off, as far as every sixteenth (attends).
-	if !waitFor(directBound(30*time.Second, forA), func() bool { return p.directEverywhere(t) }) {
+	// The base is liveness: a handshake on a starved host can miss several of WireGuard's five-second retries.
+	if !waitFor(directBound(liveness, forA), func() bool { return p.directEverywhere(t) }) {
 		t.Fatalf("the pair never went direct: %s", p.describe(t))
 	}
 }
@@ -624,22 +629,151 @@ func (p *sharedPair) settledDirect(t *testing.T, step string, within time.Durati
 	for _, e := range ends {
 		before[e.self], _, _, _ = peerTimes(e.self, e.far)
 	}
+	counted := sampleReceived(p)
 	settled := waitFor(within, func() bool {
 		return p.directEverywhere(t) && heardSincePromotion(p.a, p.b) && heardSincePromotion(p.b, p.a)
 	})
+	samples := counted.stop()
 	for _, e := range ends {
 		if demotes, _, _, _ := peerTimes(e.self, e.far); demotes > before[e.self] {
-			if blackhole, why := p.judgeWithdrawal(t, e.self, e.far); blackhole {
-				t.Fatalf("%s: %s: %s", step, why, p.describe(t))
-			} else {
-				t.Logf("%s: %s", step, why)
+			blackhole, why := p.judgeWithdrawal(t, e.self, e.far)
+			if blackhole {
+				demotes, _, _, _ := peerTimes(e.self, e.far)
+				stamps, ok := samples.withdrawals[e.self][demotes]
+				blackhole, why = p.rejudgeOnTheDevice(e.self, e.far, samples.samples[e.self], stamps, ok, why)
 			}
+			if blackhole {
+				t.Fatalf("%s: %s: %s", step, why, p.describe(t))
+			}
+			t.Logf("%s: %s", step, why)
 		}
 	}
 	if !settled {
 		t.Fatalf("%s: the pair did not settle direct, heard both ways since its promotion, within %v: %s",
 			step, within, p.describe(t))
 	}
+}
+
+// rxSample is what one end's device had counted from the far end at one moment.
+type rxSample struct {
+	at time.Time
+	rx uint64
+}
+
+// withdrawalStamps is the monitor's own bookkeeping for one withdrawal, read under the tunnel's lock at the
+// first sample that showed it: when the pass withdrew, and the last evidence it had seen then. The tunnel
+// keeps only the latest of each, and a pair that settles after a fallback promotes again (moving lastSeen),
+// so the pair is captured as it happens rather than read back at the end.
+type withdrawalStamps struct {
+	at, lastSeen time.Time
+}
+
+// rxSampler reads, for each end of a pair, the far peer's rx_bytes from its device on a short period, and the
+// monitor's stamps for each withdrawal, for rejudgeOnTheDevice. Nothing here decides anything; it records what
+// the device had counted and what the monitor had seen, and when.
+type rxSampler struct {
+	stopCh      chan struct{}
+	done        chan struct{}
+	samples     map[*natNode][]rxSample
+	withdrawals map[*natNode]map[int]withdrawalStamps
+}
+
+func sampleReceived(p *sharedPair) *rxSampler {
+	r := &rxSampler{stopCh: make(chan struct{}), done: make(chan struct{}), samples: map[*natNode][]rxSample{},
+		withdrawals: map[*natNode]map[int]withdrawalStamps{p.a: {}, p.b: {}}}
+	go func() {
+		defer close(r.done)
+		// Each sample is two device reads; a tenth of a second keeps dozens of them in the judged half of an
+		// eight-second window without adding a reader that competes with the monitor on a busy host.
+		tick := time.NewTicker(100 * time.Millisecond)
+		defer tick.Stop()
+		for {
+			for _, e := range []struct{ self, far *natNode }{{p.a, p.b}, {p.b, p.a}} {
+				_, rx := countersOf(e.self.tun, e.far.pubHex)
+				r.samples[e.self] = append(r.samples[e.self], rxSample{at: time.Now(), rx: rx})
+				demotes, at, _, lastSeen := peerTimes(e.self, e.far)
+				if _, seen := r.withdrawals[e.self][demotes]; !seen && demotes > 0 {
+					r.withdrawals[e.self][demotes] = withdrawalStamps{at: at, lastSeen: lastSeen}
+				}
+			}
+			select {
+			case <-r.stopCh:
+				return
+			case <-tick.C:
+			}
+		}
+	}()
+	return r
+}
+
+func (r *rxSampler) stop() *rxSampler {
+	close(r.stopCh)
+	<-r.done
+	return r
+}
+
+// rejudgeOnTheDevice takes a withdrawal judgeWithdrawal called a blackhole because the far end's packets were
+// handed to this end's device in the first half of the dead window, and asks the device. judgeWithdrawal's
+// "handed" is the NAT's stamp, before wireguard-go decrypts and counts a packet; its counter is the only thing
+// the monitor reads, and on a starved host wireguard-go's workers can sit on a handed packet for seconds. So:
+//
+//   - the device's counter went DOWN in the window: the peer was written back fresh under the path (one of our
+//     own writes), which throws away what was handed. That is a finding, and stays a blackhole.
+//   - the device COUNTED bytes from the far end in the first half of the window (growth between two samples
+//     that both lie in it), yet the monitor withdrew: the monitor had the evidence and did not keep the path,
+//     which is what the judge exists to catch. A blackhole.
+//   - otherwise the device had counted nothing from the far end by the time half the window remained: the
+//     monitor withdrew on what the device showed it, which is the silence the design falls back on, and the
+//     handed packets were still in wireguard-go. Reported, not failed.
+//
+// The monitor's own stamps are checked first: a withdrawal less than a window after the last evidence it saw
+// breaks the dead-path rule whatever the device did.
+func (p *sharedPair) rejudgeOnTheDevice(n, far *natNode, samples []rxSample, stamps withdrawalStamps, captured bool,
+	why string) (bool, string) {
+	n.tun.mu.Lock()
+	dead := orDur(n.tun.directDead, directDeadAfter)
+	n.tun.mu.Unlock()
+	if !captured {
+		return true, why + "; and the sampler did not see the withdrawal, so the monitor's stamps for it are unknown"
+	}
+	at, lastSeen := stamps.at, stamps.lastSeen
+	// A handshake between the withdrawal and the sample that caught it moves lastSeen past it; the stamps then
+	// say nothing about the withdrawal, and the device's counters below are what is left to judge by.
+	if !lastSeen.After(at) && at.Sub(lastSeen) < dead {
+		return true, fmt.Sprintf("%s; and the withdrawal came %v after the last evidence the monitor saw, inside the %v window",
+			why, at.Sub(lastSeen).Round(time.Millisecond), dead)
+	}
+	from, half := at.Add(-dead), at.Add(-dead/2)
+	var prev *rxSample
+	inWindow := 0
+	for i := range samples {
+		s := &samples[i]
+		if s.at.Before(from) || s.at.After(at) {
+			prev = nil
+			continue
+		}
+		inWindow++
+		if prev != nil {
+			if s.rx < prev.rx {
+				return true, fmt.Sprintf("%s; and the device's count from %s went down from %d to %d %v before the withdrawal: "+
+					"the peer was written back fresh under the path", why, far.addr, prev.rx, s.rx, at.Sub(s.at).Round(time.Millisecond))
+			}
+			if s.rx > prev.rx && !s.at.After(half) {
+				return true, fmt.Sprintf("%s; and the device had counted %d bytes from %s by %v before the withdrawal, so the "+
+					"monitor had the evidence", why, s.rx-prev.rx, far.addr, at.Sub(s.at).Round(time.Millisecond))
+			}
+		}
+		prev = s
+	}
+	if inWindow < 2 {
+		// Without two readings of the device inside the window there is nothing to set against the NAT's stamp.
+		return true, why + "; and the device was not read inside the window, so the handed packets cannot be told from a blackhole"
+	}
+	return false, fmt.Sprintf("%s withdrew the path (withdrawal on the dead-path rule, %v after the last evidence the "+
+		"monitor saw): packets from %s were handed to its device in the first half of the window, but the device had "+
+		"counted none of them there (%d readings), so the monitor withdrew on what the device showed it; the fallback "+
+		"the design makes on a host too busy to decrypt them in time", n.addr, at.Sub(lastSeen).Round(time.Millisecond),
+		far.addr, inWindow)
 }
 
 // directBound is how long a pair given these rows may take to go direct: at once for a row with no window,
@@ -770,12 +904,35 @@ func published(t *testing.T, dir string, self, far netip.Addr) (PathPeerRecord, 
 // what they publish.
 func (p *sharedPair) relayedEverywhere(t *testing.T) bool {
 	t.Helper()
-	ra, oka := published(t, p.dirA, p.a.addr, p.b.addr)
-	rb, okb := published(t, p.dirB, p.b.addr, p.a.addr)
-	return !routedTo(t, p.a.tun, p.b.pubHex, p.b.addr) && !routedTo(t, p.b.tun, p.a.pubHex, p.a.addr) &&
-		p.a.tun.PathTo(p.b.addr) == "relayed" && p.b.tun.PathTo(p.a.addr) == "relayed" &&
-		oka && okb && !ra.Promoted && ra.RouteEpoch == 0 && ra.Path == "relayed" &&
-		!rb.Promoted && rb.RouteEpoch == 0 && rb.Path == "relayed"
+	return len(p.notRelayed(t)) == 0
+}
+
+// notRelayed is every part of relayedEverywhere that does not hold yet, each end on its device, in its
+// tunnel and in its record, read at one moment. A failure message built from it says what was still
+// missing at the deadline, rather than what describe finds seconds later after its own exchanges.
+func (p *sharedPair) notRelayed(t *testing.T) []string {
+	t.Helper()
+	var out []string
+	for _, e := range []struct {
+		name      string
+		self, far *natNode
+		dir       string
+	}{{"a", p.a, p.b, p.dirA}, {"b", p.b, p.a, p.dirB}} {
+		if routedTo(t, e.self.tun, e.far.pubHex, e.far.addr) {
+			out = append(out, e.name+": the device routes the far /128 directly")
+		}
+		if got := e.self.tun.PathTo(e.far.addr); got != "relayed" {
+			out = append(out, e.name+": the tunnel says "+got)
+		}
+		r, ok := published(t, e.dir, e.self.addr, e.far.addr)
+		switch {
+		case !ok:
+			out = append(out, e.name+": no record for the far end")
+		case r.Promoted || r.RouteEpoch != 0 || r.Path != "relayed":
+			out = append(out, fmt.Sprintf("%s: the record says %q promoted=%v epoch=%d", e.name, r.Path, r.Promoted, r.RouteEpoch))
+		}
+	}
+	return out
 }
 
 func (p *sharedPair) directEverywhere(t *testing.T) bool {
@@ -812,6 +969,76 @@ func (p *sharedPair) describe(t *testing.T) string {
 		routedTo(t, p.b.tun, p.a.pubHex, p.a.addr), rb.Path, rb.Promoted,
 		ab, errAB, ba, errBA, p.a.nat.droppedFrom(p.b.endpoint(t)), p.b.nat.droppedFrom(p.a.endpoint(t)), p.devices(t),
 		times(p.a, p.b), times(p.b, p.a), notes)
+}
+
+// holdTracker samples, from a cut on, the two numbers a silence check needs and the tunnel overwrites: the
+// end of each end's quiet hold after its first withdrawal since the cut (only ever lengthened while it runs,
+// then forgotten) and each end's first promotion after that withdrawal (the tunnel keeps only the last). A
+// hold read once the end has withdrawn again belongs to a later period and is not taken. The stamps it records
+// are the monitors' own, so a sample taken late still records the right instant; it only has to be taken
+// before the value is overwritten, which for a promotion is a whole dead-path window later, and it says so if
+// it was not.
+type holdTracker struct {
+	once   sync.Once
+	stopCh chan struct{}
+	done   chan struct{}
+	holds  map[*natNode]time.Time
+	first  map[*natNode]time.Time
+	missed []string
+}
+
+func trackHolds(p *sharedPair, cut time.Time, cutDemotes map[*natNode]int) *holdTracker {
+	h := &holdTracker{stopCh: make(chan struct{}), done: make(chan struct{}), holds: map[*natNode]time.Time{},
+		first: map[*natNode]time.Time{}}
+	ends := []struct{ self, far *natNode }{{p.a, p.b}, {p.b, p.a}}
+	sample := func() {
+		for _, e := range ends {
+			// One read under the tunnel's lock, so a hold and the demotion count it is judged by agree.
+			e.self.tun.mu.Lock()
+			end := e.self.tun.holds[e.far.pubHex]
+			var demotes int
+			var up time.Time
+			if d := e.self.tun.direct[e.far.pubHex]; d != nil {
+				demotes, up = d.demotes, d.promotedAt
+			}
+			e.self.tun.mu.Unlock()
+			if demotes == cutDemotes[e.self]+1 && end.After(h.holds[e.self]) {
+				h.holds[e.self] = end
+			}
+			if !h.first[e.self].IsZero() || !up.After(cut) {
+				continue
+			}
+			if demotes > cutDemotes[e.self]+1 {
+				h.missed = append(h.missed, e.self.addr.String())
+			}
+			h.first[e.self] = up
+		}
+	}
+	go func() {
+		defer close(h.done)
+		tick := time.NewTicker(20 * time.Millisecond)
+		defer tick.Stop()
+		for {
+			sample()
+			select {
+			case <-h.stopCh:
+				sample()
+				return
+			case <-tick.C:
+			}
+		}
+	}()
+	return h
+}
+
+// stop ends the sampling and returns each end's hold end and first promotion since the cut (zero if none).
+func (h *holdTracker) stop() (holds, first map[*natNode]time.Time, err error) {
+	h.once.Do(func() { close(h.stopCh) })
+	<-h.done
+	if len(h.missed) > 0 {
+		return nil, nil, fmt.Errorf("the sampler missed a promotion that was withdrawn again before it looked, at %v", h.missed)
+	}
+	return h.holds, h.first, nil
 }
 
 // rowShape is the kind of row the plane sends for a pair: a direct row with no window (a plane from before
@@ -900,7 +1127,7 @@ func TestOneWay_ADirectPathThatDiesOneWayFallsBackOnBothEnds(t *testing.T) {
 			forA, forB := rowsFor(t, tc.shape, p)
 			p.goDirectWith(t, forA, forB)
 			t.Logf("direct %v after the pair started", time.Since(began).Round(time.Millisecond))
-			p.settledDirect(t, "before the cut", directBound(30*time.Second+3*opts("").DirectDeadAfter, forA))
+			p.settledDirect(t, "before the cut", directBound(liveness+3*opts("").DirectDeadAfter, forA))
 			p.carried(t, "before the cut", leg.direct, exchangeWithin)
 			oa := startRouteOracle(p.a.tun, p.dirA, p.a.addr, p.b.addr)
 			ob := startRouteOracle(p.b.tun, p.dirB, p.b.addr, p.a.addr)
@@ -914,17 +1141,54 @@ func TestOneWay_ADirectPathThatDiesOneWayFallsBackOnBothEnds(t *testing.T) {
 					t.Fatal("no transport packet was recorded from a direct end, so the silence check would pass on absence")
 				}
 			}
-			if tc.aToB {
-				p.b.nat.cutFrom(p.a.endpoint(t))
+			// The cut is made under both tunnels' locks, and only while both ends still route each other directly:
+			// on a starved host an end can fall back between the settle above and this line (the design's
+			// fallback, judged by settledDirect), and a cut made then would count a withdrawal from before it as
+			// one of its own. The demotion counts read here are therefore exactly the ones before the cut. The NAT
+			// cut takes only the bind's lock, which nothing holding a tunnel's lock waits for.
+			aEnd, bEnd := p.a.endpoint(t), p.b.endpoint(t)
+			cutDemotes := map[*natNode]int{}
+			cutWhileDirect := func() bool {
+				p.a.tun.mu.Lock()
+				defer p.a.tun.mu.Unlock()
+				p.b.tun.mu.Lock()
+				defer p.b.tun.mu.Unlock()
+				da, db := p.a.tun.direct[p.b.pubHex], p.b.tun.direct[p.a.pubHex]
+				if da == nil || db == nil || !da.promoted || !db.promoted {
+					return false
+				}
+				cutDemotes[p.a], cutDemotes[p.b] = da.demotes, db.demotes
+				if tc.aToB {
+					p.b.nat.cutFrom(aEnd)
+				}
+				if tc.bToA {
+					p.a.nat.cutFrom(bEnd)
+				}
+				return true
 			}
-			if tc.bToA {
-				p.a.nat.cutFrom(p.b.endpoint(t))
+			if !cutWhileDirect() {
+				t.Logf("the pair fell back between the settle and the cut; settling it again")
+				p.settledDirect(t, "before the cut, again", directBound(liveness+3*opts("").DirectDeadAfter, forA))
+				if !cutWhileDirect() {
+					t.Fatalf("the pair fell back between the settle and the cut twice: %s", p.describe(t))
+				}
 			}
+			cut = time.Now()
+			track := trackHolds(p, cut, cutDemotes)
+			t.Cleanup(func() { _, _, _ = track.stop() })
 
 			// The end that stops hearing withdraws first; the far end follows once the first goes quiet. Each
 			// notices within the dead-path window and two ticks, after the other's last packet, which is when
-			// the other's quiet write lands: two of those, and room for slow writes on a loaded box.
-			bound := 2*(dead+2*tick) + 6*time.Second
+			// the other's quiet write lands: two of those, and room for slow writes, on an idle host (design).
+			// That sum is a measurement to report, not the bound of the wait. On a host starved of CPU the
+			// monitors' passes, the quiet writes and the packets between the ends all run late, and the old
+			// wall-clock bound read that as a pair that never fell back. So the wait is on the state, bounded only
+			// to tell late from never, and the timing that IS the property is asserted after it on the monitors'
+			// own stamps: each end withdrew once, on the dead-path rule, a whole window after the last evidence
+			// it saw (never early), and each end then held silent (the check further down), which is what lets
+			// the far end's evidence run out. A far end that kept hearing keepalives would never withdraw, and
+			// fails the wait; one that withdrew for another reason fails the stamps.
+			design := 2*(dead+2*tick) + 6*time.Second
 			withdrew := map[*natNode]time.Time{}
 			quiet := map[*natNode]time.Time{} // when the peer was seen written back silent on the device
 			watch := func() {
@@ -939,21 +1203,28 @@ func TestOneWay_ADirectPathThatDiesOneWayFallsBackOnBothEnds(t *testing.T) {
 					}
 				}
 			}
-			if !waitFor(bound, func() bool { watch(); return p.relayedEverywhere(t) }) {
-				t.Fatalf("%v after the cut the pair is not relayed on both ends: %s", time.Since(cut).Round(time.Millisecond), p.describe(t))
+			var missing []string
+			if !waitFor(liveness, func() bool { watch(); missing = p.notRelayed(t); return len(missing) == 0 }) {
+				t.Fatalf("%v after the cut the pair is not relayed on both ends (missing at the deadline: %s): %s",
+					time.Since(cut).Round(time.Millisecond), strings.Join(missing, "; "), p.describe(t))
 			}
-			if !waitFor(2*time.Second, func() bool { watch(); return len(quiet) == 2 }) {
+			if !waitFor(liveness, func() bool { watch(); return len(quiet) == 2 }) {
 				t.Fatalf("a withdrawal did not write the peer back silent: quiet %v", quiet)
 			}
-			t.Logf("both ends relayed %v after the cut (a at %v, b at %v)", time.Since(cut).Round(time.Millisecond),
-				withdrew[p.a].Sub(cut).Round(time.Millisecond), withdrew[p.b].Sub(cut).Round(time.Millisecond))
-			time.Sleep(100 * time.Millisecond) // each hold is anchored again when its quiet write returns
-			holds := map[*natNode]time.Time{p.a: holdEnd(p.a, p.b), p.b: holdEnd(p.b, p.a)}
-			for n, end := range holds {
-				// The withdrawal is observed by polling, after the decision the hold is counted from.
-				if end.Sub(withdrew[n]) < p.a.tun.quietHold()-time.Second {
-					t.Fatalf("a hold ends %v after its withdrawal, want at least %v", end.Sub(withdrew[n]), p.a.tun.quietHold())
+			t.Logf("both ends relayed %v after the cut (a at %v, b at %v; %v by design on an idle host)",
+				time.Since(cut).Round(time.Millisecond), withdrew[p.a].Sub(cut).Round(time.Millisecond),
+				withdrew[p.b].Sub(cut).Round(time.Millisecond), design)
+			demotedAt := map[*natNode]time.Time{}
+			for _, e := range []struct{ self, far *natNode }{{p.a, p.b}, {p.b, p.a}} {
+				demotes, at, _, lastSeen := peerTimes(e.self, e.far)
+				if demotes != cutDemotes[e.self]+1 {
+					t.Fatalf("%s withdrew %d times after the cut, want once: %s", e.self.addr, demotes-cutDemotes[e.self], p.describe(t))
 				}
+				if at.Sub(lastSeen) < dead {
+					t.Fatalf("%s withdrew %v after the last evidence it saw, inside the %v dead-path window, so not on the "+
+						"silence: %s", e.self.addr, at.Sub(lastSeen).Round(time.Millisecond), dead, p.describe(t))
+				}
+				demotedAt[e.self] = at
 			}
 
 			// The relay carries the data at once, both ways. The holds are short in this test, so the relay
@@ -970,11 +1241,26 @@ func TestOneWay_ADirectPathThatDiesOneWayFallsBackOnBothEnds(t *testing.T) {
 			p.b.nat.healFrom(p.a.endpoint(t))
 			// The pair goes direct again once a hold is over: at once for a row with no window, and at the next
 			// window both ends attend for the others, which the backoff may have pushed out to every sixteenth.
-			healBound := directBound(3*dead+20*time.Second, forA)
+			// The bound is liveness on top of the design's (the hold, then the row's schedule): the property is that
+			// the pair goes direct again, and whether it waited out its hold is asserted from the packet log below.
+			healBound := directBound(3*dead+liveness, forA)
 			if !waitFor(healBound, func() bool { return p.directEverywhere(t) }) {
 				t.Fatalf("the healed path was never promoted again on both ends: %s", p.describe(t))
 			}
-			promoted := map[*natNode]time.Time{p.a: promotedAt(p.a, p.b), p.b: promotedAt(p.b, p.a)}
+			// Each end's quiet hold, as the tunnel itself recorded it (the decision's, lengthened when its quiet
+			// write returned), and its FIRST promotion since the cut. A handshake inside a hold ends it at once
+			// (TestOneWay_AHandshakeInsideTheHoldPromotesAtOnce), and a pair can promote, flap and promote again
+			// before it settles; the promotion stamp the tunnel keeps is the last one, so judging the silence up
+			// to it would count what an end legitimately sent while promoted in between.
+			holds, promoted, err := track.stop()
+			if err != nil {
+				t.Fatalf("%v: %s", err, p.describe(t))
+			}
+			for n, end := range holds {
+				if end.Sub(demotedAt[n]) < p.a.tun.quietHold() {
+					t.Fatalf("a hold ends %v after its withdrawal, want at least %v", end.Sub(demotedAt[n]), p.a.tun.quietHold())
+				}
+			}
 			t.Logf("direct again %v after the heal (holds ended %v / %v after it, promotions %v / %v after it)",
 				time.Since(healed).Round(time.Millisecond), holds[p.a].Sub(healed).Round(time.Millisecond),
 				holds[p.b].Sub(healed).Round(time.Millisecond), promoted[p.a].Sub(healed).Round(time.Millisecond),
@@ -984,7 +1270,7 @@ func TestOneWay_ADirectPathThatDiesOneWayFallsBackOnBothEnds(t *testing.T) {
 			// until its hold ended or it promoted again, whichever came first.
 			for _, n := range []*natNode{p.a, p.b} {
 				until := holds[n]
-				if promoted[n].Before(until) {
+				if !promoted[n].IsZero() && promoted[n].Before(until) {
 					until = promoted[n]
 				}
 				if loud := p.loudPast(t, n, quiet[n], until); len(loud) > 0 {
@@ -1050,11 +1336,11 @@ func TestOneWay_AWithdrawalIsJudgedSilenceOrBlackhole(t *testing.T) {
 			if err := p.a.tun.SetDirectPeers([]Peer{directRowTo(t, p.b)}); err != nil {
 				t.Fatal(err)
 			}
-			time.Sleep(time.Second)
+			time.Sleep(time.Second) // a stagger between the two arms (see goDirectWith), an ordering and not a wait
 			if err := p.b.tun.SetDirectPeers([]Peer{directRowTo(t, p.a)}); err != nil {
 				t.Fatal(err)
 			}
-			if !waitFor(20*time.Second, func() bool { pass(time.Now()); return p.directEverywhere(t) }) {
+			if !waitFor(liveness, func() bool { pass(time.Now()); return p.directEverywhere(t) }) {
 				t.Fatalf("the pair never went direct: %s", p.devices(t))
 			}
 			from := p.b.endpoint(t)
@@ -1100,7 +1386,7 @@ func TestOneWay_AWithdrawalIsJudgedSilenceOrBlackhole(t *testing.T) {
 			// is never read as this fault's evidence. The bound is liveness: b sends every fifth of a
 			// second.
 			held := 0
-			if !waitFor(dead+30*time.Second, func() bool {
+			if !waitFor(dead+liveness, func() bool {
 				now := time.Now()
 				passOne(p.b, now)
 				_, _, _, last := peerTimes(p.a, p.b)
@@ -1164,8 +1450,7 @@ func TestOneWay_AHandshakeInsideTheHoldPromotesAtOnce(t *testing.T) {
 	if a.tun.PathTo(b.addr) != "relayed" {
 		t.Fatalf("a did not withdraw a path it stopped hearing: %+v", a.tun.DirectPeers())
 	}
-	time.Sleep(100 * time.Millisecond)
-	if !waitFor(time.Second, func() bool { st, _ := stateOf(a.tun, b.addr); return st.Punch.Phase == PunchResting }) {
+	if !waitFor(liveness, func() bool { st, _ := stateOf(a.tun, b.addr); return st.Punch.Phase == PunchResting }) {
 		t.Fatalf("a withdrawn peer is not resting: %+v", a.tun.DirectPeers())
 	}
 	a.nat.healFrom(b.endpoint(t))
@@ -1175,7 +1460,9 @@ func TestOneWay_AHandshakeInsideTheHoldPromotesAtOnce(t *testing.T) {
 		a.endpoint(t) + "\nallowed_ip=" + a.addr.String() + "/128\npersistent_keepalive_interval=1\n"); err != nil {
 		t.Fatal(err)
 	}
-	if !waitFor(2*device.RekeyTimeout, func() bool {
+	// a's hold is three hour-long ticks, so however long the handshake takes on a loaded host it completes
+	// inside the hold; the wait is only a liveness bound, and the hold cleared below is what proves "at once".
+	if !waitFor(liveness, func() bool {
 		pump(time.Now())
 		return a.tun.PathTo(b.addr) == pathDirectLocal
 	}) {
@@ -1226,11 +1513,11 @@ func TestOneWay_AfterACutBothWaysTheOpenerRestartsFirst(t *testing.T) {
 	if err := p.a.tun.SetDirectPeers([]Peer{directRowTo(t, p.b)}); err != nil {
 		t.Fatal(err)
 	}
-	time.Sleep(time.Second)
+	time.Sleep(time.Second) // a stagger between the two arms (see goDirectWith), an ordering and not a wait
 	if err := p.b.tun.SetDirectPeers([]Peer{directRowTo(t, p.a)}); err != nil {
 		t.Fatal(err)
 	}
-	if !waitFor(20*time.Second, func() bool { pass(time.Now()); return p.directEverywhere(t) }) {
+	if !waitFor(liveness, func() bool { pass(time.Now()); return p.directEverywhere(t) }) {
 		t.Fatalf("the pair never went direct: %s", p.devices(t))
 	}
 
@@ -1246,7 +1533,7 @@ func TestOneWay_AfterACutBothWaysTheOpenerRestartsFirst(t *testing.T) {
 	if _, err := afterSilence(lastPass, time.Hour, p.a.tun, p.b.tun); err != nil {
 		t.Fatal(err)
 	}
-	if !waitFor(2*time.Second, func() bool { return p.relayedEverywhere(t) }) {
+	if !waitFor(liveness, func() bool { return p.relayedEverywhere(t) }) { // the passes decided; this waits for their writes
 		t.Fatalf("the two ends did not both withdraw: %s", p.devices(t))
 	}
 	// On the silence, not on the backstop: a pass an hour on that still counted the bytes heard before the cut
@@ -1264,7 +1551,9 @@ func TestOneWay_AfterACutBothWaysTheOpenerRestartsFirst(t *testing.T) {
 
 	// Pass both ends the instant the opener's (a's) hold is over, and on from there on the same clock.
 	opensAt := holdEnd(p.a, p.b).Add(time.Millisecond)
-	if !waitFor(2*device.RekeyTimeout+3*time.Second, func() bool {
+	// The two holds are an hour apart on this clock, so a slow handshake cannot carry the passes into b's
+	// hold end; the order is proved by b's initiations below, and the wait is only a liveness bound.
+	if !waitFor(liveness, func() bool {
 		pass(opensAt.Add(time.Since(healed)))
 		return p.directEverywhere(t)
 	}) {
@@ -1315,11 +1604,11 @@ func TestOneWay_AShortLivedPathWaitsForItsWindowItDoesNotGiveUp(t *testing.T) {
 	if err := p.a.tun.SetDirectPeers([]Peer{forA}); err != nil {
 		t.Fatal(err)
 	}
-	time.Sleep(time.Second)
+	time.Sleep(time.Second) // a stagger between the two arms (see goDirectWith), an ordering and not a wait
 	if err := p.b.tun.SetDirectPeers([]Peer{forB}); err != nil {
 		t.Fatal(err)
 	}
-	if !waitFor(30*time.Second, func() bool { pass(time.Now()); return p.directEverywhere(t) }) {
+	if !waitFor(liveness, func() bool { pass(time.Now()); return p.directEverywhere(t) }) {
 		t.Fatalf("the pair never went direct: %s", p.devices(t))
 	}
 
@@ -1335,7 +1624,7 @@ func TestOneWay_AShortLivedPathWaitsForItsWindowItDoesNotGiveUp(t *testing.T) {
 	if _, err := afterSilence(lastPass, 30*time.Second, p.a.tun, p.b.tun); err != nil {
 		t.Fatal(err)
 	}
-	if !waitFor(2*time.Second, func() bool { return p.relayedEverywhere(t) }) {
+	if !waitFor(liveness, func() bool { return p.relayedEverywhere(t) }) { // the passes decided; this waits for their writes
 		t.Fatalf("the two ends did not both withdraw: %s", p.devices(t))
 	}
 	ends := []struct{ self, far *natNode }{{p.a, p.b}, {p.b, p.a}}
@@ -1376,7 +1665,9 @@ func TestOneWay_AShortLivedPathWaitsForItsWindowItDoesNotGiveUp(t *testing.T) {
 			t.Fatalf("%s in its window reads %+v, want punching with its one attempt", e.self.addr, st.Punch)
 		}
 	}
-	if !waitFor(30*time.Second, func() bool {
+	// The phase is the state under test; how long the window lasts is the tunnel's, so the wait is only a
+	// liveness bound.
+	if !waitFor(liveness, func() bool {
 		pass(time.Now())
 		for _, e := range ends {
 			if st, _ := stateOf(e.self.tun, e.far.addr); st.Punch.Phase != PunchGaveUp {
@@ -1676,8 +1967,11 @@ func TestOneWay_AFarEndThatKeepsInitiatingCannotHoldAPathOpen(t *testing.T) {
 
 	// b's packets stop reaching a. a withdraws; then a behaves like a far end that never goes quiet.
 	p.a.nat.cutFrom(p.b.endpoint(t))
-	if !waitFor(dead+3*time.Second, func() bool { return p.a.tun.PathTo(p.b.addr) == "relayed" }) {
+	if !waitFor(liveness, func() bool { return p.a.tun.PathTo(p.b.addr) == "relayed" }) {
 		t.Fatalf("a never withdrew a path it stopped hearing: %s", p.describe(t))
+	}
+	if _, demotedAt, _, lastSeen := peerTimes(p.a, p.b); demotedAt.Sub(lastSeen) < dead {
+		t.Fatalf("a withdrew %v after the last evidence it saw, inside the %v window: %s", demotedAt.Sub(lastSeen), dead, p.describe(t))
 	}
 	stop := make(chan struct{})
 	done := make(chan struct{})
@@ -1694,14 +1988,17 @@ func TestOneWay_AFarEndThatKeepsInitiatingCannotHoldAPathOpen(t *testing.T) {
 	}()
 	defer func() { close(stop); <-done }()
 
-	// The control: two dead-path windows on, the initiations alone have kept b's evidence fresh.
+	// The control: two dead-path windows on, the initiations alone have kept b's evidence fresh. This sleep is
+	// the property's own window, not a wait for something to happen, so it stays on the wall clock; its margin
+	// is an initiation every RekeyTimeout (5 s) against b's eight-second dead window.
 	time.Sleep(2 * dead)
 	if p.b.tun.PathTo(p.a.addr) != "direct-local" {
 		t.Fatalf("b withdrew before the backstop was shortened, so this proves nothing about it: %s", p.describe(t))
 	}
-	// WireGuard sends at most one initiation per RekeyTimeout (5 s), so give it one and a margin.
+	// WireGuard sends at most one initiation per RekeyTimeout (5 s); the wait is for one to arrive, bounded
+	// only to tell a slow sender from none.
 	_, rxBefore := peerCounters(t, p.b.tun, p.a.pubHex)
-	if !waitFor(device.RekeyTimeout+2*time.Second, func() bool {
+	if !waitFor(liveness, func() bool {
 		_, rx := peerCounters(t, p.b.tun, p.a.pubHex)
 		return rx > rxBefore
 	}) {
@@ -1711,8 +2008,13 @@ func TestOneWay_AFarEndThatKeepsInitiatingCannotHoldAPathOpen(t *testing.T) {
 	p.b.tun.mu.Lock()
 	p.b.tun.directProof = 3 * time.Second
 	p.b.tun.mu.Unlock()
-	if !waitFor(2*time.Second, func() bool { return p.relayedEverywhere(t) }) {
-		t.Fatalf("a path with no completed handshake for longer than the bound was kept: %s", p.describe(t))
+	// b's next pass is past the shortened bound already, so it withdraws there. The wait is for that pass and
+	// its write, bounded only to tell late from never; that it was the backstop and not silence that withdrew
+	// the path is asserted from b's own note at the end.
+	var missing []string
+	if !waitFor(liveness, func() bool { missing = p.notRelayed(t); return len(missing) == 0 }) {
+		t.Fatalf("a path with no completed handshake for longer than the bound was kept (missing at the deadline: %s): %s",
+			strings.Join(missing, "; "), p.describe(t))
 	}
 
 	// And it stays withdrawn, tick after tick, for a dead-path window and an initiation more of them arriving:
@@ -1722,16 +2024,23 @@ func TestOneWay_AFarEndThatKeepsInitiatingCannotHoldAPathOpen(t *testing.T) {
 		defer p.b.tun.mu.Unlock()
 		return p.b.tun.direct[p.a.pubHex].demotes
 	}
+	// The stretch is at least the window and an initiation, and it lasts until an initiation has actually
+	// arrived since the withdrawal: on a starved host the next one can come later than RekeyTimeout, and a
+	// stretch with nothing arriving would prove nothing. Bounded by liveness to tell a slow sender from none.
 	_, rxAtWithdrawal := peerCounters(t, p.b.tun, p.a.pubHex)
-	until := time.Now().Add(dead + device.RekeyTimeout)
-	for time.Now().Before(until) {
+	from := time.Now()
+	arrived := false
+	for !arrived || time.Since(from) < dead+device.RekeyTimeout {
 		if routedTo(t, p.b.tun, p.a.pubHex, p.a.addr) || p.b.tun.PathTo(p.a.addr) != "relayed" || demotes() != 1 {
 			t.Fatalf("the withdrawn path came back with no handshake (demotes %d): %s", demotes(), p.describe(t))
 		}
+		if _, rx := peerCounters(t, p.b.tun, p.a.pubHex); rx > rxAtWithdrawal {
+			arrived = true
+		}
+		if time.Since(from) > liveness {
+			t.Fatal("nothing arrived from a after b withdrew, so staying withdrawn proves nothing")
+		}
 		time.Sleep(50 * time.Millisecond)
-	}
-	if _, rx := peerCounters(t, p.b.tun, p.a.pubHex); rx == rxAtWithdrawal {
-		t.Fatal("nothing arrived from a after b withdrew, so staying withdrawn proves nothing")
 	}
 	// And the withdrawal was the backstop's, not a gap in the initiations long enough to read as silence.
 	p.notesMu.Lock()
@@ -1830,7 +2139,13 @@ func TestOneWay_TheQuietHoldSurvivesAReArmAndAReinstall(t *testing.T) {
 		t.Fatalf("a did not withdraw: %+v", a.tun.DirectPeers())
 	}
 	hold := a.tun.quietHold()
-	time.Sleep(100 * time.Millisecond) // the quiet write lands under the peer-write lock after the pass
+	// The quiet write lands under the peer-write lock after the pass: wait for the device to show it.
+	if !waitFor(liveness, func() bool {
+		present, ka, allowed := peerSection(t, a.tun, b.pubHex)
+		return present && ka == "0" && len(allowed) == 0
+	}) {
+		t.Fatal("the withdrawal never wrote the peer back silent")
+	}
 	mark := time.Now()
 	assertSilent("after the withdrawal")
 
@@ -1861,6 +2176,8 @@ func TestOneWay_TheQuietHoldSurvivesAReArmAndAReinstall(t *testing.T) {
 	}
 	pump(withdrawnAt.Add(hold / 2))
 	assertSilent("a re-create inside the hold")
+	// A grace for anything the device had already queued to show up in the log. A starved host can only
+	// shorten what it shows, so this can let a send slip past, never fail a silent end.
 	time.Sleep(300 * time.Millisecond)
 	if !silentSince(mark) {
 		t.Fatal("a sent at the far end inside its quiet hold")
@@ -1869,7 +2186,7 @@ func TestOneWay_TheQuietHoldSurvivesAReArmAndAReinstall(t *testing.T) {
 	// Past the hold, the train resumes: an attempt is aimed at b.
 	resume := time.Now()
 	pump(time.Now().Add(time.Hour + 2*hold))
-	if !waitFor(2*time.Second, func() bool { return !silentSince(resume) }) {
+	if !waitFor(liveness, func() bool { return !silentSince(resume) }) {
 		t.Fatalf("the train never resumed after the hold: %+v", a.tun.DirectPeers())
 	}
 }
@@ -1974,7 +2291,7 @@ func TestOneWay_HealthyPathsOutliveTheBackstop(t *testing.T) {
 			if _, err := tryExchange(t, busy.a, busy.b, "B|", exchangeWithin); err == nil { // never ends the test
 				exchanged++
 			}
-			time.Sleep(time.Second)
+			time.Sleep(time.Second) // the busy pair's pacing, not a wait for state
 		}
 	}()
 
@@ -2000,7 +2317,7 @@ func TestOneWay_HealthyPathsOutliveTheBackstop(t *testing.T) {
 			}
 			proofs[e.name][proven] = true
 		}
-		time.Sleep(500 * time.Millisecond)
+		time.Sleep(500 * time.Millisecond) // the soak's sampling period; the soak's length is the property
 	}
 	close(stop)
 	<-done

@@ -269,6 +269,7 @@ const hostContainState = "/run/whisper/contain"
 // only in a user namespace of its own, say) gets "" and no error: it is not the run, and no such helper
 // takes a lock or a containment.
 func RootRunState() (string, error) {
+	// privilege:ok a test helper picks root's run dir only as uid 0: scope, not reach
 	if os.Geteuid() != 0 {
 		return "", nil
 	}

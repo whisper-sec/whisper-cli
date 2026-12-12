@@ -107,6 +107,7 @@ func apply(path string, wantDir bool, inheritance uint32, withUser bool) error {
 		}
 		return fmt.Errorf("%s is a directory: HardenDir is the one that takes those", path)
 	}
+	// privilege:ok the SYSTEM ACE written into a hardened ACL, not this process's token
 	sys, err := windows.CreateWellKnownSid(windows.WinLocalSystemSid)
 	if err != nil {
 		return fmt.Errorf("LocalSystem SID: %w", err)
@@ -228,6 +229,7 @@ func IsPrivilegedSID(sid *windows.SID) bool {
 	if sid == nil {
 		return false
 	}
+	// privilege:ok a trustee SID in an ACL, not this process's token
 	if sid.IsWellKnown(windows.WinLocalSystemSid) || sid.IsWellKnown(windows.WinBuiltinAdministratorsSid) {
 		return true
 	}

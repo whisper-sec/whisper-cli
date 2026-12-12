@@ -56,6 +56,7 @@ func RedirectRunState(dir string) {
 var lockOwner = 0
 
 // isPrivileged says whether this process can open lock files (it is their owner). A var for tests.
+// privilege:ok the lock files' owner uid, compared as an owner (a seam for tests), not reach
 var isPrivileged = func() bool { return os.Geteuid() == lockOwner }
 
 // AgentLock is a held lock; Release it when the command stops serving the agent.

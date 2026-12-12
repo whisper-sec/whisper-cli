@@ -181,10 +181,11 @@ func TestTunnel_EndToEndEgress(t *testing.T) {
 	}
 
 	// Dial the echo backend (an IP literal so the test needs no in-tunnel resolver) through the
-	// client's SOCKS5 endpoint. The handshake completes lazily on the first packet, so retry.
+	// client's SOCKS5 endpoint. The handshake completes lazily on the first packet, so retry until
+	// the dial goes through; the deadline only tells a slow host from a tunnel that never carries.
 	target := net.JoinHostPort(srv.serverIP.String(), strconv.Itoa(echoPort))
 	var conn net.Conn
-	deadline := time.Now().Add(10 * time.Second)
+	deadline := time.Now().Add(liveness)
 	for {
 		conn, err = socks5Dial(tun.Addr(), target)
 		if err == nil {
@@ -202,7 +203,7 @@ func TestTunnel_EndToEndEgress(t *testing.T) {
 		t.Fatalf("write through tunnel: %v", err)
 	}
 	buf := make([]byte, len(msg))
-	_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+	_ = conn.SetReadDeadline(time.Now().Add(liveness)) // liveness: the echo either comes back or the read hangs
 	if _, err := io.ReadFull(conn, buf); err != nil {
 		t.Fatalf("read echo through tunnel: %v", err)
 	}
@@ -211,7 +212,7 @@ func TestTunnel_EndToEndEgress(t *testing.T) {
 	}
 
 	// After a successful handshake the tunnel must report healthy (the status signal).
-	if !waitHealthy(tun, 5*time.Second) {
+	if !waitHealthy(tun, liveness) {
 		t.Fatal("tunnel never reported Healthy() after a successful handshake")
 	}
 }
@@ -268,9 +269,16 @@ func TestTunnel_ReconnectOnDeadHandshake(t *testing.T) {
 	_ = endpoint
 }
 
-// tunEndpointForReconnect starts the tunnel, lets it go healthy, then closes the server device
-// so handshakes can no longer renew; with a short DeadAfter the monitor must force ≥1 reconnect.
-// It asserts the local endpoint string never changes across the heal attempt.
+// tunEndpointForReconnect starts the tunnel, waits for its first handshake, then closes the server
+// device so handshakes can no longer renew; with a short DeadAfter the monitor must force a
+// reconnect. It asserts the local endpoint string never changes across the heal attempt.
+//
+// Both waits are on state, not on a time. The first handshake is required rather than hoped for:
+// without it the tunnel is dead from the start and the test would never see a stale one. And the
+// reconnect is waited for, not timed: the monitor forces it on its first pass past DeadAfter, with
+// no backoff before the first attempt, so on an idle host it comes within half a second; on a host
+// starved of CPU the passes themselves run late. The bound (liveness) is there to tell late from
+// never, which is the claim the failure message makes: a monitor that never reconnects fails it.
 func tunEndpointForReconnect(t *testing.T, cfg Config, srv *serverSide) string {
 	t.Helper()
 	tun, err := Start(cfg, Options{
@@ -283,37 +291,29 @@ func tunEndpointForReconnect(t *testing.T, cfg Config, srv *serverSide) string {
 	t.Cleanup(tun.Stop)
 	endpoint := tun.Endpoint()
 
-	// Let the first handshake land (best-effort - even if it doesn't, an all-dead tunnel still
-	// exercises the reconnect path, which is the point).
-	waitHealthy(tun, 3*time.Second)
+	// Let the first handshake land: WireGuard resends a lost initiation every RekeyTimeout (5 s).
+	ctx, cancel := context.WithTimeout(context.Background(), liveness)
+	defer cancel()
+	if !tun.waitFirstHandshake(ctx) {
+		t.Fatal("the tunnel never completed its first handshake with the server")
+	}
 
 	// Kill the server: no more handshakes can renew. The tunnel goes stale; the monitor must
 	// detect it (no fresh handshake past DeadAfter) and drive reconnect attempts.
 	srv.dev.Close()
 
-	deadline := time.Now().Add(6 * time.Second)
-	for time.Now().Before(deadline) {
-		if tun.Reconnects() >= 1 {
-			if tun.Endpoint() != endpoint {
-				t.Fatalf("local endpoint changed across a reconnect: %q -> %q (it must stay stable)", endpoint, tun.Endpoint())
-			}
-			return endpoint
-		}
-		time.Sleep(150 * time.Millisecond)
+	if !waitFor(liveness, func() bool { return tun.Reconnects() >= 1 }) {
+		t.Fatalf("monitor never drove a reconnect on a dead tunnel within %v (reconnects=%d) - stale tunnels would black-hole",
+			liveness, tun.Reconnects())
 	}
-	t.Fatalf("monitor never drove a reconnect on a dead tunnel (reconnects=%d) - stale tunnels would black-hole", tun.Reconnects())
+	if tun.Endpoint() != endpoint {
+		t.Fatalf("local endpoint changed across a reconnect: %q -> %q (it must stay stable)", endpoint, tun.Endpoint())
+	}
 	return endpoint
 }
 
 func waitHealthy(tun *Tunnel, within time.Duration) bool {
-	deadline := time.Now().Add(within)
-	for time.Now().Before(deadline) {
-		if tun.Healthy() {
-			return true
-		}
-		time.Sleep(100 * time.Millisecond)
-	}
-	return tun.Healthy()
+	return waitFor(within, tun.Healthy)
 }
 
 // TestNetDialer_HonoursContextCancel: the netstack dialer respects a cancelled ctx (so a Stop()
@@ -329,24 +329,40 @@ func TestNetDialer_HonoursContextCancel(t *testing.T) {
 	}
 	dev := device.NewDevice(tunDev, conn.NewDefaultBind(), device.NewLogger(device.LogLevelSilent, ""))
 	t.Cleanup(dev.Close)
-	d := &netDialer{stack: tnet, timeout: 2 * time.Second,
+	// The dialer's own timeout is an hour, so a dial that ignored the ctx would hang for an hour,
+	// not for a time a busy host could mistake for prompt: the bound below tells the two apart by
+	// orders of magnitude instead of racing a one-second clock.
+	d := &netDialer{stack: tnet, timeout: time.Hour,
 		names: &nameService{prefix: netip.MustParsePrefix(WellKnownNAT64Prefix)}}
 
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel() // already cancelled
 	start := time.Now()
-	if _, err := d.Dial(ctx, "[2a04:2a01:0:53::1]:80"); err == nil {
-		t.Fatal("dial on a cancelled ctx must error, not connect")
+	done := make(chan error, 1)
+	go func() {
+		c, err := d.Dial(ctx, "[2a04:2a01:0:53::1]:80")
+		if c != nil {
+			_ = c.Close()
+		}
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Fatal("dial on a cancelled ctx must error, not connect")
+		}
+	case <-time.After(liveness):
+		t.Fatalf("dial on a cancelled ctx did not return in %v - it must not wait out the dialer's timeout", liveness)
 	}
-	if time.Since(start) > 1*time.Second {
-		t.Fatalf("dial on a cancelled ctx took %v - it must return promptly", time.Since(start))
-	}
+	t.Logf("a dial on a cancelled ctx returned in %v", time.Since(start).Round(time.Millisecond))
 }
 
 // socks5Dial is a tiny inline SOCKS5 client (RFC 1928, no-auth, CONNECT by IP/DOMAIN) so the WG
 // tunnel test needs no extra dep. It tunnels through the local proxy at proxyAddr to target.
 func socks5Dial(proxyAddr, target string) (net.Conn, error) {
-	c, err := net.DialTimeout("tcp", proxyAddr, 5*time.Second)
+	// The proxy is on loopback, so the bound is liveness: a busy host's accept loop can run late,
+	// and a connect that never completes still fails here.
+	c, err := net.DialTimeout("tcp", proxyAddr, liveness)
 	if err != nil {
 		return nil, err
 	}

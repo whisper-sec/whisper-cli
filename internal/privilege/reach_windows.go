@@ -18,3 +18,6 @@ var currentReach = sync.OnceValue(func() Reach {
 	local := err == nil && u.User.Sid != nil && u.User.Sid.IsWellKnown(windows.WinLocalSystemSid)
 	return classifyWindows(local, tok.IsElevated())
 })
+
+// windowsReach: an elevated or LocalSystem token is a reach a process here can hold; uid 0 is not.
+const unixReach, windowsReach = false, true

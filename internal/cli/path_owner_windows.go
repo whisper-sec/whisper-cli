@@ -16,6 +16,7 @@ import (
 func pathOwner(path string) (peerid.ID, string, bool) {
 	sid, err := fileOwnerSID(path)
 	if err != nil || sid == nil || !sid.IsValid() ||
+		// privilege:ok a file owner's SID, not this process's token: SYSTEM names no person
 		sid.IsWellKnown(windows.WinLocalSystemSid) || sid.IsWellKnown(windows.WinBuiltinAdministratorsSid) {
 		return peerid.Unknown, "", false
 	}

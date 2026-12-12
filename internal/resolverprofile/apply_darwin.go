@@ -54,6 +54,7 @@ type darwinApplier struct{}
 
 // DetectHost: elevation is the only host fact macOS plans consume (forwarder
 // and resolved detection are Linux concerns).
+// privilege:ok the host plan writes system files only as uid 0 itself
 func (darwinApplier) DetectHost() Host { return Host{Elevated: darwinGeteuid() == 0} }
 
 func (a darwinApplier) Apply(r Rendered) error {

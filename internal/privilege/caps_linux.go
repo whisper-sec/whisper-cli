@@ -31,3 +31,6 @@ var effectiveCaps = sync.OnceValues(func() (uint64, bool) {
 	}
 	return uint64(data[1].Effective)<<32 | uint64(data[0].Effective), true
 })
+
+// capsPossible: Linux processes can hold effective capabilities.
+const capsPossible = true
