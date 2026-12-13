@@ -5,19 +5,9 @@
 
 package wgtun
 
-import "os"
+import "github.com/whisper-sec/whisper-cli/internal/procalive"
 
-// processIsAlive on Windows leans on FindProcess, which opens a real handle and fails for a pid
-// that is gone. There is no signal-0 equivalent, so this is the honest maximum - and it errs the
-// same way the unix form does, towards believing a record rather than deleting a true one.
-func processIsAlive(pid int) bool {
-	if pid <= 0 {
-		return false
-	}
-	p, err := os.FindProcess(pid)
-	if err != nil {
-		return false
-	}
-	_ = p.Release()
-	return true
-}
+// processIsAlive on Windows asks the process object whether it has exited. os.FindProcess
+// cannot: it succeeds for an exited process while any handle to it is held. A process this
+// caller may not open counts as alive, so a record is believed rather than a true one deleted.
+func processIsAlive(pid int) bool { return procalive.Alive(pid) }

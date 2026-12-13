@@ -271,12 +271,17 @@ func TestEnsureFailureOfAnotherKindStillCarriesTheRefusal(t *testing.T) {
 }
 
 // deadPID is the pid of a process that has exited and been reaped: this test binary run with no
-// test selected, which exits at once on every platform.
+// test selected, which exits at once on every platform. The pid is pinned until the test ends
+// (pinPID), so a busy host cannot hand it to a new process and turn "dead" into "alive".
 func deadPID(t *testing.T) int {
 	t.Helper()
 	cmd := exec.Command(os.Args[0], "-test.run=^$")
-	if err := cmd.Run(); err != nil {
-		t.Fatalf("could not run a short-lived process: %v", err)
+	if err := cmd.Start(); err != nil {
+		t.Fatalf("could not start a short-lived process: %v", err)
+	}
+	pinPID(t, cmd.Process.Pid)
+	if err := cmd.Wait(); err != nil {
+		t.Fatalf("the short-lived process failed: %v", err)
 	}
 	return cmd.Process.Pid
 }

@@ -105,3 +105,22 @@ func TestRecordIsJudgedOnTheHandleItIsReadFrom(t *testing.T) {
 		t.Fatalf("the caller's own record must read: ok=%v %q", ok, b)
 	}
 }
+
+// TestPidAliveIsFalseForAnExitedChildWhoseHandleIsHeld: a handle held by someone
+// other than the parent (here the test, standing in for an antivirus scanner or a job-object
+// monitor) keeps the exited child's process object and its pid alive, so OpenProcess on it
+// still succeeds. pidAlive must still read it as dead.
+func TestPidAliveIsFalseForAnExitedChildWhoseHandleIsHeld(t *testing.T) {
+	pid := deadPID(t) // pinned: deadPID holds a handle until the test ends
+	h, err := windows.OpenProcess(windows.PROCESS_QUERY_LIMITED_INFORMATION, false, uint32(pid))
+	if err != nil {
+		t.Fatalf("control: OpenProcess on exited pid %d failed (%v), so the pin is not held", pid, err)
+	}
+	_ = windows.CloseHandle(h)
+	if pidAlive(pid) {
+		t.Fatalf("pid %d exited but reads as alive while a handle to it is held", pid)
+	}
+	if !pidAlive(os.Getpid()) {
+		t.Fatal("the current process reads as dead")
+	}
+}

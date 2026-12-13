@@ -11,6 +11,7 @@ import (
 
 	"golang.org/x/sys/windows"
 
+	"github.com/whisper-sec/whisper-cli/internal/procalive"
 	"github.com/whisper-sec/whisper-cli/internal/secfile"
 )
 
@@ -127,18 +128,10 @@ func sidString(s *windows.SID) string {
 	return s.String()
 }
 
-// pidAlive on Windows asks the process table whether pid exists.
-func pidAlive(pid int) bool {
-	if pid <= 0 {
-		return false
-	}
-	p, err := os.FindProcess(pid) // on Windows this opens the process, so it fails for a pid that is gone
-	if err != nil {
-		return false
-	}
-	_ = p.Release()
-	return true
-}
+// pidAlive on Windows asks the process object whether it has exited. os.FindProcess
+// cannot: it succeeds for an exited process while any handle to it is held, by an antivirus
+// scanner, a job-object monitor or a debugger as easily as by us.
+func pidAlive(pid int) bool { return procalive.Alive(pid) }
 
 // makeSessionsDir creates a session registry directory and its parents through the
 // machine directory guard, so an elevated or LocalSystem process never creates or
