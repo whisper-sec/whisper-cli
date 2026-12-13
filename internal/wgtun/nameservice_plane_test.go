@@ -7,7 +7,6 @@ import (
 	"context"
 	"net/netip"
 	"testing"
-	"time"
 )
 
 // The ladder's second rung must stay on the AGENT plane.
@@ -70,7 +69,7 @@ func TestTheFallbackWalkerTakesTheFirstResolverThatRecurses(t *testing.T) {
 	s := &dnsStack{answers: map[string][]netip.Addr{
 		key(recursionProbeName, dnsTypeA): {netip.MustParseAddr("198.41.0.4")},
 	}}
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), liveness)
 	defer cancel()
 	n := &nameService{}
 	got, ok, _ := n.probeFallbacks(ctx, s, netip.Addr{})
@@ -91,7 +90,7 @@ func TestASilentFirstResolverIsSkippedForTheSecondOnTheSamePlane(t *testing.T) {
 		rcodes:      map[string]uint8{key(recursionProbeName, dnsTypeA): 2}, // first: SERVFAIL
 		perResolver: map[string]*dnsStack{second.String(): working},
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), liveness)
 	defer cancel()
 	n := &nameService{}
 	got, ok, _ := n.probeFallbacks(ctx, s, netip.Addr{})
@@ -110,7 +109,7 @@ func TestWhenNoCandidateAnswersTheWalkerSaysSoRatherThanNamingOne(t *testing.T) 
 	// CONTROL. Returning a plausible address on total failure would send every lookup to a
 	// resolver known not to answer, and the caller could not tell that from success.
 	s := &dnsStack{rcodes: map[string]uint8{key(recursionProbeName, dnsTypeA): 2}}
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), liveness)
 	defer cancel()
 	n := &nameService{}
 	if got, ok, _ := n.probeFallbacks(ctx, s, netip.Addr{}); ok {
@@ -132,7 +131,7 @@ func TestTheWalkerSkipsTheResolverThatAlreadyFailedAsRungOne(t *testing.T) {
 		answers:     map[string][]netip.Addr{key(recursionProbeName, dnsTypeA): {netip.MustParseAddr("198.41.0.4")}},
 		perResolver: map[string]*dnsStack{second.String(): working},
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), liveness)
 	defer cancel()
 	n := &nameService{}
 	got, ok, _ := n.probeFallbacks(ctx, s, first)

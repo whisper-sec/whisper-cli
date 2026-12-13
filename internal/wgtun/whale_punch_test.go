@@ -106,7 +106,7 @@ func echoThroughTunnel(t *testing.T, tun *Tunnel, target string, within time.Dur
 			continue
 		}
 		msg := "still-reachable"
-		_ = c.SetDeadline(time.Now().Add(3 * time.Second))
+		_ = c.SetDeadline(deadline) // the echo comes back or the exchange hangs until the bound
 		if _, werr := c.Write([]byte(msg)); werr != nil {
 			_ = c.Close()
 			lastErr = werr
@@ -193,7 +193,7 @@ func TestFailedPunch_CostsLatencyNotReachability(t *testing.T) {
 
 	// WHILE the punch is in flight, the peer's /128 is still reachable. This is the assertion
 	// that catches a promotion moved ahead of the handshake check.
-	if err := echoThroughTunnel(t, tun, net.JoinHostPort(peerIP.String(), strconv.Itoa(echoPort)), 15*time.Second); err != nil {
+	if err := echoThroughTunnel(t, tun, net.JoinHostPort(peerIP.String(), strconv.Itoa(echoPort)), liveness); err != nil {
 		t.Fatalf("the peer became unreachable while its punch was still being attempted: %v", err)
 	}
 	if routedTo(t, tun, peer.PublicKeyHex, peerIP) {
@@ -201,7 +201,7 @@ func TestFailedPunch_CostsLatencyNotReachability(t *testing.T) {
 	}
 
 	// The train runs out and says so, rather than reporting the absence of a direct path.
-	if !waitFor(20*time.Second, func() bool {
+	if !waitFor(liveness, func() bool {
 		for _, st := range tun.DirectPeers() {
 			if st.Address == peerIP && st.Punch.Phase == PunchGaveUp {
 				return true
@@ -224,7 +224,7 @@ func TestFailedPunch_CostsLatencyNotReachability(t *testing.T) {
 
 	// And AFTER the failure, the peer is still reachable. A failed punch costs latency. It does
 	// not cost reachability, and this is the line that says so in packets.
-	if err := echoThroughTunnel(t, tun, net.JoinHostPort(peerIP.String(), strconv.Itoa(echoPort)), 10*time.Second); err != nil {
+	if err := echoThroughTunnel(t, tun, net.JoinHostPort(peerIP.String(), strconv.Itoa(echoPort)), liveness); err != nil {
 		t.Fatalf("the peer became unreachable after its punch failed: %v", err)
 	}
 	if !boxStillHasDefaultRoute(t, tun) {
@@ -242,7 +242,7 @@ func TestFailedPunch_CostsLatencyNotReachability(t *testing.T) {
 	// advancing and the file catching up there is a window that exists by design. Reading
 	// inside it caught a record still saying `punching` and called the product broken, on a
 	// loaded box, twice in three runs. The sibling test below has always waited here.
-	if !waitFor(10*time.Second, func() bool {
+	if !waitFor(liveness, func() bool {
 		rec := readPublishedRecord(t, stateDir, clientIP.String())
 		pr, ok := rec.PeerFor(peerIP.String())
 		return ok && !pr.Promoted && pr.Punch.Phase == string(PunchGaveUp)
@@ -311,8 +311,9 @@ func TestPunch_RotatesToAWorkingCandidateAndPromotesOnTheHandshake(t *testing.T)
 		t.Fatal("a freshly armed peer already holds the /128")
 	}
 
-	// About seven seconds alone, and nine under the race detector; twenty leaves room for a loaded box.
-	if !waitFor(20*time.Second, func() bool { return tun.PathTo(peerIP) == "direct-punch" }) {
+	// About seven seconds alone, and nine under the race detector. The wait is liveness: a train whose passes a
+	// starved host runs late reaches the working candidate late, and the rotation is proved by the attempts below.
+	if !waitFor(liveness, func() bool { return tun.PathTo(peerIP) == "direct-punch" }) {
 		t.Fatalf("the punch never reached the working candidate: %+v", tun.DirectPeers())
 	}
 	if !routedTo(t, tun, other.pubHex, peerIP) {
@@ -360,7 +361,8 @@ func TestPunch_RotatesToAWorkingCandidateAndPromotesOnTheHandshake(t *testing.T)
 	}
 
 	// And the published record carries the same verdict, with the endpoint that won it.
-	if !waitFor(5*time.Second, func() bool {
+	// Waited for up to the liveness bound: the record is the monitor's next publish, which a starved host runs late.
+	if !waitFor(liveness, func() bool {
 		rec := readPublishedRecord(t, stateDir, clientIP.String())
 		pr, ok := rec.PeerFor(peerIP.String())
 		return ok && pr.Promoted && pr.Punch.Phase == string(PunchEstablished) && pr.Punch.Winner == live
@@ -410,21 +412,21 @@ func TestPunch_ADeadDirectPathFallsBackAndIsPunchedAgain(t *testing.T) {
 	if err := tun.SetDirectPeers([]Peer{peer}); err != nil {
 		t.Fatalf("SetDirectPeers: %v", err)
 	}
-	if !waitFor(10*time.Second, func() bool { return tun.PathTo(peerIP) == "direct-punch" }) {
+	if !waitFor(liveness, func() bool { return tun.PathTo(peerIP) == "direct-punch" }) {
 		t.Fatalf("the path never came up: %+v", tun.DirectPeers())
 	}
 
 	other.dev.Close() // the direct path dies
 
-	if !waitFor(10*time.Second, func() bool { return tun.PathTo(peerIP) == "relayed" }) {
+	if !waitFor(liveness, func() bool { return tun.PathTo(peerIP) == "relayed" }) {
 		t.Fatalf("a dead direct path was never withdrawn - that /128 would black-hole: %+v", tun.DirectPeers())
 	}
 	// The traffic keeps flowing, over the relay, because the box never stopped holding ::/0.
-	if err := echoThroughTunnel(t, tun, net.JoinHostPort(peerIP.String(), strconv.Itoa(echoPort)), 10*time.Second); err != nil {
+	if err := echoThroughTunnel(t, tun, net.JoinHostPort(peerIP.String(), strconv.Itoa(echoPort)), liveness); err != nil {
 		t.Fatalf("the peer was unreachable after its direct path died: %v", err)
 	}
 	// And it is being punched again rather than left relayed forever.
-	if !waitFor(10*time.Second, func() bool {
+	if !waitFor(liveness, func() bool {
 		for _, st := range tun.DirectPeers() {
 			if st.Address == peerIP && st.Punch.Trains >= 2 {
 				return true

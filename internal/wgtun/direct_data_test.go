@@ -505,7 +505,7 @@ func TestDirectData_TheDirectPeerCarriesTheBytesAfterPromoteRefreshRearmAndRenew
 		t.Fatalf("a direct path is reported without the device read back: %+v", st)
 	}
 	epoch := st.RouteEpoch
-	if !waitFor(2*time.Second, func() bool {
+	if !waitFor(liveness, func() bool {
 		rec, ok := recordOf(t, dir, a.addr, b.addr)
 		return ok && rec.Promoted && rec.RouteEpoch == epoch && rec.Path == pathDirectLocal
 	}) {
@@ -600,7 +600,7 @@ func TestDirectData_AnArmedPeerThatNeverAnsweredIsRelayedAndSaysSo(t *testing.T)
 	if !ok || st.Promoted || st.RouteEpoch != 0 || st.Path != "relayed" || a.tun.PathTo(b.addr) != "relayed" {
 		t.Fatalf("an unanswered peer is reported as %+v", st)
 	}
-	if !waitFor(2*time.Second, func() bool {
+	if !waitFor(liveness, func() bool {
 		rec, ok := recordOf(t, dir, a.addr, b.addr)
 		return ok && !rec.Promoted && rec.RouteEpoch == 0 && rec.Path == "relayed"
 	}) {
@@ -654,11 +654,11 @@ func TestDirectData_ARouteTheDeviceLostIsCarriedByTheBoxReportedAndHealed(t *tes
 	if err := a.tun.dev.IpcSet("public_key=" + b.pubHex + "\nupdate_only=true\nreplace_allowed_ips=true\n"); err != nil {
 		t.Fatal(err)
 	}
-	if !waitFor(2*time.Second, func() bool { return a.tun.PathTo(b.addr) == "relayed" }) {
+	if !waitFor(liveness, func() bool { return a.tun.PathTo(b.addr) == "relayed" }) {
 		t.Fatalf("the tunnel still reports a route the device lost: %+v", a.tun.DirectPeers())
 	}
 	// The monitor publishes the loss before it writes anything, and it is held at its first write.
-	if !waitFor(2*time.Second, func() bool {
+	if !waitFor(liveness, func() bool {
 		rec, ok := recordOf(t, dir, a.addr, b.addr)
 		return ok && !rec.Promoted && rec.RouteEpoch == 0
 	}) {
@@ -669,7 +669,7 @@ func TestDirectData_ARouteTheDeviceLostIsCarriedByTheBoxReportedAndHealed(t *tes
 
 	a.tun.peerWrite.Unlock()
 	held = false
-	if !waitFor(5*time.Second, func() bool { return a.tun.PathTo(b.addr) == pathDirectLocal }) {
+	if !waitFor(liveness, func() bool { return a.tun.PathTo(b.addr) == pathDirectLocal }) {
 		t.Fatalf("the lost route was never handed back on fresh evidence: %+v", a.tun.DirectPeers())
 	}
 	mustGoDirect(t, "after the heal", a, b, port)
@@ -753,7 +753,7 @@ func TestDirectData_TheRecordLeadsTheDeviceWhenARouteIsTakenAway(t *testing.T) {
 					_ = a.tun.SetDirectPeers(nil)
 				}
 			}()
-			if !waitFor(5*time.Second, func() bool { return a.tun.PathTo(b.addr) == "relayed" }) {
+			if !waitFor(liveness, func() bool { return a.tun.PathTo(b.addr) == "relayed" }) {
 				t.Fatalf("%s was never decided: %+v", how, a.tun.DirectPeers())
 			}
 			time.Sleep(300 * time.Millisecond)
@@ -810,7 +810,7 @@ func TestDirectData_AnAnswerFromTheFarAddressThroughTheBoxIsDroppedWhileRouted(t
 	if err := a.tun.SetDirectPeers(nil); err != nil {
 		t.Fatal(err)
 	}
-	if !waitFor(5*time.Second, func() bool {
+	if !waitFor(liveness, func() bool {
 		_, _ = fromBox.Write([]byte("after-the-route"))
 		msg, ok := got(200 * time.Millisecond)
 		return ok && msg == "after-the-route"
@@ -929,7 +929,7 @@ func TestDirectData_AnOrphanOnTheDeviceIsRemoved(t *testing.T) {
 	if err := a.tun.dev.IpcSet("public_key=" + orphan + "\nendpoint=[::1]:9\nallowed_ip=2a04:2a01:4::e/128\n"); err != nil {
 		t.Fatal(err)
 	}
-	if !waitFor(2*time.Second, func() bool { present, _, _ := peerSection(t, a.tun, orphan); return !present }) {
+	if !waitFor(liveness, func() bool { present, _, _ := peerSection(t, a.tun, orphan); return !present }) {
 		t.Fatal("an untracked peer holding an agent /128 stayed on the device")
 	}
 	if !boxStillHasDefaultRoute(t, a.tun) {
@@ -1000,7 +1000,7 @@ func TestDirectData_StopTakesTheRecordAwayBeforeTheDeviceCloses(t *testing.T) {
 	a.tun.monitorExit = func() {
 		select {
 		case <-closed:
-		case <-time.After(5 * time.Second):
+		case <-time.After(liveness):
 		}
 	}
 	a.tun.Stop()
@@ -1009,7 +1009,7 @@ func TestDirectData_StopTakesTheRecordAwayBeforeTheDeviceCloses(t *testing.T) {
 		if present {
 			t.Fatal("the device closed while its record still claimed the route")
 		}
-	case <-time.After(5 * time.Second):
+	case <-time.After(liveness):
 		t.Fatal("the device never closed its bind, so this proves nothing")
 	}
 	a.tun.publishPaths()

@@ -767,9 +767,11 @@ func (t *Tunnel) notePrelude(keyHex string, at time.Time) {
 // other sent every two). So a routed peer this end has sent nothing to for kickEvery is sent a keepalive at
 // once. A send is counted from the read before the one that saw it, the earliest it can have left, and the
 // kick's own bytes do not restart the count, so no gap between two sends from here exceeds kickEvery and a
-// tick. An end whose own timer works may now and then be sent an extra keepalive besides its own: one
-// 32-byte packet, against a far end that would otherwise withdraw a working path.
-func (t *Tunnel) keepHeard(now time.Time, sent map[string]uint64) {
+// tick. A read is known only to lie between seenAt and now (see observe): a send it records is stamped at a
+// seenAt, which it cannot have left before, and the kick is judged at now, which no stall can hold back, so a
+// stall can only bring a kick forward. An end whose own timer works may now and then be sent an extra keepalive
+// besides its own: one 32-byte packet, against a far end that would otherwise withdraw a working path.
+func (t *Tunnel) keepHeard(seenAt, now time.Time, sent map[string]uint64) {
 	select {
 	case <-t.stop:
 		return
@@ -788,28 +790,29 @@ func (t *Tunnel) keepHeard(now time.Time, sent map[string]uint64) {
 			continue
 		}
 		seen := d.txSeen
-		d.txSeen = now
+		d.txSeen = seenAt
 		if tx != d.tx || d.txAt.IsZero() {
 			d.tx = tx // grew, or a peer written back fresh counts from zero again
 			if !d.kicked {
-				d.txAt = now
+				d.txAt = seenAt
 				if !seen.IsZero() {
 					d.txAt = seen // it left after the last read that did not see it
 				}
 			}
 			d.kicked = false // the growth that follows a kick is the kick's: the count runs from the kick
 			if t.keepHeardTrace != nil {
-				t.keepHeardTrace(key, now, true, false)
+				t.keepHeardTrace(key, seenAt, now, true, false)
 			}
 			continue
 		}
 		kicked := d.promoted && d.routed && now.Sub(d.txAt) >= every
 		if kicked {
+			// The kick leaves after now, so now is still no later than its send.
 			d.txAt, d.kicked = now, true
 			kicks = append(kicks, kick{d.peer, d})
 		}
 		if t.keepHeardTrace != nil {
-			t.keepHeardTrace(key, now, false, kicked)
+			t.keepHeardTrace(key, seenAt, now, false, kicked)
 		}
 	}
 	t.mu.Unlock()
@@ -857,7 +860,8 @@ func (t *Tunnel) kickKeepalive(p Peer, decided *directPeer) {
 // quietHold is how long an end that withdrew a direct path stays silent towards the peer. The far
 // end withdraws its own half once nothing has arrived from this end for directDeadAfter, which it notices
 // on its next read of the device, so within directDeadAfter and two of its monitor ticks of this end's
-// last packet (30 s in production: 20 s and two 5 s ticks). Two dead-path windows (40 s) outlast that with
+// last packet (30 s in production: 20 s and two 5 s ticks), plus however long its reads stalled, since a stall
+// only ever delays a withdrawal (see observe). Two dead-path windows (40 s) outlast that with ten seconds of
 // room, and the hold is never shorter than the dead-path window and three ticks, whatever the options say.
 // Anything sent sooner would be received there as a live path and keep it routed.
 func (t *Tunnel) quietHold() time.Duration {
@@ -1214,6 +1218,15 @@ func (t *Tunnel) demoteDirectPeer(p Peer) error {
 //   - a peer on the device that this tunnel does not track at all is removed, and the box peer's
 //     default route is put back if it is missing.
 func (t *Tunnel) reconcileDirectPeers(now time.Time, seen map[string]time.Time, received map[string]uint64, allowed map[string][]netip.Prefix) {
+	t.reconcileDirectPeersAt(now, now, seen, received, allowed)
+}
+
+// reconcileDirectPeersAt is reconcileDirectPeers for a read known only to lie between before and now (see
+// observe). The far end's silence is judged at before, and the withdrawal it decides is stamped there: what the
+// read saw can have arrived at any time up to the read, so it is stamped at now, no earlier than it arrived, and
+// before minus that stamp is never longer than the silence the reads prove. Everything else is this end's own
+// doing, which follows the pass, and is stamped and scheduled at now.
+func (t *Tunnel) reconcileDirectPeersAt(before, now time.Time, seen map[string]time.Time, received map[string]uint64, allowed map[string][]netip.Prefix) {
 	select {
 	case <-t.stop:
 		return // a closing device reads as having lost every route; that is not news to act on
@@ -1270,7 +1283,7 @@ func (t *Tunnel) reconcileDirectPeers(now time.Time, seen map[string]time.Time, 
 				d.lastSeen = now
 			}
 		}
-		fresh := !d.lastSeen.IsZero() && now.Sub(d.lastSeen) < orDur(t.directDead, directDeadAfter)
+		fresh := !d.lastSeen.IsZero() && before.Sub(d.lastSeen) < orDur(t.directDead, directDeadAfter)
 		if !d.promoted && !d.provenAt.After(d.demotedAt) {
 			// Only a handshake observed since the last withdrawal promotes. Bytes left over from the period
 			// that ended are not evidence for the next one: a sessionProof withdrawal is made while they are
@@ -1282,7 +1295,7 @@ func (t *Tunnel) reconcileDirectPeers(now time.Time, seen map[string]time.Time, 
 		// any live session goes without one, so the far end is initiating into a direction that never
 		// answers. A promoted peer is always proven (its promotion was a handshake), so a zero provenAt
 		// cannot occur on one; it is read as unproven all the same.
-		unproven := d.promoted && fresh && (d.provenAt.IsZero() || now.Sub(d.provenAt) >= proof)
+		unproven := d.promoted && fresh && (d.provenAt.IsZero() || before.Sub(d.provenAt) >= proof)
 		if unproven {
 			fresh = false
 		}
@@ -1349,7 +1362,7 @@ func (t *Tunnel) reconcileDirectPeers(now time.Time, seen map[string]time.Time, 
 			d.promoted, d.routed, d.epoch = false, false, 0
 			unrouted = true
 			d.demotes++
-			d.demotedAt = now
+			d.demotedAt = before // the instant the silence was judged at: demotedAt minus lastSeen is that silence
 			d.armedAt = now
 			// Start a fresh punch train at the endpoint that carried the path last time: after a
 			// path has been up and died, that is the likeliest place to find it again. A direct row whose
@@ -1371,7 +1384,7 @@ func (t *Tunnel) reconcileDirectPeers(now time.Time, seen map[string]time.Time, 
 			todo = append(todo, action{p: d.peer, d: d, demote: true, unproven: unproven})
 		case !fresh && !d.promoted && d.punch.timed():
 			// A relayed pair: punched only inside the plane's windows, silenced between them.
-			switch act, c, at := d.punch.windowStep(now, t.punchEvery, t.healthEvery+t.healthEvery/10, d.rx); act {
+			switch act, c, at := d.punch.windowStepAt(before, now, t.punchEvery, t.healthEvery+t.healthEvery/10, d.rx); act {
 			case punchSend:
 				d.armedAt = now
 				todo = append(todo, action{p: d.peer, d: d, punch: true, once: true, cand: c, at: at, slot: d.punch.slot})

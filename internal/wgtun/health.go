@@ -54,17 +54,8 @@ func (t *Tunnel) monitor() {
 		case <-t.stop:
 			return
 		case <-tick.C:
-			read, ok := t.readPeers()
-			now := time.Now()
+			now, read, ok := t.observeAndPass(time.Now, t.readPeers)
 			last := read.handshakes[t.cfg.ServerPublicKeyHex]
-			if ok {
-				t.mu.Lock()
-				t.lastH = last
-				t.mu.Unlock()
-				// the same device read decides the direct-peer promote/demote. One
-				// loop, one observation - two loops could disagree about what the device said.
-				t.directPass(now, read)
-			}
 			// Healthy: a handshake within deadAfter. Reset the backoff and move on.
 			if ok && !last.IsZero() && now.Sub(last) < t.deadAfter {
 				backoff = baseBackoff
@@ -112,6 +103,41 @@ func (t *Tunnel) monitor() {
 	}
 }
 
+// observe is one monitor observation: the clock, the device, and the clock again, so the read is known to have
+// been taken somewhere between before and after. A stall on either side of the read (the device's lock, or a host
+// that stopped running the process) only widens that interval, and each decision of the pass takes the end of it
+// that cannot act on the stall:
+//
+//   - Silence ends a path: the last evidence from the far end, stamped at after (it can have arrived while the
+//     read waited), judged at before. Judged at after, a stall would hold a stale read against a later clock, and
+//     stamped at before, evidence would read older than it is: either withdraws a path whose packets arrived in
+//     time. As it is, a stall can only keep a path a moment longer. The box's own silence is judged at before too.
+//   - Silence from this end starts a kick: now minus the last send from here, judged at after, with every send
+//     stamped at a before (the earliest it can have left). At before, a stall would put off a kick that was due
+//     by the whole stall; at after, it can only make a kick a moment early.
+func observe(clock func() time.Time, read func() (deviceRead, bool)) (before, after time.Time, r deviceRead, ok bool) {
+	before = clock()
+	r, ok = read()
+	after = clock()
+	return before, after, r, ok
+}
+
+// observeAndPass is the device half of one monitor pass: one observation, the box's handshake noted from it,
+// and the direct-path pass made from the same read. One loop, one observation: two loops could disagree about
+// what the device said. A test that drives the monitor's own pass calls this with its own clock and read.
+// It hands back before, the instant the monitor judges the box's silence at, for the same reason a path's silence
+// is judged there.
+func (t *Tunnel) observeAndPass(clock func() time.Time, read func() (deviceRead, bool)) (time.Time, deviceRead, bool) {
+	before, after, r, ok := observe(clock, read)
+	if ok {
+		t.mu.Lock()
+		t.lastH = r.handshakes[t.cfg.ServerPublicKeyHex]
+		t.mu.Unlock()
+		t.directPassAt(before, after, r)
+	}
+	return before, r, ok
+}
+
 // readHandshakes reads the last-handshake time of EVERY peer from the device's UAPI dump, keyed
 // by that peer's public key in hex. It returns (nil,false) when the device cannot be read;
 // otherwise (map,true), where a peer that has never handshaked carries the ZERO time - which is
@@ -142,12 +168,20 @@ type deviceRead struct {
 	allowed    map[string][]netip.Prefix
 }
 
-// directPass is the direct-path half of one monitor pass, from one read of the device: the promote and
-// demote decision, then keeping this end heard on every routed path. A test that drives passes itself calls
+// directPass is the direct-path half of one monitor pass, from one read of the device taken at now: the promote
+// and demote decision, then keeping this end heard on every routed path. A test that drives passes itself calls
 // this, so its passes are the monitor's.
 func (t *Tunnel) directPass(now time.Time, read deviceRead) {
-	t.reconcileDirectPeers(now, read.handshakes, read.received, read.allowed)
-	t.keepHeard(now, read.sent)
+	t.directPassAt(now, now, read)
+}
+
+// directPassAt is directPass for a read known only to lie between before and after (see observe). Each silence
+// is measured from the side of the read that cannot make it longer than it was: the far end's evidence is
+// stamped at after and judged at before, this end's sends are stamped at before and judged at after. What this
+// end does on the pass (promote, hold, punch, kick) follows it, and is stamped and scheduled at after.
+func (t *Tunnel) directPassAt(before, after time.Time, read deviceRead) {
+	t.reconcileDirectPeersAt(before, after, read.handshakes, read.received, read.allowed)
+	t.keepHeard(before, after, read.sent)
 }
 
 // readPeers is readHandshakes plus each peer's rx_bytes and allowed-ips, from the SAME dump, for the

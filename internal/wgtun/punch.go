@@ -517,6 +517,14 @@ const retransmitCover = 6 * time.Second
 // (the quiet writes the peer back fresh) while the far side, which already holds its half, promotes and
 // sends into nothing until it re-handshakes.
 func (tr *punchTrain) windowStep(now time.Time, period, lookahead time.Duration, rx uint64) (punchAction, Candidate, time.Time) {
+	return tr.windowStepAt(now, now, period, lookahead, rx)
+}
+
+// windowStepAt is windowStep for an rx read known only to lie between before and now (see observe). Closing an
+// attended window, or putting its silence off, judges whether anything arrived from the far end in it, so it is
+// judged at before: a read that waited past the quiet point says nothing of what landed after it was taken, and
+// the next read gets to see it. Everything this end schedules is from now.
+func (tr *punchTrain) windowStepAt(before, now time.Time, period, lookahead time.Duration, rx uint64) (punchAction, Candidate, time.Time) {
 	if !tr.timed() || len(tr.cands) == 0 {
 		return punchNothing, Candidate{}, time.Time{}
 	}
@@ -524,11 +532,11 @@ func (tr *punchTrain) windowStep(now time.Time, period, lookahead time.Duration,
 		period = punchPeriod
 	}
 	if tr.attending {
-		if rx > tr.rxAtJoin && !tr.extended && !now.Before(tr.quietAt) {
+		if rx > tr.rxAtJoin && !tr.extended && !before.Before(tr.quietAt) {
 			tr.extended = true
 			tr.quietAt = now.Add(period)
 		}
-		if now.Before(tr.quietAt) {
+		if before.Before(tr.quietAt) {
 			return punchNothing, Candidate{}, time.Time{}
 		}
 		tr.attending, tr.gaveUp = false, true

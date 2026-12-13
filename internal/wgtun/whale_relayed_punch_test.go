@@ -4,6 +4,7 @@
 package wgtun
 
 import (
+	"fmt"
 	"io"
 	"net"
 	"net/netip"
@@ -204,6 +205,44 @@ func (n *natBind) droppedFrom(src string) int {
 	return n.dropped[src]
 }
 
+// droppedBySource is a copy of every drop count this NAT holds, by the source it dropped from, so a failure can
+// show drops that came from an endpoint the far node no longer reports.
+func (n *natBind) droppedBySource() map[string]int {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	out := make(map[string]int, len(n.dropped))
+	for k, v := range n.dropped {
+		out[k] = v
+	}
+	return out
+}
+
+// sentKindsTo is every message this node sent to dst, in order, and receivedFrom every message this NAT let
+// through from src, in the order the device was handed them: a copy, read under the NAT's lock.
+func (n *natBind) sentKindsTo(dst string) []sentKind {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	return append([]sentKind(nil), n.kinds[dst]...)
+}
+
+func (n *natBind) receivedFrom(src string) []sentKind {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	return append([]sentKind(nil), n.recvd[src]...)
+}
+
+// kindsSince is a failure message's view of messages: each one's type, in ms from since.
+func kindsSince(ks []sentKind, since time.Time) string {
+	if len(ks) == 0 {
+		return "nothing"
+	}
+	var b strings.Builder
+	for _, k := range ks {
+		fmt.Fprintf(&b, " %dms:type %d", k.at.Sub(since).Milliseconds(), k.typ)
+	}
+	return strings.TrimSpace(b.String())
+}
+
 // natNode is one node: a keypair, an overlay /128, its box, its NAT and its tunnel.
 type natNode struct {
 	tun    *Tunnel
@@ -339,20 +378,31 @@ func TestRelayedPunch_TwoNatsMeetInTheSharedWindowAndGoDirect(t *testing.T) {
 	b := startNatNode(t, "2a04:2a01:4::b", newNatBind(2*time.Second), nil, 7042, fastOpts())
 	b.echoOn(t, echoPort)
 
+	// The window opens two seconds on, time for both ends to read their rows first. A host too slow for that,
+	// or for the two sends to fall inside one mapping lifetime, costs the pair a window, not the test: the
+	// wait below runs past the next window both ends attend after a miss (two periods, the backoff), and
+	// what is asserted is how the pair met, not in which window.
 	base := time.Now()
-	w := Rendezvous{At: base.Add(700 * time.Millisecond), Until: base.Add(2200 * time.Millisecond), Period: 30 * time.Second, Slot: 1000}
+	w := Rendezvous{At: base.Add(2 * time.Second), Until: base.Add(3500 * time.Millisecond), Period: 30 * time.Second, Slot: 1000}
 	if err := a.tun.SetDirectPeers([]Peer{relayedPeer(t, b, w)}); err != nil {
 		t.Fatalf("SetDirectPeers on a: %v", err)
 	}
 	if err := b.tun.SetDirectPeers([]Peer{relayedPeer(t, a, w)}); err != nil {
 		t.Fatalf("SetDirectPeers on b: %v", err)
 	}
-	// Armed silent: on the device, no keepalive, nothing routed.
-	if present, ka, allowed := peerSection(t, a.tun, b.pubHex); !present || ka != "0" || len(allowed) != 0 {
+	// Armed silent: on the device, no keepalive, nothing routed. Read under the peer-write lock, which the window's
+	// punch writes under (its keepalive on, one handshake, its keepalive off again), so a host that has already
+	// reached the window by now shows the device between writes, never inside a punch. Only a promotion, which a
+	// handshake would have to have earned already, writes a keepalive that stays.
+	a.tun.peerWrite.Lock()
+	present, ka, allowed := peerSection(t, a.tun, b.pubHex)
+	promoted := a.tun.PathTo(b.addr) == pathDirectPunch
+	a.tun.peerWrite.Unlock()
+	if !promoted && (!present || ka != "0" || len(allowed) != 0) {
 		t.Fatalf("a timed peer was not armed silent: present=%v keepalive=%q allowed=%v", present, ka, allowed)
 	}
 
-	if !waitFor(15*time.Second, func() bool {
+	if !waitFor(2*w.Period+liveness, func() bool {
 		return a.tun.PathTo(b.addr) == pathDirectPunch && b.tun.PathTo(a.addr) == pathDirectPunch
 	}) {
 		t.Fatalf("the pair never went direct: a=%+v b=%+v", a.tun.DirectPeers(), b.tun.DirectPeers())
@@ -374,9 +424,17 @@ func TestRelayedPunch_TwoNatsMeetInTheSharedWindowAndGoDirect(t *testing.T) {
 			t.Fatalf("%s sent at its peer %v BEFORE its turn in the window", n.name, n.after.Sub(sends[0]))
 		}
 	}
-	// And the first handshake landed: a's packet was dropped by b's NAT, b's arrived at an open door.
-	if b.nat.droppedFrom(a.endpoint(t)) == 0 {
-		t.Fatal("b's NAT never dropped a's opening packet, so the NAT was not in the way and this proves nothing")
+	// And the NAT was in the way: the first end to send had its packet dropped by the far NAT, and the other
+	// end's arrived at the door that send opened. In the window's order that is a's packet, dropped by b's NAT;
+	// that the order itself lands the first handshake is TheOrderInTheWindowLandsTheFirstHandshakeOverASlowPath's
+	// to prove, on a driven clock, since here a starved host may run either end's timer late.
+	first, second := a, b
+	if sa, sb := a.nat.sendsTo(b.endpoint(t)), b.nat.sendsTo(a.endpoint(t)); sb[0].Before(sa[0]) {
+		first, second = b, a
+	}
+	if second.nat.droppedFrom(first.endpoint(t)) == 0 {
+		t.Fatalf("the far NAT never dropped the opening packet of the first end to send (%s), so the NAT was not in the way and this proves nothing",
+			first.addr)
 	}
 	if !routedTo(t, a.tun, b.pubHex, b.addr) || !boxStillHasDefaultRoute(t, a.tun) {
 		t.Fatal("the direct path is not what the device routes, or the relay lost ::/0")
@@ -387,7 +445,7 @@ func TestRelayedPunch_TwoNatsMeetInTheSharedWindowAndGoDirect(t *testing.T) {
 	}
 	// Traffic for b's /128 reaches b. a's box does not answer for that address, so only the direct path
 	// can carry it.
-	if err := echoThroughTunnel(t, a.tun, net.JoinHostPort(b.addr.String(), strconv.Itoa(echoPort)), 10*time.Second); err != nil {
+	if err := echoThroughTunnel(t, a.tun, net.JoinHostPort(b.addr.String(), strconv.Itoa(echoPort)), liveness); err != nil {
 		t.Fatalf("the direct path carries nothing: %v", err)
 	}
 	// Promoted with its own keepalive, so the far side keeps seeing it on an idle path.
@@ -430,31 +488,80 @@ func TestRelayedPunch_TwoNatsMeetInTheSharedWindowAndGoDirect(t *testing.T) {
 // far NAT, each end would turn responder, neither answer would match an initiation, and the pair would
 // wait for WireGuard's retry, whose third of a second of jitter cannot separate two ends a quarter of a
 // second apart. Sending in the window's order, the opener's packet is dropped and the far end's lands,
-// so the pair goes direct at the first attempt, long before any retry.
+// so the pair goes direct at the first attempt, with no retry.
+//
+// Both monitors are idle and the test drives each end's pass at its own point in the window, on one clock:
+// the opener at the window's start, and the far end at half the window only once the far NAT has dropped
+// the opener's packet. So the order is the window's, whatever the host's scheduler does, and what is proved
+// is what the order buys, read off the NATs' own logs: the far end's first initiation is the one that
+// lands, and it is answered before anything else of the opener's reaches it. Two crossed handshakes show
+// up there as the far end being handed the opener's initiation first; a retry, as a second initiation.
 func TestRelayedPunch_TheOrderInTheWindowLandsTheFirstHandshakeOverASlowPath(t *testing.T) {
 	if testing.Short() {
 		t.Skip("skipping the real-handshake NAT punch test in -short")
 	}
 	natA, natB := newNatBind(10*time.Second), newNatBind(10*time.Second)
 	natA.delay, natB.delay = 250*time.Millisecond, 250*time.Millisecond
-	a := startNatNode(t, "2a04:2a01:4::a", natA, nil, 7048, fastOpts())
-	b := startNatNode(t, "2a04:2a01:4::b", natB, nil, 7049, fastOpts())
+	idle := fastOpts()
+	idle.HealthInterval = time.Hour // idle monitors: every pass is driven here
+	a := startNatNode(t, "2a04:2a01:4::a", natA, nil, 7048, idle)
+	b := startNatNode(t, "2a04:2a01:4::b", natB, nil, 7049, idle)
+	pass := func(n *natNode, now time.Time) {
+		read, ok := n.tun.readPeers()
+		if !ok {
+			t.Fatal("could not read a device")
+		}
+		n.tun.directPass(now, read)
+	}
 
+	// The window opens now, so a send the driven clock schedules at its point in the window is due at once
+	// on the real one, and nothing here waits on a timer.
 	base := time.Now()
-	w := Rendezvous{At: base.Add(700 * time.Millisecond), Until: base.Add(2200 * time.Millisecond), Period: 30 * time.Second, Slot: 5000}
+	w := Rendezvous{At: base, Until: base.Add(1500 * time.Millisecond), Period: 30 * time.Second, Slot: 5000}
+	stagger := w.Until.Sub(w.At) / 2
 	if err := a.tun.SetDirectPeers([]Peer{relayedPeer(t, b, w)}); err != nil {
 		t.Fatal(err)
 	}
 	if err := b.tun.SetDirectPeers([]Peer{relayedPeer(t, a, w)}); err != nil {
 		t.Fatal(err)
 	}
-	if !waitFor(15*time.Second, func() bool {
+	// The opener's turn, and the far NAT dropping its packet: the opener's own NAT is now open towards b.
+	pass(a, w.At)
+	if !waitFor(liveness, func() bool { return b.nat.droppedFrom(a.endpoint(t)) > 0 }) {
+		t.Fatalf("b's NAT never dropped a's opening packet: a sent %d", len(a.nat.sendsTo(b.endpoint(t))))
+	}
+	if got := len(b.nat.sendsTo(a.endpoint(t))); got != 0 {
+		t.Fatalf("b sent %d packets at a before its turn in the window", got)
+	}
+	// The far end's turn, half a window on. Both ends' passes then stay at that instant, inside the window and
+	// short of its silence, so the only thing that can promote them is the handshake.
+	now := w.At.Add(stagger)
+	pass(b, now)
+	if !waitFor(liveness, func() bool {
+		pass(a, now)
+		pass(b, now)
 		return a.tun.PathTo(b.addr) == pathDirectPunch && b.tun.PathTo(a.addr) == pathDirectPunch
 	}) {
 		t.Fatalf("the pair never went direct over a slow path: a=%+v b=%+v", a.tun.DirectPeers(), b.tun.DirectPeers())
 	}
-	if took := time.Since(w.At); took > 4*time.Second {
-		t.Fatalf("direct only after %v: the first handshakes crossed and it took a retry", took)
+	// What b was handed from a, in order: the answer to its initiation comes first. Handed a's initiation
+	// first, b would have turned responder to it, which is the crossing.
+	got := b.nat.receivedFrom(a.endpoint(t))
+	if len(got) == 0 || got[0].typ != 2 {
+		t.Fatalf("what b was handed from a began %s, want a's answer (type 2) first: the handshakes crossed", kindsSince(got, w.At))
+	}
+	// And b's first initiation is the one that landed: b sent no other before that answer arrived.
+	var inits int
+	for _, k := range b.nat.sentKindsTo(a.endpoint(t)) {
+		if k.at.After(got[0].at) {
+			break
+		}
+		if k.typ == 1 {
+			inits++
+		}
+	}
+	if inits != 1 {
+		t.Fatalf("b sent %d initiations before a's answer reached it, want its first to land: it took a retry", inits)
 	}
 }
 
@@ -481,16 +588,28 @@ func TestRelayedPunch_TwoNatsMissedWindowsNeverMeet(t *testing.T) {
 	if err := b.tun.SetDirectPeers([]Peer{relayedPeer(t, a, wb)}); err != nil {
 		t.Fatal(err)
 	}
+	// Watched for a whole period, and on until each NAT has dropped the other's handshake: an end whose rows
+	// a starved host read after its first window punches in its next one, and the pair must stay relayed
+	// through that too. The liveness bound only stops an end that never punches from hanging the test.
 	deadline := base.Add(period + 2*time.Second)
-	for time.Now().Before(deadline) {
+	for time.Now().Before(deadline) || b.nat.droppedFrom(a.endpoint(t)) == 0 || a.nat.droppedFrom(b.endpoint(t)) == 0 {
 		if a.tun.PathTo(b.addr) != "relayed" || b.tun.PathTo(a.addr) != "relayed" {
 			t.Fatalf("two NATs with disjoint windows went direct, so the NAT filter is not filtering: %+v", a.tun.DirectPeers())
+		}
+		if time.Since(base) > period+liveness {
+			break
 		}
 		time.Sleep(50 * time.Millisecond)
 	}
 	if b.nat.droppedFrom(a.endpoint(t)) == 0 || a.nat.droppedFrom(b.endpoint(t)) == 0 {
-		t.Fatalf("neither NAT dropped the other's handshake (b dropped %d, a dropped %d): the punch was never tried",
-			b.nat.droppedFrom(a.endpoint(t)), a.nat.droppedFrom(b.endpoint(t)))
+		t.Fatalf("neither NAT dropped the other's handshake (b dropped %d, a dropped %d): the punch was never tried; "+
+			"a sent b:%s; b sent a:%s; a received from b:%s; b received from a:%s; a's NAT dropped by source %v (b is %s); "+
+			"b's NAT dropped by source %v (a is %s); a: %+v; b: %+v",
+			b.nat.droppedFrom(a.endpoint(t)), a.nat.droppedFrom(b.endpoint(t)),
+			kindsSince(a.nat.sentKindsTo(b.endpoint(t)), base), kindsSince(b.nat.sentKindsTo(a.endpoint(t)), base),
+			kindsSince(a.nat.receivedFrom(b.endpoint(t)), base), kindsSince(b.nat.receivedFrom(a.endpoint(t)), base),
+			a.nat.droppedBySource(), b.endpoint(t), b.nat.droppedBySource(), a.endpoint(t),
+			a.tun.DirectPeers(), b.tun.DirectPeers())
 	}
 }
 
@@ -509,7 +628,9 @@ func TestRelayedPunch_ATimedOutPunchStaysRelayedSilentAndLeaksNothing(t *testing
 
 	dead := netip.AddrPortFrom(mustAddr(t, "::1"), uint16(deadUDPPort(t))).String()
 	base := time.Now()
-	w := Rendezvous{At: base.Add(400 * time.Millisecond), Until: base.Add(900 * time.Millisecond), Period: 12 * time.Second, Slot: 3000}
+	// The window opens two seconds on, time to read the row first. A host too slow for that joins slot 3001
+	// instead, twelve seconds on, which the waits and the bounds below allow for.
+	w := Rendezvous{At: base.Add(2 * time.Second), Until: base.Add(2500 * time.Millisecond), Period: 12 * time.Second, Slot: 3000}
 	farKey := strings.Repeat("5a", 32)
 	peer := Peer{
 		Address: farIP, PublicKeyHex: farKey, Endpoint: dead, Path: pathDirectPunch,
@@ -518,7 +639,7 @@ func TestRelayedPunch_ATimedOutPunchStaysRelayedSilentAndLeaksNothing(t *testing
 	if err := a.tun.SetDirectPeers([]Peer{peer}); err != nil {
 		t.Fatalf("SetDirectPeers: %v", err)
 	}
-	if !waitFor(15*time.Second, func() bool {
+	if !waitFor(w.Period+liveness, func() bool {
 		st := a.tun.DirectPeers()
 		return len(st) == 1 && st[0].Punch.Phase == PunchGaveUp
 	}) {
@@ -527,7 +648,7 @@ func TestRelayedPunch_ATimedOutPunchStaysRelayedSilentAndLeaksNothing(t *testing
 	quietSeen := time.Now()
 	// Silent and unrouted, on the device's own word. The quiet is written right after the phase moves,
 	// so it is waited for rather than read once.
-	if !waitFor(2*time.Second, func() bool {
+	if !waitFor(liveness, func() bool {
 		present, ka, allowed := peerSection(t, a.tun, farKey)
 		return present && ka == "0" && len(allowed) == 0
 	}) {
@@ -537,14 +658,15 @@ func TestRelayedPunch_ATimedOutPunchStaysRelayedSilentAndLeaksNothing(t *testing
 	if a.tun.PathTo(farIP) != "relayed" || routedTo(t, a.tun, farKey, farIP) || !boxStillHasDefaultRoute(t, a.tun) {
 		t.Fatal("a peer that never answered holds the /128, or the relay lost ::/0")
 	}
-	if err := echoThroughTunnel(t, a.tun, net.JoinHostPort(farIP.String(), strconv.Itoa(echoPort)), 10*time.Second); err != nil {
+	if err := echoThroughTunnel(t, a.tun, net.JoinHostPort(farIP.String(), strconv.Itoa(echoPort)), liveness); err != nil {
 		t.Fatalf("the relay stopped carrying a peer whose punch timed out: %v", err)
 	}
 
 	// Bounded: the window cost the aimed handshake and the device's retry, nothing went out before the
-	// window, and after the silence nothing goes out at all. Slot 3001 (at 12.4 s) is odd, so a train
-	// that missed once skips it; the next one it attends is 3002 at 24.4 s, past this test.
-	time.Sleep(time.Until(base.Add(w.Period + 2*time.Second)))
+	// window, and after the silence nothing goes out at all. Slot 3001 (at 14 s) is odd, so a train
+	// that missed once skips it; the next one it attends is 3002 at 26 s, past this test. A train that joined
+	// 3001 instead missed it, so its next is 3002 as well.
+	time.Sleep(time.Until(w.At.Add(w.Period + 2*time.Second)))
 	sends := a.nat.sendsTo(dead)
 	if len(sends) == 0 || len(sends) > 3 {
 		t.Fatalf("%d packets went to the peer for one window, want one to three", len(sends))
@@ -586,8 +708,12 @@ func TestRelayedPunch_APublicHostAnswersANattedPeerFromTheAdvice(t *testing.T) {
 	}}); err != nil {
 		t.Fatal(err)
 	}
-	// The public host has not read the advice yet: it does not know the key, and the pair stays relayed.
-	time.Sleep(1500 * time.Millisecond)
+	// The public host has not read the advice yet: it does not know the key, and the pair stays relayed. Read
+	// once the NATed node's handshakes have reached it, so the check is of initiations that were dropped and
+	// not of ones a starved host had yet to send.
+	if !waitFor(liveness, func() bool { return len(natted.nat.sendsTo(public.endpoint(t))) >= 2 }) {
+		t.Fatalf("the NATed node never initiated at the public host: %+v", natted.tun.DirectPeers())
+	}
 	if natted.tun.PathTo(public.addr) != "relayed" {
 		t.Fatal("a handshake completed with a host that holds no peer for this key")
 	}
@@ -598,7 +724,7 @@ func TestRelayedPunch_APublicHostAnswersANattedPeerFromTheAdvice(t *testing.T) {
 	if err := public.tun.SetDirectPeers([]Peer{relayedPeer(t, natted, far)}); err != nil {
 		t.Fatal(err)
 	}
-	if !waitFor(15*time.Second, func() bool {
+	if !waitFor(liveness, func() bool {
 		return natted.tun.PathTo(public.addr) == "direct-public" && public.tun.PathTo(natted.addr) == pathDirectPunch
 	}) {
 		t.Fatalf("the public host never answered: natted=%+v public=%+v", natted.tun.DirectPeers(), public.tun.DirectPeers())
@@ -721,14 +847,14 @@ func TestRelayedPunch_APunchedPathThatDiesIsWithdrawnSilencedAndRescheduled(t *t
 	if err := a.tun.SetDirectPeers([]Peer{peer}); err != nil {
 		t.Fatal(err)
 	}
-	if !waitFor(10*time.Second, func() bool { return a.tun.PathTo(peer.Address) == pathDirectPunch }) {
+	if !waitFor(liveness, func() bool { return a.tun.PathTo(peer.Address) == pathDirectPunch }) {
 		t.Fatalf("never went direct: %+v", a.tun.DirectPeers())
 	}
 	other.dev.Close()
-	if !waitFor(10*time.Second, func() bool { return a.tun.PathTo(peer.Address) == "relayed" }) {
+	if !waitFor(liveness, func() bool { return a.tun.PathTo(peer.Address) == "relayed" }) {
 		t.Fatalf("a dead punched path was never withdrawn: %+v", a.tun.DirectPeers())
 	}
-	if !waitFor(2*time.Second, func() bool {
+	if !waitFor(liveness, func() bool {
 		present, ka, allowed := peerSection(t, a.tun, other.pubHex)
 		return present && ka == "0" && len(allowed) == 0
 	}) {

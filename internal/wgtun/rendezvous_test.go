@@ -545,3 +545,31 @@ func TestKeepsHeld_EveryWayAHeldPeerGoes(t *testing.T) {
 		t.Fatal("an unpromoted untimed peer was held")
 	}
 }
+
+// TestTimedTrain_AStalledReadCannotCloseTheWindowEarly: whether an attended window closes as a miss is a judgment
+// of the far end's silence, made on rx as one read saw it, so it is judged at the clock taken before that read.
+// Here the read waited across the window's quiet point: it was taken before quietAt, so it says nothing of what
+// arrived after, and the window stays open for the next read, which can still see an answer and extend it.
+func TestTimedTrain_AStalledReadCannotCloseTheWindowEarly(t *testing.T) {
+	base := time.Now()
+	tr := timedTrain(base, true)
+	period := time.Second
+	if act, _, _ := tr.windowStep(base.Add(10*time.Second), period, time.Second, 500); act != punchSend {
+		t.Fatalf("the train did not join the window: %v", act)
+	}
+	quietAt := tr.quietAt
+	if act, _, _ := tr.windowStepAt(quietAt.Add(-time.Second), quietAt.Add(time.Second), period, time.Second, 500); act != punchNothing {
+		t.Fatalf("a read taken a second before the window's quiet point closed it (%v) when it returned a second after", act)
+	}
+	if tr.missed != 0 || !tr.attending {
+		t.Fatalf("the stalled read counted a miss (%d) or left the window (attending %v)", tr.missed, tr.attending)
+	}
+	// The next read sees the answer that landed meanwhile: the window is put off once, as for any answer.
+	if act, _, _ := tr.windowStepAt(quietAt.Add(time.Second), quietAt.Add(time.Second), period, time.Second, 648); act != punchNothing || tr.missed != 0 {
+		t.Fatalf("the answer seen by the next read did not hold the window open: %v, missed %d", act, tr.missed)
+	}
+	// With nothing more, the window closes as before.
+	if act, _, _ := tr.windowStepAt(quietAt.Add(time.Second+period), quietAt.Add(time.Second+period), period, time.Second, 648); act != punchQuiet || tr.missed != 1 {
+		t.Fatalf("the window did not close after its extension: %v, missed %d", act, tr.missed)
+	}
+}

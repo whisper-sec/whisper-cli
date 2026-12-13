@@ -55,7 +55,12 @@ func TestVouchedKey_APromotedPeerIsHeldForAsLongAsThePlaneVouchesForItsKey(t *te
 	if testing.Short() {
 		t.Skip("skipping the direct-path device test in -short")
 	}
-	a := startNatNode(t, "2a04:2a01:4::a", nil, nil, 7060, fastOpts())
+	// An idle monitor. The promotion below is written by hand, at a dead endpoint, and the property is the
+	// plane's hold rule, which reads that state; a live monitor's pass would demote it for want of a handshake,
+	// so whether the test saw the rule or the demotion depended on whether it finished before the first pass.
+	opts := fastOpts()
+	opts.HealthInterval = time.Hour
+	a := startNatNode(t, "2a04:2a01:4::a", nil, nil, 7060, opts)
 	farIP := mustAddr(t, "2a04:2a01:4::b")
 	dead := netip.AddrPortFrom(mustAddr(t, "::1"), uint16(deadUDPPort(t))).String()
 	key := strings.Repeat("6b", 32)
@@ -181,6 +186,11 @@ func TestVouchedKey_AnUnpromotedTimedPeerKeepsTheBoundedHoldEvenWhenVouched(t *t
 // windowed one is silenced and sends nothing until its window, and inside the window it sends; the other
 // keeps the device initiating every five seconds, which is the cost the window removes, measured here so
 // the silence cannot be a quiet the test failed to see.
+//
+// The silence is judged over a stretch the control defines, not the wall clock: from the windowed train's
+// silence until the control, its own train spent too, has initiated twice. The pair's window is an hour off
+// for that stretch, so a host that runs the trains late cannot squeeze it. Then the plane's next read places
+// the window two seconds on, as a refresh does, and the silenced peer sends inside it and not before.
 func TestWindowedDirectRow_StopsSendingOnceItsFirstTrainIsSpent(t *testing.T) {
 	if testing.Short() {
 		t.Skip("skipping the direct-path device test in -short")
@@ -190,8 +200,8 @@ func TestWindowedDirectRow_StopsSendingOnceItsFirstTrainIsSpent(t *testing.T) {
 	farIP := mustAddr(t, "2a04:2a01:4::b")
 	dead := netip.AddrPortFrom(mustAddr(t, "::1"), uint16(deadUDPPort(t))).String()
 	key := strings.Repeat("6b", 32)
-	base := time.Now()
-	w := Rendezvous{At: base.Add(16 * time.Second), Until: base.Add(22 * time.Second), Period: time.Hour, Slot: 9}
+	far := time.Now().Add(time.Hour)
+	w := Rendezvous{At: far, Until: far.Add(6 * time.Second), Period: 2 * time.Hour, Slot: 9}
 	row := func(window Rendezvous) Peer {
 		return Peer{Address: farIP, PublicKeyHex: key, Endpoint: dead, Path: "direct-public",
 			Candidates: []Candidate{{Endpoint: dead, Source: SourcePublic}}, Window: window}
@@ -202,11 +212,15 @@ func TestWindowedDirectRow_StopsSendingOnceItsFirstTrainIsSpent(t *testing.T) {
 	if err := plain.tun.SetDirectPeers([]Peer{row(Rendezvous{})}); err != nil {
 		t.Fatal(err)
 	}
-	// The first train: punchTrainAttempts at PunchEvery (200 ms here), so about 2.4 s, at once.
-	if !waitFor(10*time.Second, func() bool {
+	spent := func(n *natNode) bool {
+		st := n.tun.DirectPeers()
+		return len(st) == 1 && st[0].Punch.Phase == PunchGaveUp
+	}
+	// The first train: punchTrainAttempts at PunchEvery (200 ms here), so about 2.4 s, at once. The wait is
+	// liveness: a starved host runs the train's passes late, and what is asserted is that it ends silenced.
+	if !waitFor(liveness, func() bool {
 		present, ka, allowed := peerSection(t, windowed.tun, key)
-		st := windowed.tun.DirectPeers()
-		return present && ka == "0" && len(allowed) == 0 && len(st) == 1 && st[0].Punch.Phase == PunchGaveUp
+		return present && ka == "0" && len(allowed) == 0 && spent(windowed)
 	}) {
 		present, ka, _ := peerSection(t, windowed.tun, key)
 		t.Fatalf("the spent first train was not silenced: present=%v keepalive=%q %+v", present, ka, windowed.tun.DirectPeers())
@@ -215,33 +229,55 @@ func TestWindowedDirectRow_StopsSendingOnceItsFirstTrainIsSpent(t *testing.T) {
 		t.Fatal("the first train sent nothing: it must try at once, before any window")
 	}
 	quietFrom := time.Now()
-	time.Sleep(time.Until(w.At.Add(-500 * time.Millisecond)))
-	quietTo := time.Now()
-	for _, at := range windowed.nat.sendsTo(dead) {
-		if at.After(quietFrom) && at.Before(quietTo) {
-			t.Fatalf("a packet went to a silenced peer %v after the silence, before its window", at.Sub(quietFrom))
-		}
+	// The control, from the end of its own train (whose punches are not the device's initiations): two sends.
+	if !waitFor(liveness, func() bool { return spent(plain) }) {
+		t.Fatalf("the control's first train never ended: %+v", plain.tun.DirectPeers())
+	}
+	controlFrom := time.Now()
+	if controlFrom.Before(quietFrom) {
+		controlFrom = quietFrom
 	}
 	var plainQuiet int
-	for _, at := range plain.nat.sendsTo(dead) {
-		if at.After(quietFrom) && at.Before(quietTo) {
-			plainQuiet++
+	if !waitFor(liveness, func() bool {
+		plainQuiet = 0
+		for _, at := range plain.nat.sendsTo(dead) {
+			if at.After(controlFrom) {
+				plainQuiet++
+			}
+		}
+		return plainQuiet >= 2
+	}) {
+		t.Fatalf("the control (a direct row with no window) sent %d packets over %v after its train; the device should keep initiating every 5 s",
+			plainQuiet, time.Since(controlFrom))
+	}
+	quietTo := time.Now()
+	for _, at := range windowed.nat.sendsTo(dead) {
+		if at.After(quietFrom) {
+			t.Fatalf("a packet went to a silenced peer %v after the silence, before its window (the control sent %d over the %v watched)",
+				at.Sub(quietFrom), plainQuiet, quietTo.Sub(quietFrom))
 		}
 	}
-	if plainQuiet < 2 {
-		t.Fatalf("the control (a direct row with no window) sent %d packets over %v; the device should keep initiating every 5 s",
-			plainQuiet, quietTo.Sub(quietFrom))
+	// The plane's next read places the pair's window two seconds on.
+	now := time.Now()
+	soon := Rendezvous{At: now.Add(2 * time.Second), Until: now.Add(8 * time.Second), Period: w.Period, Slot: w.Slot}
+	if err := windowed.tun.SetDirectPeers([]Peer{row(soon)}); err != nil {
+		t.Fatal(err)
 	}
 	// And inside the window it sends again, which is what lets the far end meet it.
-	if !waitFor(12*time.Second, func() bool {
+	if !waitFor(liveness, func() bool {
 		for _, at := range windowed.nat.sendsTo(dead) {
-			if !at.Before(w.At) {
+			if !at.Before(soon.At) {
 				return true
 			}
 		}
 		return false
 	}) {
-		t.Fatal("the silenced peer sent nothing in its window")
+		t.Fatalf("the silenced peer sent nothing in its window: %+v", windowed.tun.DirectPeers())
+	}
+	for _, at := range windowed.nat.sendsTo(dead) {
+		if at.After(quietFrom) && at.Before(soon.At) {
+			t.Fatalf("a packet went to a silenced peer %v before its window opened", soon.At.Sub(at))
+		}
 	}
 	if windowed.tun.PathTo(farIP) != "relayed" || routedTo(t, windowed.tun, key, farIP) {
 		t.Fatal("a direct path that never answered holds the /128")

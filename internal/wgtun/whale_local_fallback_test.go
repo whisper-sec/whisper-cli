@@ -122,8 +122,9 @@ func TestPunch_ALocalPathThatNeverAnswersFallsToTheObservedEndpointAndSaysPunch(
 	if err := tun.SetDirectPeers([]Peer{peer}); err != nil {
 		t.Fatalf("SetDirectPeers: %v", err)
 	}
-	// About seven seconds alone, and nine under the race detector; twenty leaves room for a loaded box.
-	if !waitFor(20*time.Second, func() bool { return tun.PathTo(peerIP) != "relayed" }) {
+	// About seven seconds alone, and nine under the race detector. The wait is liveness: a starved host runs the
+	// train's passes late, and where it won is asserted below.
+	if !waitFor(liveness, func() bool { return tun.PathTo(peerIP) != "relayed" }) {
 		t.Fatalf("the train never reached the observed endpoint: %+v", tun.DirectPeers())
 	}
 	if !routedTo(t, tun, other.pubHex, peerIP) {
@@ -165,7 +166,7 @@ func TestSetDirectPeers_AnObservedEndpointComingAndGoingDoesNotRestartTheTrain(t
 	if err := tun.SetDirectPeers([]Peer{row(local, seen)}); err != nil {
 		t.Fatalf("SetDirectPeers: %v", err)
 	}
-	if !waitFor(5*time.Second, func() bool { _, a := train(); return a >= 3 }) {
+	if !waitFor(liveness, func() bool { _, a := train(); return a >= 3 }) {
 		t.Fatal("the train never got going")
 	}
 	trains, attempts := train()

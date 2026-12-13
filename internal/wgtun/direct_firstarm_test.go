@@ -110,8 +110,9 @@ func TestFirstArm_TwoUntimedTrainsArmedTogetherMeet(t *testing.T) {
 				// bound allows several re-crossings (each about an interval), the three 300 ms crossings of the
 				// final exchange, and a tick for promotion. Without the second's difference the pair never meets.
 				if !waitFor(8*device.RekeyTimeout+2*tick, func() bool { return p.directEverywhere(t) }) {
-					t.Fatalf("%v after both ends armed together and crossed, the pair has not met: %s",
-						time.Since(armed).Round(time.Millisecond), p.devices(t))
+					t.Fatalf("%v after both ends armed together and crossed, the pair has not met: %s; a sent b:%s; b sent a:%s",
+						time.Since(armed).Round(time.Millisecond), p.devices(t),
+						kindsSince(p.a.nat.sentKindsTo(p.b.endpoint(t)), armed), kindsSince(p.b.nat.sentKindsTo(p.a.endpoint(t)), armed))
 				}
 				took := time.Since(armed)
 				if took < device.RekeyTimeout-500*time.Millisecond &&

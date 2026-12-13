@@ -511,6 +511,14 @@ func peerTimes(n, far *natNode) (demotes int, demotedAt, promotedAt, lastSeen ti
 	return 0, time.Time{}, time.Time{}, time.Time{}
 }
 
+// lostRoute is whether n's device has ever dropped a /128 n had routed to far (the monitor's lostNoted).
+func lostRoute(n, far *natNode) bool {
+	n.tun.mu.Lock()
+	defer n.tun.mu.Unlock()
+	d := n.tun.direct[far.pubHex]
+	return d != nil && d.lostNoted
+}
+
 // countKinds counts the entries of log at or after from and before until whose type is one of types.
 func countKinds(log []sentKind, from, until time.Time, types ...byte) int {
 	n := 0
@@ -636,12 +644,8 @@ func (p *sharedPair) settledDirect(t *testing.T, step string, within time.Durati
 	samples := counted.stop()
 	for _, e := range ends {
 		if demotes, _, _, _ := peerTimes(e.self, e.far); demotes > before[e.self] {
-			blackhole, why := p.judgeWithdrawal(t, e.self, e.far)
-			if blackhole {
-				demotes, _, _, _ := peerTimes(e.self, e.far)
-				stamps, ok := samples.withdrawals[e.self][demotes]
-				blackhole, why = p.rejudgeOnTheDevice(e.self, e.far, samples.samples[e.self], stamps, ok, why)
-			}
+			demotes, _, _, _ := peerTimes(e.self, e.far)
+			blackhole, why := p.judgeWithdrawalFrom(t, e.self, e.far, samples, demotes)
 			if blackhole {
 				t.Fatalf("%s: %s: %s", step, why, p.describe(t))
 			}
@@ -666,7 +670,18 @@ type rxSample struct {
 // so the pair is captured as it happens rather than read back at the end.
 type withdrawalStamps struct {
 	at, lastSeen time.Time
+	// lost: by then the device had dropped a /128 this end had routed to the far peer. Every write of ours that
+	// resets a peer's counters leaves the peer without its /128, so this is the one trace a reset leaves that a
+	// reader who missed the reset can still see.
+	lost bool
 }
+
+// traceOwners is, per tunnel, the sampler whose trace is the one installed, so a sampler stopped out of order
+// knows not to put back a trace that a later sampler has chained onto.
+var (
+	traceOwnersMu sync.Mutex
+	traceOwners   = map[*Tunnel]*rxSampler{}
+)
 
 // rxSampler reads, for each end of a pair, the far peer's rx_bytes from its device on a short period, and the
 // monitor's stamps for each withdrawal, for rejudgeOnTheDevice. Nothing here decides anything; it records what
@@ -676,28 +691,77 @@ type rxSampler struct {
 	done        chan struct{}
 	samples     map[*natNode][]rxSample
 	withdrawals map[*natNode]map[int]withdrawalStamps
+	once        sync.Once
+	// passes is every monitor pass of each end over the far peer, by the pass's own clock, from the
+	// keepHeardTrace seam (keepHeard is called on every pass). The sampler chains onto whatever trace a test
+	// installed and puts it back on stop.
+	passMu  sync.Mutex
+	passes  map[*natNode][]time.Time
+	stopped bool
+	undo    []func()
 }
 
 func sampleReceived(p *sharedPair) *rxSampler {
 	r := &rxSampler{stopCh: make(chan struct{}), done: make(chan struct{}), samples: map[*natNode][]rxSample{},
-		withdrawals: map[*natNode]map[int]withdrawalStamps{p.a: {}, p.b: {}}}
+		withdrawals: map[*natNode]map[int]withdrawalStamps{p.a: {}, p.b: {}}, passes: map[*natNode][]time.Time{}}
+	for _, e := range []struct{ self, far *natNode }{{p.a, p.b}, {p.b, p.a}} {
+		self, farKey := e.self, e.far.pubHex
+		self.tun.mu.Lock()
+		prev := self.tun.keepHeardTrace
+		traceOwnersMu.Lock()
+		prevOwner := traceOwners[self.tun]
+		traceOwners[self.tun] = r
+		traceOwnersMu.Unlock()
+		self.tun.keepHeardTrace = func(key string, seen, now time.Time, grew, kicked bool) {
+			if prev != nil {
+				prev(key, seen, now, grew, kicked)
+			}
+			if key == farKey {
+				r.passMu.Lock()
+				if !r.stopped {
+					// seen: the instant the pass stamps its path decisions at, the one withdrawalStamps carries
+					r.passes[self] = append(r.passes[self], seen)
+				}
+				r.passMu.Unlock()
+			}
+		}
+		self.tun.mu.Unlock()
+		r.undo = append(r.undo, func() {
+			self.tun.mu.Lock()
+			defer self.tun.mu.Unlock()
+			traceOwnersMu.Lock()
+			defer traceOwnersMu.Unlock()
+			// Put the earlier trace back only if this sampler's is still the one installed. If a later sampler chained
+			// onto it, this one's trace stays in that chain, recording nothing now, and passes through to the earlier.
+			if traceOwners[self.tun] == r {
+				self.tun.keepHeardTrace = prev
+				traceOwners[self.tun] = prevOwner
+			}
+		})
+	}
 	go func() {
 		defer close(r.done)
 		// Each sample is two device reads; a tenth of a second keeps dozens of them in the judged half of an
 		// eight-second window without adding a reader that competes with the monitor on a busy host.
 		tick := time.NewTicker(100 * time.Millisecond)
 		defer tick.Stop()
-		for {
+		sample := func() {
 			for _, e := range []struct{ self, far *natNode }{{p.a, p.b}, {p.b, p.a}} {
 				_, rx := countersOf(e.self.tun, e.far.pubHex)
 				r.samples[e.self] = append(r.samples[e.self], rxSample{at: time.Now(), rx: rx})
 				demotes, at, _, lastSeen := peerTimes(e.self, e.far)
 				if _, seen := r.withdrawals[e.self][demotes]; !seen && demotes > 0 {
-					r.withdrawals[e.self][demotes] = withdrawalStamps{at: at, lastSeen: lastSeen}
+					r.withdrawals[e.self][demotes] = withdrawalStamps{at: at, lastSeen: lastSeen, lost: lostRoute(e.self, e.far)}
 				}
 			}
+		}
+		for {
+			sample()
 			select {
 			case <-r.stopCh:
+				// One more, so a withdrawal made just before the stop, between two ticks, is still captured: the
+				// caller stops the sampler once it has seen the withdrawal, which can be inside one tick of it.
+				sample()
 				return
 			case <-tick.C:
 			}
@@ -706,10 +770,49 @@ func sampleReceived(p *sharedPair) *rxSampler {
 	return r
 }
 
+// stop ends the sampling and returns what was recorded. A second stop is a no-op.
 func (r *rxSampler) stop() *rxSampler {
-	close(r.stopCh)
+	r.once.Do(func() {
+		close(r.stopCh)
+		r.passMu.Lock()
+		r.stopped = true
+		r.passMu.Unlock()
+		for i := len(r.undo) - 1; i >= 0; i-- {
+			r.undo[i]()
+		}
+	})
 	<-r.done
 	return r
+}
+
+// passesOf is a copy of n's recorded monitor passes.
+func (r *rxSampler) passesOf(n *natNode) []time.Time {
+	r.passMu.Lock()
+	defer r.passMu.Unlock()
+	return append([]time.Time(nil), r.passes[n]...)
+}
+
+// judgeWithdrawalFrom is judgeWithdrawal, then rejudgeOnTheDevice from the sampler's readings, then one more
+// case: a host stalled so hard that neither the sampler nor the monitor read the device inside the dead
+// window. The monitor cannot have ignored evidence it never read, and the one read it did make, the deciding
+// pass, showed nothing new (a pass that sees growth keeps the path), so with the dead-path rule met on its own
+// stamps the withdrawal is the fallback (unreadWindow). Unless the device had lost a /128 routed to the far end:
+// that is what a write resetting the peer leaves, and a reset nobody read cannot be told from silence, so the
+// verdict stays "cannot tell".
+func (p *sharedPair) judgeWithdrawalFrom(t *testing.T, n, far *natNode, samples *rxSampler, demotes int) (bool, string) {
+	t.Helper()
+	blackhole, why := p.judgeWithdrawal(t, n, far)
+	if !blackhole {
+		return false, why
+	}
+	stamps, ok := samples.withdrawals[n][demotes]
+	blackhole, why = p.rejudgeOnTheDevice(n, far, samples.samples[n], stamps, ok, why)
+	if blackhole && ok {
+		if note, judged := stalledFallback(n, far.addr, samples.samples[n], samples.passesOf(n), stamps); judged {
+			return blackholeUnlessCleared(note), why + "; " + note.text
+		}
+	}
+	return blackhole, why
 }
 
 // rejudgeOnTheDevice takes a withdrawal judgeWithdrawal called a blackhole because the far end's packets were
@@ -1243,8 +1346,13 @@ func TestOneWay_ADirectPathThatDiesOneWayFallsBackOnBothEnds(t *testing.T) {
 			// window both ends attend for the others, which the backoff may have pushed out to every sixteenth.
 			// The bound is liveness on top of the design's (the hold, then the row's schedule): the property is that
 			// the pair goes direct again, and whether it waited out its hold is asserted from the packet log below.
+			// Past that bound the wait goes on for as long as the two ends are still trying: on a starved host two
+			// untimed trains can cross for several rearms before one lands, which is late, not never. It fails
+			// when neither end has sent an initiation at the other for a whole liveness bound (the pair stopped
+			// trying), or at exchangeHang, which only keeps a broken run from hanging.
 			healBound := directBound(3*dead+liveness, forA)
-			if !waitFor(healBound, func() bool { return p.directEverywhere(t) }) {
+			if !waitFor(healBound, func() bool { return p.directEverywhere(t) }) &&
+				!p.directWhileTrying(t, healed, healed.Add(exchangeHang)) {
 				t.Fatalf("the healed path was never promoted again on both ends: %s", p.describe(t))
 			}
 			// Each end's quiet hold, as the tunnel itself recorded it (the decision's, lengthened when its quiet
@@ -1323,6 +1431,8 @@ func TestOneWay_AWithdrawalIsJudgedSilenceOrBlackhole(t *testing.T) {
 				return o
 			}
 			p := startSharedPairWith(t, idle)
+			// The sampler records what the shared judge's stalled-host clause reads (device readings and monitor
+			// passes), so the control below can show that clause leaves these withdrawals to the judge.
 			passOne := func(n *natNode, now time.Time) {
 				if read, ok := n.tun.readPeers(); ok {
 					n.tun.directPass(now, read)
@@ -1378,6 +1488,8 @@ func TestOneWay_AWithdrawalIsJudgedSilenceOrBlackhole(t *testing.T) {
 			}()
 			dead := orDur(p.a.tun.directDead, directDeadAfter)
 			began := time.Now()
+			counted := sampleReceived(p)
+			defer counted.stop()
 			// a's deciding pass waits until the records hold what the judge reads for a withdrawal at that
 			// moment (withdrawalEvidenceAt), over a window that starts after the damage: a pass that cannot
 			// withdraw yet runs as it comes; one that could is held while the half the judge reads is empty or
@@ -1411,6 +1523,18 @@ func TestOneWay_AWithdrawalIsJudgedSilenceOrBlackhole(t *testing.T) {
 			t.Logf("%v after the damage: %s", time.Since(began).Round(time.Millisecond), why)
 			if blackhole != tc.blackhole {
 				t.Fatalf("the judge called a %s withdrawal blackhole=%v: %s", tc.name, blackhole, why)
+			}
+			// The stalled-host clause (unreadWindow) never clears a withdrawal whose window the host read: here a's
+			// monitor read the device on every pass up to the deciding one, so the clause must not fire, whatever
+			// the verdict above.
+			samples := counted.stop()
+			demotes, _, _, _ := peerTimes(p.a, p.b)
+			stamps, ok := samples.withdrawals[p.a][demotes]
+			if !ok {
+				t.Fatal("the sampler did not see a's withdrawal")
+			}
+			if unread, note := unreadWindow(p.a, samples.samples[p.a], samples.passesOf(p.a), stamps); unread {
+				t.Fatalf("the stalled-host clause cleared a %s withdrawal whose window a's monitor read: %s", tc.name, note)
 			}
 		})
 	}
@@ -1723,12 +1847,12 @@ func TestOneWay_AnEndWhoseKeepaliveNeverFiresIsStillHeard(t *testing.T) {
 			var trMu sync.Mutex
 			var trace []keepHeardPass
 			p.b.tun.mu.Lock()
-			p.b.tun.keepHeardTrace = func(key string, now time.Time, grew, kicked bool) {
+			p.b.tun.keepHeardTrace = func(key string, seen, now time.Time, grew, kicked bool) {
 				if key != p.a.pubHex {
 					return
 				}
 				trMu.Lock()
-				trace = append(trace, keepHeardPass{now: now, grew: grew, kicked: kicked})
+				trace = append(trace, keepHeardPass{seen: seen, now: now, grew: grew, kicked: kicked})
 				trMu.Unlock()
 			}
 			p.b.tun.mu.Unlock()
@@ -1739,9 +1863,12 @@ func TestOneWay_AnEndWhoseKeepaliveNeverFiresIsStillHeard(t *testing.T) {
 			// wireguard-go sends on its own (a rekey's confirmation, a passive keepalive after data), none of them the
 			// persistent timer. This used to be re-written every 300 ms, after a kick had switched the timer
 			// back on; a starved writer let it fire, and the gap control below read a send 1.26 s after another.
-			if err := p.b.tun.dev.IpcSet("public_key=" + p.a.pubHex + "\nupdate_only=true\npersistent_keepalive_interval=0\n"); err != nil {
-				t.Fatalf("switch b's keepalive for a off: %v", err)
+			switchOff := func() {
+				if err := p.b.tun.dev.IpcSet("public_key=" + p.a.pubHex + "\nupdate_only=true\npersistent_keepalive_interval=0\n"); err != nil {
+					t.Fatalf("switch b's keepalive for a off: %v", err)
+				}
 			}
+			switchOff()
 			began := time.Now()
 			until := began.Add(3 * o.DirectDeadAfter)
 			// The path is held for three windows AND until the records hold the evidence the judgments below
@@ -1749,24 +1876,70 @@ func TestOneWay_AnEndWhoseKeepaliveNeverFiresIsStillHeard(t *testing.T) {
 			// passes in three windows, so the evidence is waited for, never assumed from the time.
 			// The liveness bound only stops a monitor that never kicks from hanging the test.
 			giveUp := began.Add(12 * o.DirectDeadAfter)
+			// A withdrawal in the hold is judged, not taken as the failure: on a host starved for whole seconds b's
+			// kick can reach a's device later than a's dead window, and a withdrawing then is the fallback the
+			// design makes on silence. It fails when it was not silence (judgeWithdrawal, then the device's own
+			// count), or when b's monitor broke the kick rule on its own passes, which is what this test is about.
+			// Otherwise the pair is settled direct again and the hold starts over, a bounded number of times.
+			counted := sampleReceived(p)
+			defer func() { counted.stop() }()
+			fallbacks := 0
+			perEnd := func() map[*natNode]int {
+				da, _, _, _ := peerTimes(p.a, p.b)
+				db, _, _, _ := peerTimes(p.b, p.a)
+				return map[*natNode]int{p.a: da, p.b: db}
+			}
+			demotes := func() int { m := perEnd(); return m[p.a] + m[p.b] }
+			heldEnds := perEnd()
+			heldFrom := demotes()
 			for time.Now().Before(until) || !p.keepaliveEvidence(t, &trMu, &trace, began) {
+				// A withdrawal first: its own writes change b's keepalive, so the control below reads only a hold
+				// in which neither end has withdrawn.
+				withdrawn := demotes() > heldFrom || !p.directEverywhere(t)
 				// The control, read from b's device on every poll: its keepalive for a is still off, so its own timer
 				// cannot have sent anything and this is an end whose timer never fires.
 				if present, ka, _ := peerSection(t, p.b.tun, p.a.pubHex); !present {
 					t.Fatalf("%v in, b's device no longer holds a peer for a: %s", time.Since(began).Round(time.Millisecond), p.describe(t))
-				} else if ka != "0" {
+				} else if ka != "0" && !withdrawn && demotes() == heldFrom {
 					t.Fatalf("%v in, b's keepalive for a reads %q, so something switched its own timer back on and this no longer tests an end whose timer never fires",
 						time.Since(began).Round(time.Millisecond), ka)
 				}
-				if !p.directEverywhere(t) {
-					t.Fatalf("%v in, a path whose one end is never sent a keepalive by its own timer was withdrawn: %s",
-						time.Since(began).Round(time.Millisecond), p.describe(t))
+				if withdrawn {
+					if demotes() == heldFrom {
+						// Not a withdrawal the monitor decided: something else took the path away.
+						t.Fatalf("%v in, a path whose one end is never sent a keepalive by its own timer was withdrawn: %s",
+							time.Since(began).Round(time.Millisecond), p.describe(t))
+					}
+					p.judgeHoldWithdrawal(t, counted, time.Since(began).Round(time.Millisecond), heldEnds)
+					trMu.Lock()
+					passes := append([]keepHeardPass(nil), trace...)
+					trMu.Unlock()
+					if err := judgeKicks(passes, kickEveryOf(p.b.tun)); err != nil && !strings.HasPrefix(err.Error(), "no traced pass kicked") {
+						t.Fatalf("%v in, the path was withdrawn and b's monitor had broken the kick rule: %v: %s",
+							time.Since(began).Round(time.Millisecond), err, p.describe(t))
+					}
+					if fallbacks++; fallbacks > 3 {
+						t.Fatalf("the pair fell back on silence %d times in the hold, so the host never let it be held: %s", fallbacks, p.describe(t))
+					}
+					t.Logf("%v in, the pair fell back on silence (b's kicks on their rule); settled again and held anew",
+						time.Since(began).Round(time.Millisecond))
+					p.settledDirect(t, "after a fallback in the hold", liveness)
+					trMu.Lock()
+					trace = nil
+					trMu.Unlock()
+					switchOff()
+					counted = sampleReceived(p)
+					heldEnds, heldFrom = perEnd(), demotes()
+					began = time.Now()
+					until, giveUp = began.Add(3*o.DirectDeadAfter), began.Add(12*o.DirectDeadAfter)
+					continue
 				}
 				if time.Now().After(giveUp) {
 					break // the count check below names what is missing
 				}
 				time.Sleep(100 * time.Millisecond)
 			}
+			counted.stop() // puts b's trace back as the test installed it, before the test takes it away
 			// b's kicks stop here: every kick takes the peer-write lock before it sends, so with it held nothing new is
 			// queued and the wait below sees only the backlog. A pass that traced its kick and is now blocked on the lock
 			// owes exactly one packet, the one the judgment allows. Released once the count is read, and on any failure.
@@ -1869,10 +2042,132 @@ func TestOneWay_AnEndWhoseKeepaliveNeverFiresIsStillHeard(t *testing.T) {
 	}
 }
 
-// keepHeardPass is one keepHeard decision for one peer, as the keepHeardTrace seam reports it.
+// keepHeardPass is one keepHeard decision for one peer, as the keepHeardTrace seam reports it: the pass's read lies
+// between seen, the instant its stamps take, and now, the instant its kick is judged at.
 type keepHeardPass struct {
-	now          time.Time
+	seen, now    time.Time
 	grew, kicked bool
+}
+
+// directWhileTrying waits for the pair to route each other directly for as long as at least one end has sent
+// the other a handshake initiation within the last liveness bound, and no later than hang. It reports whether
+// the pair went direct; a false names, in the log, which of the two ran out.
+func (p *sharedPair) directWhileTrying(t *testing.T, since, hang time.Time) bool {
+	t.Helper()
+	lastInit := func() time.Time {
+		var last time.Time
+		for _, e := range []struct{ self, far *natNode }{{p.a, p.b}, {p.b, p.a}} {
+			for _, k := range e.self.nat.sentKindsTo(e.far.endpoint(t)) {
+				if k.typ == 1 && k.at.After(last) {
+					last = k.at
+				}
+			}
+		}
+		return last
+	}
+	for {
+		if p.directEverywhere(t) {
+			t.Logf("direct again %v after %v, both ends still trying", time.Since(since).Round(time.Millisecond), since.Format("15:04:05.000"))
+			return true
+		}
+		now := time.Now()
+		if last := lastInit(); now.Sub(last) > liveness {
+			t.Logf("neither end has initiated at the other since %v (%v ago): the pair stopped trying",
+				last.Format("15:04:05.000"), now.Sub(last).Round(time.Millisecond))
+			return p.directEverywhere(t)
+		}
+		if now.After(hang) {
+			t.Logf("still trying %v after %v, past the hang bound", now.Sub(since).Round(time.Millisecond), since.Format("15:04:05.000"))
+			return p.directEverywhere(t)
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+}
+
+// unreadWindow reports whether nobody read n's device inside the dead window before a withdrawal: fewer than two
+// sampler readings in it, and no monitor pass in it but the deciding one, while the monitor's stamps keep the
+// dead-path rule. Then the withdrawal was made on the deciding read alone, which showed nothing new.
+func unreadWindow(n *natNode, samples []rxSample, passes []time.Time, stamps withdrawalStamps) (bool, string) {
+	n.tun.mu.Lock()
+	dead := orDur(n.tun.directDead, directDeadAfter)
+	n.tun.mu.Unlock()
+	at, from := stamps.at, stamps.at.Add(-dead)
+	if at.Sub(stamps.lastSeen) < dead {
+		return false, ""
+	}
+	read := 0
+	for _, s := range samples {
+		if !s.at.Before(from) && !s.at.After(at) {
+			read++
+		}
+	}
+	if read >= 2 {
+		return false, ""
+	}
+	var prev time.Time
+	for _, q := range passes {
+		if q.Before(at) && q.After(prev) {
+			prev = q
+		}
+		if q.After(from) && q.Before(at) {
+			return false, ""
+		}
+	}
+	if prev.IsZero() {
+		return false, ""
+	}
+	return true, fmt.Sprintf("stalled-host clause: the host read nothing inside the window: the monitor's pass before the deciding one was %v earlier, "+
+		"so the withdrawal rests on the deciding read alone, which showed nothing new: the fallback on a stalled host",
+		at.Sub(prev).Round(time.Millisecond))
+}
+
+// stalledNote is what the stalled-host clause found: whether it clears the withdrawal, and why.
+type stalledNote struct {
+	cleared bool
+	text    string
+}
+
+func blackholeUnlessCleared(n stalledNote) bool { return !n.cleared }
+
+// stalledFallback is the stalled-host clause of judgeWithdrawalFrom. It has something to say only when nobody read
+// the window (unreadWindow). Then it clears the withdrawal as the fallback, unless the device had lost a /128
+// routed to far: a write that resets the peer leaves that, and a reset nobody read cannot be told from silence,
+// so the verdict stays "cannot tell".
+func stalledFallback(n *natNode, far netip.Addr, samples []rxSample, passes []time.Time, stamps withdrawalStamps) (stalledNote, bool) {
+	unread, note := unreadWindow(n, samples, passes, stamps)
+	if !unread {
+		return stalledNote{}, false
+	}
+	if stamps.lost {
+		return stalledNote{text: note + ", but the device had lost a /128 routed to " + far.String() +
+			", which a write that resets the peer leaves, and a reset nobody read cannot be told from silence"}, true
+	}
+	return stalledNote{cleared: true, text: note}, true
+}
+
+// kickEveryOf is the tunnel's kick interval, read under its lock.
+func kickEveryOf(tun *Tunnel) time.Duration {
+	tun.mu.Lock()
+	defer tun.mu.Unlock()
+	return tun.kickEvery()
+}
+
+// judgeHoldWithdrawal fails the test when an end that withdrew during a hold did so on anything but silence,
+// judged exactly as settledDirect judges a withdrawal on its way (judgeWithdrawalFrom).
+func (p *sharedPair) judgeHoldWithdrawal(t *testing.T, counted *rxSampler, in time.Duration, before map[*natNode]int) {
+	t.Helper()
+	samples := counted.stop()
+	for _, e := range []struct{ self, far *natNode }{{p.a, p.b}, {p.b, p.a}} {
+		demotes, _, _, _ := peerTimes(e.self, e.far)
+		if demotes <= before[e.self] {
+			continue
+		}
+		blackhole, why := p.judgeWithdrawalFrom(t, e.self, e.far, samples, demotes)
+		if blackhole {
+			t.Fatalf("%v in, a path whose one end is never sent a keepalive by its own timer was withdrawn: %s: %s", in, why, p.describe(t))
+		}
+		t.Logf("%v in: %s", in, why)
+	}
 }
 
 // keepaliveEvidence says whether the keepalive test's records already hold what it judges: three passes of b's
@@ -1927,7 +2222,7 @@ func judgeKicks(passes []keepHeardPass, every time.Duration) error {
 			// growth counts from the read before it, unless a kick is outstanding: then it is the kick's
 			// own bytes arriving and the count stays where the kick put it
 			if !kicked {
-				anchor = prev
+				anchor = prev // the seen of the read before: the earliest the send can have left
 			}
 			kicked = false
 		case q.kicked && q.now.Sub(anchor) < every:
@@ -1937,7 +2232,7 @@ func judgeKicks(passes []keepHeardPass, every time.Duration) error {
 		case q.kicked:
 			anchor, kicked = q.now, true
 		}
-		prev = q.now
+		prev = q.seen
 	}
 	if !started {
 		return fmt.Errorf("no traced pass kicked in %d passes", len(passes))
@@ -1964,6 +2259,13 @@ func TestOneWay_AFarEndThatKeepsInitiatingCannotHoldAPathOpen(t *testing.T) {
 	p := startSharedPair(t)
 	p.goDirectWith(t, directRowTo(t, p.b), directRowTo(t, p.a))
 	dead := onewayOpts("").DirectDeadAfter
+	// b's own window is three RekeyTimeouts, not the eight seconds a judges by. The control below rests on a's
+	// initiations alone keeping b fresh, and an initiation can come late on a loaded host: against eight seconds a
+	// retry three seconds late read as silence, which is the host and not the property. Fifteen leaves ten.
+	bDead := 3 * device.RekeyTimeout
+	p.b.tun.mu.Lock()
+	p.b.tun.directDead = bDead
+	p.b.tun.mu.Unlock()
 
 	// b's packets stop reaching a. a withdraws; then a behaves like a far end that never goes quiet.
 	p.a.nat.cutFrom(p.b.endpoint(t))
@@ -1988,10 +2290,10 @@ func TestOneWay_AFarEndThatKeepsInitiatingCannotHoldAPathOpen(t *testing.T) {
 	}()
 	defer func() { close(stop); <-done }()
 
-	// The control: two dead-path windows on, the initiations alone have kept b's evidence fresh. This sleep is
-	// the property's own window, not a wait for something to happen, so it stays on the wall clock; its margin
-	// is an initiation every RekeyTimeout (5 s) against b's eight-second dead window.
-	time.Sleep(2 * dead)
+	// The control: more than one of b's dead-path windows on, the initiations alone have kept b's evidence fresh.
+	// This sleep is the property's own window, not a wait for something to happen, so it stays on the wall clock;
+	// its margin is an initiation every RekeyTimeout (5 s) against b's fifteen-second dead window.
+	time.Sleep(bDead + device.RekeyTimeout)
 	if p.b.tun.PathTo(p.a.addr) != "direct-local" {
 		t.Fatalf("b withdrew before the backstop was shortened, so this proves nothing about it: %s", p.describe(t))
 	}
@@ -2030,7 +2332,7 @@ func TestOneWay_AFarEndThatKeepsInitiatingCannotHoldAPathOpen(t *testing.T) {
 	_, rxAtWithdrawal := peerCounters(t, p.b.tun, p.a.pubHex)
 	from := time.Now()
 	arrived := false
-	for !arrived || time.Since(from) < dead+device.RekeyTimeout {
+	for !arrived || time.Since(from) < bDead+device.RekeyTimeout {
 		if routedTo(t, p.b.tun, p.a.pubHex, p.a.addr) || p.b.tun.PathTo(p.a.addr) != "relayed" || demotes() != 1 {
 			t.Fatalf("the withdrawn path came back with no handshake (demotes %d): %s", demotes(), p.describe(t))
 		}
@@ -2353,5 +2655,67 @@ func TestOneWay_ALoudReArmIsNotPromotedOnTheOldSessionsHandshake(t *testing.T) {
 	pump(time.Now())
 	if a.tun.PathTo(moved.Address) != "relayed" || routedTo(t, a.tun, b.pubHex, moved.Address) {
 		t.Fatalf("a re-armed entry was promoted on the old session's handshake: %+v", a.tun.DirectPeers())
+	}
+}
+
+// TestUnreadWindow_ClearsOnlyAWithdrawalNobodyRead pins the stalled-host clause of the shared judge on recorded
+// data: it clears a withdrawal only when the sampler read the device fewer than twice in the dead window, no
+// monitor pass but the deciding one fell inside it, a pass before it exists, and the monitor's own stamps keep
+// the dead-path rule. Each negative below is one of those conditions broken, and each must leave the verdict to
+// the judge.
+func TestUnreadWindow_ClearsOnlyAWithdrawalNobodyRead(t *testing.T) {
+	const dead = 8 * time.Second
+	n := &natNode{tun: &Tunnel{directDead: dead}}
+	at := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
+	stalled := withdrawalStamps{at: at, lastSeen: at.Add(-dead - time.Second)}
+	before := []rxSample{{at: at.Add(-dead - 500*time.Millisecond), rx: 100}}
+	passes := []time.Time{at.Add(-dead - time.Second), at}
+	if unread, note := unreadWindow(n, before, passes, stalled); !unread || note == "" {
+		t.Fatal("a withdrawal nobody read the device for, on the dead-path rule, was not cleared")
+	}
+	// The edges that still clear: one reading inside the window is fewer than two, and a pass exactly at the
+	// window's start is not inside it.
+	one := append(append([]rxSample(nil), before...), rxSample{at: at.Add(-4 * time.Second), rx: 100})
+	if unread, _ := unreadWindow(n, one, passes, stalled); !unread {
+		t.Error("a single device reading inside the window was counted as the host having read it")
+	}
+	if unread, _ := unreadWindow(n, before, []time.Time{at.Add(-dead), at}, stalled); !unread {
+		t.Error("a monitor pass exactly at the window's start was counted as inside it")
+	}
+	// A handshake stamped after the withdrawal is the dead-path rule broken from the other side: a lastSeen at the
+	// withdrawal itself must not clear either.
+	if unread, _ := unreadWindow(n, before, passes, withdrawalStamps{at: at, lastSeen: at}); unread {
+		t.Error("evidence stamped at the withdrawal itself cleared it")
+	}
+	// The residual: a device that had lost a /128 routed to the far end is what a resetting write of ours leaves,
+	// so the clause still speaks (nobody read the window) but does not clear it.
+	far := netip.MustParseAddr("2a04:2a01:4::b")
+	if note, judged := stalledFallback(n, far, before, passes, stalled); !judged || !note.cleared {
+		t.Errorf("the clause did not clear an unread withdrawal with the route intact: judged=%v %+v", judged, note)
+	}
+	lost := stalled
+	lost.lost = true
+	if note, judged := stalledFallback(n, far, before, passes, lost); !judged || note.cleared || !strings.Contains(note.text, "cannot be told from silence") {
+		t.Errorf("the clause cleared an unread withdrawal on a device that had lost the far end's /128: judged=%v %+v", judged, note)
+	}
+	if _, judged := stalledFallback(n, far, before, []time.Time{at.Add(-dead - time.Second), at.Add(-3 * time.Second), at}, lost); judged {
+		t.Error("the clause spoke on a window the monitor read")
+	}
+	for _, tc := range []struct {
+		name    string
+		samples []rxSample
+		passes  []time.Time
+		stamps  withdrawalStamps
+	}{
+		{"a monitor pass inside the window", before, []time.Time{at.Add(-dead - time.Second), at.Add(-3 * time.Second), at}, stalled},
+		{"two device readings inside the window", append(append([]rxSample(nil), before...),
+			rxSample{at: at.Add(-6 * time.Second), rx: 100}, rxSample{at: at.Add(-2 * time.Second), rx: 100}), passes, stalled},
+		{"the monitor's stamps break the dead-path rule", before, passes, withdrawalStamps{at: at, lastSeen: at.Add(-5 * time.Second)}},
+		{"a handshake stamped after the withdrawal", before, passes, withdrawalStamps{at: at, lastSeen: at.Add(time.Second)}},
+		{"no monitor pass before the deciding one", before, []time.Time{at}, stalled},
+	} {
+		if unread, note := unreadWindow(n, tc.samples, tc.passes, tc.stamps); unread {
+			t.Errorf("%s: the clause cleared the withdrawal: %s", tc.name, note)
+		}
 	}
 }

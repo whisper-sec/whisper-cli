@@ -208,7 +208,7 @@ func TestRootSweepNeverReadsAFifoOrASecondName(t *testing.T) {
 		if len(got) != 0 {
 			t.Fatalf("the sweep read %v from a fifo or a second name", got)
 		}
-	case <-time.After(5 * time.Second):
+	case <-time.After(liveness):
 		t.Fatal("the sweep blocked on a fifo named *.json")
 	}
 	if _, err := os.Lstat(linked); err != nil {
@@ -231,7 +231,7 @@ func TestRootTeardownNeverBlocksOnAFifoAtTheRecord(t *testing.T) {
 	}()
 	select {
 	case <-done:
-	case <-time.After(5 * time.Second):
+	case <-time.After(liveness):
 		t.Fatal("teardown blocked opening a fifo at the record")
 	}
 }

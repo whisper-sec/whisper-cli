@@ -13,6 +13,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"golang.zx2c4.com/wireguard/tun/netstack"
 )
 
 // A DNS-speaking fake tunnel stack. Every test in this file drives the REAL query, framing
@@ -45,7 +47,25 @@ type dnsStack struct {
 	// garble makes every DNS reply arrive with a valid length and a body that is not a reply to
 	// the query (a different ID), so a test can tell "replied" from "silent".
 	garble bool
-	mu     sync.Mutex
+	// deadlines, when set, are the name service's bounds for this stack; unset, the stack gives the probes the
+	// room a loaded test host needs (testNameDeadlines), since an in-memory reply is not a network's.
+	deadlines *nameDeadlines
+	// inFlight and mostInFlight count the black-holed dials blocked at once, so a test can show they ran
+	// side by side without timing them.
+	inFlight, mostInFlight int
+	mu                     sync.Mutex
+}
+
+// testNameDeadlines are the fake's bounds when a test names none: long enough that no reply from an in-memory
+// resolver misses them however loaded the host, and ordered as the real ones are (a resolver's slice inside
+// the bring-up budget).
+var testNameDeadlines = nameDeadlines{bringUp: liveness, perResolver: liveness / 3, perQuery: liveness / 3}
+
+func (s *dnsStack) nameDeadlines() nameDeadlines {
+	if s.deadlines != nil {
+		return *s.deadlines
+	}
+	return testNameDeadlines
 }
 
 // ede is an Extended DNS Error a fixture reply attaches.
@@ -70,7 +90,14 @@ func (s *dnsStack) DialContext(ctx context.Context, _, address string) (net.Conn
 	s.mu.Unlock()
 	if strings.HasSuffix(address, ":53") {
 		if host, _, err := net.SplitHostPort(address); err == nil && s.blackhole[strings.Trim(host, "[]")] {
+			s.mu.Lock()
+			s.inFlight++
+			s.mostInFlight = max(s.mostInFlight, s.inFlight)
+			s.mu.Unlock()
 			<-ctx.Done()
+			s.mu.Lock()
+			s.inFlight--
+			s.mu.Unlock()
 			return nil, ctx.Err()
 		}
 		if refuse {
@@ -102,7 +129,7 @@ func (s *dnsStack) LookupContextHost(_ context.Context, _ string) ([]string, err
 // serve reads one length-prefixed query and writes one length-prefixed reply.
 func (s *dnsStack) serve(conn net.Conn) {
 	defer conn.Close()
-	_ = conn.SetDeadline(time.Now().Add(2 * time.Second))
+	_ = conn.SetDeadline(time.Now().Add(liveness))
 	var l [2]byte
 	if _, err := readFull(conn, l[:]); err != nil {
 		return
@@ -462,7 +489,7 @@ func TestAV4OnlyNameIsResolvedOverTheTunnelAndTranslated(t *testing.T) {
 		failDial: map[string]bool{"v4only.example:80": true},
 	}
 	ns := newNameService(context.Background(), s, resolverAddr(), netip.Prefix{})
-	d := &netDialer{stack: s, timeout: time.Second, names: ns}
+	d := &netDialer{stack: s, timeout: liveness, names: ns}
 	if _, err := d.Dial(context.Background(), "v4only.example:80"); err != nil {
 		t.Fatalf("Dial: %v", err)
 	}
@@ -488,7 +515,7 @@ func TestADns64SynthesisedAaaaIsDialledNotMistakenForNativeV6(t *testing.T) {
 		failDial: map[string]bool{"v4only.example:80": true},
 	}
 	ns := newNameService(context.Background(), s, resolverAddr(), netip.Prefix{})
-	d := &netDialer{stack: s, timeout: time.Second, names: ns}
+	d := &netDialer{stack: s, timeout: liveness, names: ns}
 	if _, err := d.Dial(context.Background(), "v4only.example:80"); err != nil {
 		t.Fatalf("Dial: %v", err)
 	}
@@ -521,7 +548,7 @@ func TestANameWithNativeV6IsNotReroutedThroughNat64(t *testing.T) {
 		failDial: map[string]bool{"dual.example:80": true},
 	}
 	ns := newNameService(context.Background(), s, resolverAddr(), netip.Prefix{})
-	d := &netDialer{stack: s, timeout: time.Second, names: ns}
+	d := &netDialer{stack: s, timeout: liveness, names: ns}
 	if _, err := d.Dial(context.Background(), "dual.example:80"); err != nil {
 		t.Fatalf("the native v6 address is reachable, so the dial must succeed: %v", err)
 	}
@@ -563,7 +590,7 @@ func TestAnUnusableResolverFallsBackToThisHostOnlyWhenAsked(t *testing.T) {
 		}
 		return []netip.Addr{netip.MustParseAddr("203.0.113.7")}, nil
 	}
-	d := &netDialer{stack: s, timeout: time.Second, names: ns}
+	d := &netDialer{stack: s, timeout: liveness, names: ns}
 	if _, err := d.Dial(context.Background(), "v4only.example:80"); err != nil {
 		t.Fatalf("Dial: %v", err)
 	}
@@ -588,7 +615,7 @@ func TestNamesNeverSilentlyMoveOffTheTunnel(t *testing.T) {
 		asked = true
 		return []netip.Addr{netip.MustParseAddr("203.0.113.7")}, nil
 	}
-	d := &netDialer{stack: s, timeout: time.Second, names: ns}
+	d := &netDialer{stack: s, timeout: liveness, names: ns}
 	_, _ = d.Dial(context.Background(), "v4only.example:80")
 	if asked {
 		t.Fatal("a name was resolved on this host although nobody asked for that")
@@ -606,7 +633,7 @@ func TestALiteralIsWrappedIntoTheDiscoveredPrefix(t *testing.T) {
 		key(wellKnownIPv4OnlyName, dnsTypeAAAA): {synth(t, nsp, "192.0.0.170")},
 	}}
 	ns := newNameService(context.Background(), s, resolverAddr(), netip.Prefix{})
-	d := &netDialer{stack: s, timeout: time.Second, names: ns}
+	d := &netDialer{stack: s, timeout: liveness, names: ns}
 	if _, err := d.Dial(context.Background(), "8.8.8.8:53"); err != nil {
 		t.Fatalf("Dial: %v", err)
 	}
@@ -641,7 +668,7 @@ func TestAFailedDialNamesWhichLayerFailed(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			s := &dnsStack{failDial: map[string]bool{"[2001:db8::1]:443": true}}
-			d := &netDialer{stack: s, timeout: time.Second, names: tc.names, handshake: tc.handshake}
+			d := &netDialer{stack: s, timeout: liveness, names: tc.names, handshake: tc.handshake}
 			_, err := d.Dial(context.Background(), "[2001:db8::1]:443")
 			if err == nil {
 				t.Fatalf("want a failure")
@@ -657,7 +684,7 @@ func TestAFailedDialNamesWhichLayerFailed(t *testing.T) {
 // sentence is printed to a shared terminal.
 func TestTheDiagnosisNeverEchoesTheTarget(t *testing.T) {
 	s := &dnsStack{failDial: map[string]bool{"secret-internal.example:443": true}}
-	d := &netDialer{stack: s, timeout: time.Second,
+	d := &netDialer{stack: s, timeout: liveness,
 		names:     &nameService{prefix: netip.MustParsePrefix(nsp), resolverOK: true, confirmed: true},
 		handshake: func() (time.Time, bool) { return time.Now(), true }}
 	_, err := d.Dial(context.Background(), "secret-internal.example:443")
@@ -714,7 +741,7 @@ func TestASelfReferentialCompressionPointerTerminates(t *testing.T) {
 	}()
 	select {
 	case <-done:
-	case <-time.After(2 * time.Second):
+	case <-time.After(liveness):
 		t.Fatalf("parseAnswers did not terminate on a self-referential pointer")
 	}
 }
@@ -807,14 +834,24 @@ func TestABlackHoledNamedResolverStillLetsTheFallbacksBeAsked(t *testing.T) {
 	t.Setenv(ResolveOnHostEnv, "")
 	named := netip.MustParseAddr("2a04:2a01:9:53:dead::1") // per-tenant, not on the fallback list
 	fallback := agentPlaneResolvers[0]
+	// A resolver's slice a sixth of the budget: the black hole spends one, and the fallbacks are only asked at
+	// all if the rest of the budget is still there for them.
 	s := &dnsStack{
 		blackhole: map[string]bool{named.String(): true},
 		perResolver: map[string]*dnsStack{fallback.String(): {answers: map[string][]netip.Addr{
 			key(recursionProbeName, dnsTypeA): controlA(),
 		}}},
+		deadlines: &nameDeadlines{bringUp: liveness, perResolver: liveness / 6, perQuery: liveness / 6},
 	}
-	start := time.Now()
-	ns := newNameService(context.Background(), s, named, netip.Prefix{})
+	// The bring-up runs on a context with no end of its own, so only its own budget can bring it back.
+	done := make(chan *nameService, 1)
+	go func() { done <- newNameService(context.Background(), s, named, netip.Prefix{}) }()
+	var ns *nameService
+	select {
+	case ns = <-done:
+	case <-time.After(2 * liveness):
+		t.Fatal("the bring-up never came back from a black-holed resolver: nothing bounded it")
+	}
 	if !ns.confirmed || ns.resolver != fallback {
 		t.Fatalf("confirmed=%v resolver=%v verdict=%q, want the agent-plane fallback confirmed",
 			ns.confirmed, ns.resolver, ns.verdict)
@@ -822,25 +859,28 @@ func TestABlackHoledNamedResolverStillLetsTheFallbacksBeAsked(t *testing.T) {
 	if !strings.Contains(ns.verdict, "could not confirm") {
 		t.Fatalf("verdict = %q, want the silent named resolver described as unconfirmed", ns.verdict)
 	}
-	if took := time.Since(start); took > nameServiceProbeTimeout+500*time.Millisecond {
-		t.Fatalf("bring-up took %v, over the %v budget", took, nameServiceProbeTimeout)
-	}
 }
 
-// Black-holed fallbacks are asked in parallel, so two of them cost one deadline, not two.
+// Black-holed fallbacks are asked in parallel, so two of them cost one deadline, not two: every one of them is
+// blocked on its dial at the same moment.
 func TestBlackHoledFallbacksCostOneDeadlineNotOneEach(t *testing.T) {
 	bh := map[string]bool{}
 	for _, r := range fallbackResolvers() {
 		bh[r.String()] = true
 	}
-	s := &dnsStack{blackhole: bh}
+	if len(bh) < 2 {
+		t.Fatalf("%d fallback resolvers, want at least two for the test to mean anything", len(bh))
+	}
+	s := &dnsStack{blackhole: bh, deadlines: &nameDeadlines{bringUp: liveness, perResolver: liveness / 6, perQuery: liveness / 6}}
 	n := &nameService{}
-	start := time.Now()
 	if _, ok, replied := n.probeFallbacks(context.Background(), s, netip.Addr{}); ok || replied {
 		t.Fatalf("ok=%v replied=%v, want neither from silent resolvers", ok, replied)
 	}
-	if took := time.Since(start); took > perResolverProbe+500*time.Millisecond {
-		t.Fatalf("took %v, want about one per-resolver deadline (%v)", took, perResolverProbe)
+	s.mu.Lock()
+	most := s.mostInFlight
+	s.mu.Unlock()
+	if most != len(bh) {
+		t.Fatalf("at most %d of the %d black-holed fallbacks were waited on at once, want all of them: they were asked one after another", most, len(bh))
 	}
 }
 
@@ -951,15 +991,24 @@ func TestAnUnconfirmedTunnelWrapsIntoTheAgentPlanePrefix(t *testing.T) {
 // the dial a live context.
 func TestALookupOnABlackHoledResolverIsBounded(t *testing.T) {
 	ns := &nameService{resolver: resolverAddr(), resolverOK: true}
-	s := &dnsStack{blackhole: map[string]bool{resolverAddr().String(): true}}
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	// The real per-query bound, against a dial context that outlives the wait below: a lookup that came back
+	// at all did so on its own bound, and the dial's context must still be live.
+	s := &dnsStack{blackhole: map[string]bool{resolverAddr().String(): true},
+		deadlines: &nameDeadlines{bringUp: nameServiceProbeTimeout, perResolver: perResolverProbe, perQuery: perQueryTimeout}}
+	ctx, cancel := context.WithTimeout(context.Background(), 3*liveness)
 	defer cancel()
-	start := time.Now()
-	if _, err := ns.resolve(ctx, s, "example.com", dnsTypeAAAA); err == nil {
-		t.Fatal("a black-holed lookup must fail")
-	}
-	if took := time.Since(start); took > perQueryTimeout+time.Second {
-		t.Fatalf("lookup took %v, want it bounded near %v", took, perQueryTimeout)
+	errc := make(chan error, 1)
+	go func() {
+		_, err := ns.resolve(ctx, s, "example.com", dnsTypeAAAA)
+		errc <- err
+	}()
+	select {
+	case err := <-errc:
+		if err == nil {
+			t.Fatal("a black-holed lookup must fail")
+		}
+	case <-time.After(liveness):
+		t.Fatalf("a lookup on a black-holed resolver was still waiting after %v: only the dial's own context would end it", liveness)
 	}
 	if ctx.Err() != nil {
 		t.Fatal("the dial's own context was used up by one lookup")
@@ -1009,13 +1058,21 @@ func TestWaitForHandshakeReturnsOnTheFirstHandshakeAndRespectsItsDeadline(t *tes
 // An IPv6 literal needs no resolver and no prefix, so it never waits for the background retry.
 func TestAnIPv6LiteralDialDoesNotWaitForTheNameRetry(t *testing.T) {
 	first := &nameService{prefix: netip.MustParsePrefix(nsp), resolver: resolverAddr(), resolverOK: true}
-	d := &netDialer{stack: &dnsStack{}, timeout: 5 * time.Second, names: first, pending: newSettledNames(first)}
-	start := time.Now()
-	if _, err := d.Dial(context.Background(), "[2001:db8::1]:443"); err != nil {
-		t.Fatalf("Dial: %v", err)
-	}
-	if took := time.Since(start); took > time.Second {
-		t.Fatalf("a v6 literal waited %v for a name check it does not need", took)
+	// The retry is never settled and the dial's own bound outlives the wait below, so a dial that waited for
+	// the retry would still be waiting when the wait ends.
+	d := &netDialer{stack: &dnsStack{}, timeout: 3 * liveness, names: first, pending: newSettledNames(first)}
+	errc := make(chan error, 1)
+	go func() {
+		_, err := d.Dial(context.Background(), "[2001:db8::1]:443")
+		errc <- err
+	}()
+	select {
+	case err := <-errc:
+		if err != nil {
+			t.Fatalf("Dial: %v", err)
+		}
+	case <-time.After(liveness):
+		t.Fatalf("a v6 literal was still waiting after %v for a name check it does not need", liveness)
 	}
 }
 
@@ -1035,5 +1092,21 @@ func TestAPolicyRefusalOffersNoBypassAndStillDiscoversThePrefix(t *testing.T) {
 	}
 	if ns.prefix.String() != nsp {
 		t.Fatalf("prefix = %v (%s), want %s measured from the resolver", ns.prefix, ns.prefixSource, nsp)
+	}
+}
+
+// The tunnel's own stack names no deadlines of its own, so a tunnel runs on exactly the bounds the name service
+// declares: the per-stack seam the fake uses moves nothing in production.
+func TestTheTunnelStackRunsOnTheDeclaredDeadlines(t *testing.T) {
+	var real tunnelStack = (*netstack.Net)(nil)
+	if _, ok := real.(deadlineStack); ok {
+		t.Fatal("the tunnel's netstack names its own name-service deadlines")
+	}
+	want := nameDeadlines{bringUp: nameServiceProbeTimeout, perResolver: perResolverProbe, perQuery: perQueryTimeout}
+	if got := deadlinesFor(real); got != want {
+		t.Fatalf("the tunnel runs on %+v, want the declared %+v", got, want)
+	}
+	if want != (nameDeadlines{bringUp: 2500 * time.Millisecond, perResolver: 1200 * time.Millisecond, perQuery: 3 * time.Second}) {
+		t.Fatalf("the declared deadlines moved: %+v", want)
 	}
 }

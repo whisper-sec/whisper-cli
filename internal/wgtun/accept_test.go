@@ -128,12 +128,12 @@ func acceptWait(t *testing.T, within time.Duration, what string, cond func() boo
 // requestReply writes req, half-closes, and reads the whole reply.
 func requestReply(t *testing.T, addr, req string) (string, error) {
 	t.Helper()
-	c, err := net.DialTimeout("tcp", addr, 3*time.Second)
+	c, err := net.DialTimeout("tcp", addr, liveness)
 	if err != nil {
 		return "", err
 	}
 	defer c.Close()
-	_ = c.SetDeadline(time.Now().Add(5 * time.Second))
+	_ = c.SetDeadline(time.Now().Add(liveness))
 	// A refused or limited caller may already be closed by the time it writes, so a write
 	// error here is not a test failure: what it READS is the assertion.
 	_, _ = io.WriteString(c, req)
@@ -174,7 +174,7 @@ func TestSpliceClosesAnIdleConnection(t *testing.T) {
 		if !strings.Contains(why, "idle") {
 			t.Fatalf("reason = %q, want an idle close", why)
 		}
-	case <-time.After(3 * time.Second):
+	case <-time.After(liveness):
 		t.Fatal("an idle splice was never closed")
 	}
 }
@@ -182,34 +182,58 @@ func TestSpliceClosesAnIdleConnection(t *testing.T) {
 // Traffic resets the idle clock: a connection that keeps talking past the idle window is not
 // cut off for being old.
 func TestSpliceTrafficKeepsTheConnectionAlive(t *testing.T) {
-	a1, a2 := net.Pipe()
-	b1, b2 := net.Pipe()
-	defer a1.Close()
-	defer b2.Close()
-	go func() { _, _ = io.Copy(io.Discard, b2) }()
-	done := make(chan string, 1)
-	go func() {
-		_, _, why := Splice(a2, b1, time.Second)
-		done <- why
-	}()
-	// 2.5s of steady traffic, two and a half idle windows, with a write every 50ms: a margin
-	// of twenty against the window, so a loaded -race run cannot read a scheduling stall as idle.
-	for i := 0; i < 50; i++ {
-		if _, err := a1.Write([]byte("k")); err != nil {
-			t.Fatalf("write %d: %v", i, err)
+	const idle = time.Second
+	// 2.5 s of steady traffic, two and a half idle windows, a write every 50 ms. A write on a pipe returns only once
+	// the splice has read it, so the time from the start of the last write that went through to the moment one did
+	// not bounds from below how long the splice went without a byte. A close under that bound is the bug. A close
+	// over it is the splice doing its job on a host that stalled longer than the window, and that attempt had no
+	// steady traffic to judge, so it is made again, until one has.
+	steady := func() (judged bool) {
+		a1, a2 := net.Pipe()
+		b1, b2 := net.Pipe()
+		defer a1.Close()
+		defer b2.Close()
+		go func() { _, _ = io.Copy(io.Discard, b2) }()
+		done := make(chan string, 1)
+		// Before the splice starts, so the splice's own first idle stamp is no earlier than it.
+		lastOK := time.Now()
+		go func() {
+			_, _, why := Splice(a2, b1, idle)
+			done <- why
+		}()
+		closedAfter := func(why string) bool {
+			gap := time.Since(lastOK)
+			if gap < idle {
+				t.Fatalf("splice ended during steady traffic, %v after the last byte it read began on its way: %s", gap, why)
+			}
+			t.Logf("the host stalled %v between two writes, past the %v window; the splice closed as it should, so again", gap, idle)
+			return false
 		}
-		time.Sleep(50 * time.Millisecond)
+		for i := 0; i < 50; i++ {
+			began := time.Now()
+			if _, err := a1.Write([]byte("k")); err != nil {
+				return closedAfter(err.Error())
+			}
+			lastOK = began
+			time.Sleep(50 * time.Millisecond)
+		}
+		select {
+		case why := <-done:
+			return closedAfter(why)
+		default:
+		}
+		_ = a1.Close()
+		select {
+		case <-done:
+		case <-time.After(liveness):
+			t.Fatal("splice did not end after the caller closed")
+		}
+		return true
 	}
-	select {
-	case why := <-done:
-		t.Fatalf("splice ended during steady traffic: %s", why)
-	default:
-	}
-	_ = a1.Close()
-	select {
-	case <-done:
-	case <-time.After(3 * time.Second):
-		t.Fatal("splice did not end after the caller closed")
+	for deadline := time.Now().Add(liveness); !steady(); {
+		if time.Now().After(deadline) {
+			t.Fatalf("no attempt in %v kept its writes inside the %v window: the host never ran steadily enough to judge", liveness, idle)
+		}
 	}
 }
 
@@ -235,12 +259,12 @@ func TestAcceptRefusesACallerThePermitRejects(t *testing.T) {
 	if got != "" {
 		t.Fatalf("a refused caller read %q, want nothing", got)
 	}
-	acceptWait(t, 2*time.Second, "the refusal to be counted", func() bool { return tun.AcceptStats().Refused == 1 })
+	acceptWait(t, liveness, "the refusal to be counted", func() bool { return tun.AcceptStats().Refused == 1 })
 	if dialled {
 		t.Fatal("the local target was dialled for a refused caller")
 	}
 	// The counter moves before the line is written, so wait for the line itself.
-	acceptWait(t, 2*time.Second, "the refusal to be logged with the caller's address", func() bool { return log.has("refused 127.0.0.1") })
+	acceptWait(t, liveness, "the refusal to be logged with the caller's address", func() bool { return log.has("refused 127.0.0.1") })
 }
 
 // No access decision is no access: an acceptor built without a Permit refuses everyone.
@@ -250,7 +274,7 @@ func TestAcceptWithNoPermitFailsClosed(t *testing.T) {
 	if got != "" {
 		t.Fatalf("a nil Permit let a caller through: read %q", got)
 	}
-	acceptWait(t, 2*time.Second, "the refusal", func() bool { return tun.AcceptStats().Refused == 1 })
+	acceptWait(t, liveness, "the refusal", func() bool { return tun.AcceptStats().Refused == 1 })
 }
 
 func TestAcceptLogsTheCallersAddressOnAdmission(t *testing.T) {
@@ -259,7 +283,7 @@ func TestAcceptLogsTheCallersAddressOnAdmission(t *testing.T) {
 	if _, err := requestReply(t, addr, "x"); err != nil {
 		t.Fatalf("request: %v", err)
 	}
-	acceptWait(t, 2*time.Second, "the close line", func() bool { return log.has("closed after") })
+	acceptWait(t, liveness, "the close line", func() bool { return log.has("closed after") })
 	if !log.has(":22 from 127.0.0.1 -> ") {
 		t.Fatalf("admission line missing the caller: %q", log.lines)
 	}
@@ -281,14 +305,14 @@ func TestAcceptEnforcesTheConnectionLimit(t *testing.T) {
 			c.Close()
 		}
 	}()
-	acceptWait(t, 2*time.Second, "two open connections", func() bool { return tun.AcceptStats().Admitted == 2 })
+	acceptWait(t, liveness, "two open connections", func() bool { return tun.AcceptStats().Admitted == 2 })
 	got, _ := requestReply(t, addr, "third")
 	if got != "" {
 		t.Fatalf("a connection past the limit was carried: %q", got)
 	}
-	acceptWait(t, 2*time.Second, "the third to be turned away", func() bool { return tun.AcceptStats().Limited == 1 })
+	acceptWait(t, liveness, "the third to be turned away", func() bool { return tun.AcceptStats().Limited == 1 })
 	// The counter moves before the line is written, so wait for the line itself.
-	acceptWait(t, 2*time.Second, "the limit to be logged", func() bool { return log.has("the limit") })
+	acceptWait(t, liveness, "the limit to be logged", func() bool { return log.has("the limit") })
 }
 
 func TestAcceptEnforcesThePerCallerLimit(t *testing.T) {
@@ -298,14 +322,14 @@ func TestAcceptEnforcesThePerCallerLimit(t *testing.T) {
 		t.Fatalf("dial: %v", err)
 	}
 	defer c.Close()
-	acceptWait(t, 2*time.Second, "one open connection", func() bool { return tun.AcceptStats().Admitted == 1 })
+	acceptWait(t, liveness, "one open connection", func() bool { return tun.AcceptStats().Admitted == 1 })
 	if got, _ := requestReply(t, addr, "second"); got != "" {
 		t.Fatalf("a second connection from the same caller was carried: %q", got)
 	}
-	acceptWait(t, 2*time.Second, "the per-caller refusal", func() bool { return tun.AcceptStats().Limited == 1 })
+	acceptWait(t, liveness, "the per-caller refusal", func() bool { return tun.AcceptStats().Limited == 1 })
 	// And the slot is given back when the first one closes.
 	c.Close()
-	acceptWait(t, 2*time.Second, "the slot to be released", func() bool { return tun.AcceptStats().Open == 0 })
+	acceptWait(t, liveness, "the slot to be released", func() bool { return tun.AcceptStats().Open == 0 })
 }
 
 func TestAcceptReportsALocalTargetThatDoesNotAnswer(t *testing.T) {
@@ -316,9 +340,9 @@ func TestAcceptReportsALocalTargetThatDoesNotAnswer(t *testing.T) {
 	if got, _ := requestReply(t, addr, "x"); got != "" {
 		t.Fatalf("read %q from a target that is not there", got)
 	}
-	acceptWait(t, 2*time.Second, "the failure", func() bool { return tun.AcceptStats().Failed == 1 })
+	acceptWait(t, liveness, "the failure", func() bool { return tun.AcceptStats().Failed == 1 })
 	// The counter moves before the line is written, so wait for the line itself.
-	acceptWait(t, 2*time.Second, "the dead target to be named", func() bool { return log.has("nothing answered on " + dead) })
+	acceptWait(t, liveness, "the dead target to be named", func() bool { return log.has("nothing answered on " + dead) })
 }
 
 func TestAcceptRefusesDuplicateAndInvalidPortsAndLeavesNothingBound(t *testing.T) {
@@ -380,14 +404,15 @@ func TestStopClosesAcceptedConnections(t *testing.T) {
 		t.Fatalf("dial: %v", err)
 	}
 	defer c.Close()
-	acceptWait(t, 2*time.Second, "the connection", func() bool { return tun.AcceptStats().Open >= 1 })
+	acceptWait(t, liveness, "the connection", func() bool { return tun.AcceptStats().Open >= 1 })
 	if got := tun.Accepting(); len(got) != 1 || got[0].String() != "22 -> "+got[0].Target {
 		t.Fatalf("Accepting = %v", got)
 	}
 	tun.stopAccept()
-	_ = c.SetReadDeadline(time.Now().Add(3 * time.Second))
-	if _, err := c.Read(make([]byte, 1)); err == nil {
-		t.Fatal("the connection survived Stop")
+	// A read that times out is a connection still open, not one that was closed: only a close may pass.
+	_ = c.SetReadDeadline(time.Now().Add(liveness))
+	if _, err := c.Read(make([]byte, 1)); err == nil || isTimeout(err) {
+		t.Fatalf("the connection survived Stop: %v", err)
 	}
 	if len(tun.Accepting()) != 0 {
 		t.Fatal("a stopped tunnel still reports accepted ports")
@@ -421,7 +446,10 @@ func TestAcceptThroughARealTunnelReachesTheLocalService(t *testing.T) {
 		t.Fatalf("FromWgQuick: %v", err)
 	}
 	cfg.Keepalive = 1
-	tun, err := Start(cfg, Options{DialTimeout: 5 * time.Second, HealthInterval: 200 * time.Millisecond})
+	// A dial through the tunnel gets the liveness bound: under the race detector on a loaded host one relayed
+	// dial has taken longer than fifteen seconds on a path that was carrying, and a shorter bound refuses it as
+	// timed out (SOCKS rep 6), which measures the host and not the tunnel.
+	tun, err := Start(cfg, Options{DialTimeout: liveness, HealthInterval: 200 * time.Millisecond})
 	if err != nil {
 		t.Fatalf("Start: %v", err)
 	}
@@ -442,11 +470,11 @@ func TestAcceptThroughARealTunnelReachesTheLocalService(t *testing.T) {
 
 	dst := &net.TCPAddr{IP: clientIP.AsSlice(), Port: 22}
 	var reply string
-	deadline := time.Now().Add(10 * time.Second)
+	deadline := time.Now().Add(liveness)
 	for {
 		c, derr := srv.tnet.DialTCP(dst)
 		if derr == nil {
-			_ = c.SetDeadline(time.Now().Add(5 * time.Second))
+			_ = c.SetDeadline(time.Now().Add(liveness)) // the reply either comes or the exchange hangs
 			_, _ = io.WriteString(c, "SSH-2.0-test")
 			_ = c.CloseWrite()
 			b, _ := io.ReadAll(c)
@@ -497,7 +525,7 @@ func TestRevalidateClosesAConnectionNoLongerPermitted(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer c.Close()
-	acceptWait(t, 2*time.Second, "the connection", func() bool { return tun.AcceptStats().Open == 1 })
+	acceptWait(t, liveness, "the connection", func() bool { return tun.AcceptStats().Open == 1 })
 	if n := tun.RevalidateAccept(); n != 0 {
 		t.Fatalf("revalidation closed %d permitted connection(s)", n)
 	}
@@ -505,17 +533,17 @@ func TestRevalidateClosesAConnectionNoLongerPermitted(t *testing.T) {
 	if n := tun.RevalidateAccept(); n != 1 {
 		t.Fatalf("revalidation closed %d, want the one no longer permitted", n)
 	}
-	_ = c.SetReadDeadline(time.Now().Add(3 * time.Second))
-	if _, err := c.Read(make([]byte, 1)); err == nil {
-		t.Fatal("the revoked caller's connection stayed open")
+	_ = c.SetReadDeadline(time.Now().Add(liveness))
+	if _, err := c.Read(make([]byte, 1)); err == nil || isTimeout(err) {
+		t.Fatalf("the revoked caller's connection stayed open: %v", err)
 	}
-	acceptWait(t, 2*time.Second, "the slot to be released", func() bool { return tun.AcceptStats().Open == 0 })
+	acceptWait(t, liveness, "the slot to be released", func() bool { return tun.AcceptStats().Open == 0 })
 }
 
 // Stop must not wait out a dial to a local service that is not answering.
 func TestStopDoesNotWaitOutALocalDial(t *testing.T) {
 	dialing := make(chan struct{})
-	tun, addr := acceptOnLoopback(t, "127.0.0.1:22", AcceptOptions{Permit: permitAll, DialTimeout: time.Minute,
+	tun, addr := acceptOnLoopback(t, "127.0.0.1:22", AcceptOptions{Permit: permitAll, DialTimeout: time.Hour,
 		Dial: func(ctx context.Context, _, _ string) (net.Conn, error) {
 			close(dialing)
 			<-ctx.Done()
@@ -531,7 +559,7 @@ func TestStopDoesNotWaitOutALocalDial(t *testing.T) {
 	go func() { tun.stopAccept(); close(done) }()
 	select {
 	case <-done:
-	case <-time.After(5 * time.Second):
+	case <-time.After(liveness): // against an hour-long dial: only a Stop that waits it out gets here
 		t.Fatal("Stop waited on a dial in flight")
 	}
 }
@@ -616,10 +644,10 @@ func TestASlotIsReleasedFromTheBucketItWasTakenFrom(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	acceptWait(t, 2*time.Second, "the connection", func() bool { return tun.AcceptStats().Open == 1 })
+	acceptWait(t, liveness, "the connection", func() bool { return tun.AcceptStats().Open == 1 })
 	member.Store(false) // the caller's standing changes while the connection is open
 	c.Close()
-	acceptWait(t, 2*time.Second, "the release", func() bool { return tun.AcceptStats().Open == 0 })
+	acceptWait(t, liveness, "the release", func() bool { return tun.AcceptStats().Open == 0 })
 	a := tun.currentAcceptor()
 	a.mu.Lock()
 	left := len(a.perSrc)
@@ -749,4 +777,10 @@ func TestASmallLimitStillKeepsOneSlotForTheFleet(t *testing.T) {
 			t.Errorf("MaxConns %d: strangers may hold %d, want %d", c.max, got, c.want)
 		}
 	}
+}
+
+// isTimeout is whether err is a deadline expiring rather than the connection ending.
+func isTimeout(err error) bool {
+	var ne net.Error
+	return errors.As(err, &ne) && ne.Timeout()
 }

@@ -9,7 +9,6 @@ import (
 	"net/netip"
 	"strings"
 	"testing"
-	"time"
 )
 
 // A resolver that refuses a name can say WHY (RFC 8914), and until this suite existed the client
@@ -26,7 +25,7 @@ import (
 
 func edeQuery(t *testing.T, s *dnsStack, server netip.Addr) (string, bool) {
 	t.Helper()
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), liveness)
 	defer cancel()
 	n := &nameService{}
 	res := n.probeRecursion(ctx, s, server)
@@ -75,7 +74,7 @@ func TestTheVerdictStopsBlamingWhisperWhenTheResolverSaysOtherwise(t *testing.T)
 		rcodes: map[string]uint8{key(recursionProbeName, dnsTypeA): 3},
 		edes:   map[string]ede{key(recursionProbeName, dnsTypeA): {code: 17, text: "tenant dns policy"}},
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), liveness)
 	defer cancel()
 	n := &nameService{}
 	_, verdict := n.pickResolver(ctx, s, named)
@@ -94,7 +93,7 @@ func TestWithoutAnEdeTheVerdictStillNamesTheWhisperSideFault(t *testing.T) {
 	// pass the test above and lose a true diagnosis, so it is pinned here.
 	named := netip.MustParseAddr("2a04:2a01:0:53::1")
 	s := &dnsStack{rcodes: map[string]uint8{key(recursionProbeName, dnsTypeA): 2}} // SERVFAIL, no EDE
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), liveness)
 	defer cancel()
 	n := &nameService{}
 	_, verdict := n.pickResolver(ctx, s, named)

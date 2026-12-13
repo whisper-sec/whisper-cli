@@ -324,7 +324,7 @@ func settleNameService(
 
 // firstNameService is one walk of the ladder plus RFC 7050 discovery, under one bring-up budget.
 func firstNameService(ctx context.Context, stack tunnelStack, resolver netip.Addr, declared netip.Prefix) *nameService {
-	probeCtx, cancel := context.WithTimeout(ctx, nameServiceProbeTimeout)
+	probeCtx, cancel := context.WithTimeout(ctx, deadlinesFor(stack).bringUp)
 	defer cancel()
 	return walkNameService(probeCtx, stack, resolver, declared)
 }
@@ -593,7 +593,7 @@ func (n *nameService) unconfirmedPrefix(ctx context.Context, stack tunnelStack, 
 	if tryDiscovery && !n.onHost && n.resolver.IsValid() {
 		// Its own short deadline, not what is left of the bring-up budget: the ladder may have spent
 		// that, and a measurement skipped for time would silently become a guess.
-		qctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), perResolverProbe)
+		qctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), deadlinesFor(stack).perResolver)
 		_, answers, err := dnsQuery(qctx, stack, n.resolver, wellKnownIPv4OnlyName, dnsTypeAAAA)
 		cancel()
 		if err == nil {
@@ -648,7 +648,7 @@ func (n *nameService) probeRecursion(ctx context.Context, stack tunnelStack, r n
 	if !r.IsValid() {
 		return probeResult{}
 	}
-	pctx, cancel := context.WithTimeout(ctx, perResolverProbe)
+	pctx, cancel := context.WithTimeout(ctx, deadlinesFor(stack).perResolver)
 	defer cancel()
 	rcode, answers, raw, replied, err := dnsQueryRaw(pctx, stack, r, recursionProbeName, dnsTypeA)
 	if err == nil && rcode == 0 && len(answers) > 0 {
@@ -749,7 +749,7 @@ func (n *nameService) resolve(ctx context.Context, stack tunnelStack, host strin
 		}
 		// Bounded per query: a resolver that black-holes must not spend the whole dial budget, or
 		// the dial after the lookup runs on a dead context.
-		qctx, cancel := context.WithTimeout(ctx, perQueryTimeout)
+		qctx, cancel := context.WithTimeout(ctx, deadlinesFor(stack).perQuery)
 		rcode, answers, err := dnsQuery(qctx, stack, n.resolver, dnsName(host), qtype)
 		cancel()
 		switch {
@@ -789,6 +789,27 @@ func (n *nameService) resolve(ctx context.Context, stack tunnelStack, host strin
 
 // perQueryTimeout bounds one in-tunnel lookup on the dial path.
 const perQueryTimeout = 3 * time.Second
+
+// nameDeadlines are the name service's three bounds: the whole bring-up probe, one resolver's answer to it,
+// and one lookup on the dial path.
+type nameDeadlines struct {
+	bringUp, perResolver, perQuery time.Duration
+}
+
+// deadlineStack is a tunnelStack that names its own deadlines. The tunnel's netstack does not, so a tunnel
+// always runs on the bounds above; an in-memory resolver on a loaded host, whose replies are not a network's,
+// can give itself the room those bounds were never sized for.
+type deadlineStack interface {
+	nameDeadlines() nameDeadlines
+}
+
+// deadlinesFor is stack's own deadlines when it names them, and the bounds above when it does not.
+func deadlinesFor(stack tunnelStack) nameDeadlines {
+	if d, ok := stack.(deadlineStack); ok {
+		return d.nameDeadlines()
+	}
+	return nameDeadlines{bringUp: nameServiceProbeTimeout, perResolver: perResolverProbe, perQuery: perQueryTimeout}
+}
 
 // errNoSuchAddress is "the name has no address of that family", which is an ANSWER and not a
 // fault. It is a sentinel so the dual-stack check below can tell it from a resolver that

@@ -169,7 +169,10 @@ func TestTunnel_EndToEndEgress(t *testing.T) {
 	}
 	cfg.Keepalive = 1 // fast keepalive so the handshake kicks off promptly in the test
 
-	tun, err := Start(cfg, Options{DialTimeout: 5 * time.Second, HealthInterval: 200 * time.Millisecond})
+	// A dial through the tunnel gets the liveness bound: under the race detector on a loaded host one relayed
+	// dial has taken longer than fifteen seconds on a path that was carrying, and a shorter bound refuses it as
+	// timed out (SOCKS rep 6), which measures the host and not the tunnel.
+	tun, err := Start(cfg, Options{DialTimeout: liveness, HealthInterval: 200 * time.Millisecond})
 	if err != nil {
 		t.Fatalf("Start tunnel: %v", err)
 	}
@@ -373,7 +376,12 @@ func socks5Dial(proxyAddr, target string) (net.Conn, error) {
 	resp := make([]byte, 2)
 	if _, err := io.ReadFull(c, resp); err != nil || resp[1] != 0x00 {
 		c.Close()
-		return nil, fmt.Errorf("socks5 method negotiation failed")
+		// Say which: a proxy that closed or timed out unanswered, or one that answered with a refusal
+		// (0xff, no acceptable method). They are different faults.
+		if err != nil {
+			return nil, fmt.Errorf("socks5 method negotiation failed: no answer: %w", err)
+		}
+		return nil, fmt.Errorf("socks5 method negotiation failed: the proxy answered %#x %#x", resp[0], resp[1])
 	}
 	host, port, err := net.SplitHostPort(target)
 	if err != nil {
