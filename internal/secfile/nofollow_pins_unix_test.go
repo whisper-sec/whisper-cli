@@ -404,27 +404,201 @@ func TestRootWaitsForAPinHeldByAnotherProcess(t *testing.T) {
 	if err := unix.Flock(fd, unix.LOCK_EX|unix.LOCK_NB); err != nil {
 		t.Fatal(err)
 	}
+	// The other process restores as restore does, one step per pause the reader takes, so every
+	// state the reader can meet is met, whatever the scheduler does: the name missing, then the
+	// file back under its name while the pin still names it too, then the pin gone.
 	pauses := 0
 	saved := pinSleep
-	pinSleep = func(d time.Duration) { pauses++; time.Sleep(d) }
-	t.Cleanup(func() { pinSleep = saved })
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		defer unix.Close(fd)
-		time.Sleep(20 * time.Millisecond)
-		// What restore does: the file back under its name, then the pin directory gone.
-		_ = os.Link(filepath.Join(pin, pinEntry), leaf)
-		_ = os.Remove(filepath.Join(pin, pinEntry))
-		_ = os.Remove(pin)
-	}()
+	pinSleep = func(d time.Duration) {
+		switch pauses++; pauses {
+		case 1:
+			_ = os.Link(filepath.Join(pin, pinEntry), leaf)
+		case 2:
+			_ = os.Remove(filepath.Join(pin, pinEntry))
+			_ = os.Remove(pin)
+			_ = unix.Close(fd)
+		}
+		time.Sleep(d)
+	}
+	t.Cleanup(func() {
+		pinSleep = saved
+		if pauses < 2 {
+			_ = unix.Close(fd)
+		}
+	})
 	b, err := readFileNoFollow(leaf)
-	<-done
 	if err != nil || string(b) != "held\n" {
 		t.Fatalf("the reader should get the file once the pin is released: %q %v", b, err)
 	}
-	if pauses == 0 {
-		t.Fatal("the reader did not pause while the pin was held")
+	if pauses != 2 {
+		t.Fatalf("the reader should pause once while the name is missing and once while the pin still names the file, paused %d times", pauses)
+	}
+}
+
+// Waiting out a restore's second name (above) is only for the live pin's own name: a file that
+// also has a name anyone else gave it is refused at once, live pin or not, without a pause.
+func TestRootRefusesAForeignNameBesideALivePin(t *testing.T) {
+	ActAsRootForTest(t)
+	dir := t.TempDir()
+	leaf := filepath.Join(dir, "config")
+	pin := strand(t, dir, "config", "held\n")
+	if err := os.Link(filepath.Join(pin, pinEntry), leaf); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Link(leaf, filepath.Join(dir, "other")); err != nil {
+		t.Fatal(err)
+	}
+	fd, err := unix.Open(pin, unix.O_RDONLY|unix.O_DIRECTORY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = unix.Close(fd) })
+	if err := unix.Flock(fd, unix.LOCK_EX|unix.LOCK_NB); err != nil {
+		t.Fatal(err)
+	}
+	pauses := 0
+	saved := pinSleep
+	pinSleep = func(d time.Duration) { pauses++ }
+	t.Cleanup(func() { pinSleep = saved })
+	if _, err := readFileNoFollow(leaf); !errors.Is(err, ErrHardlinkRefused) || pauses != 0 {
+		t.Fatalf("a foreign name must be refused without waiting: %v after %d pauses", err, pauses)
+	}
+}
+
+// lockPin holds the lock on pin directory p for the rest of the test, as a live holder would.
+func lockPin(t *testing.T, p string) {
+	t.Helper()
+	fd, err := unix.Open(p, unix.O_RDONLY|unix.O_DIRECTORY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = unix.Close(fd) })
+	if err := unix.Flock(fd, unix.LOCK_EX|unix.LOCK_NB); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// A second name counts as a pin's only when it is a pin-shaped directory whose lock another
+// holder has and whose entry is this very file. Anything short of that is a foreign name, refused
+// at once: no pause, and well inside the time a wait for a live pin would take.
+func TestRootRefusesAPinThatDoesNotHoldTheFile(t *testing.T) {
+	for _, c := range []struct {
+		name  string
+		build func(t *testing.T, dir, leaf string)
+	}{
+		{"unlocked pin naming the file", func(t *testing.T, dir, leaf string) {
+			pin := strand(t, dir, "config", "held\n")
+			if err := os.Link(filepath.Join(pin, pinEntry), leaf); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{"locked pin naming another file", func(t *testing.T, dir, leaf string) {
+			pin := strand(t, dir, "config", "elsewhere\n")
+			lockPin(t, pin)
+			if err := os.WriteFile(leaf, []byte("held\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Link(leaf, filepath.Join(dir, "other")); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{"locked directory not spelled as a pin", func(t *testing.T, dir, leaf string) {
+			holder := filepath.Join(dir, ".config.whisper-pin-holder")
+			if err := os.Mkdir(holder, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Chmod(holder, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(leaf, []byte("held\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Link(leaf, filepath.Join(holder, pinEntry)); err != nil {
+				t.Fatal(err)
+			}
+			lockPin(t, holder)
+		}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			ActAsRootForTest(t)
+			dir := t.TempDir()
+			leaf := filepath.Join(dir, "config")
+			c.build(t, dir, leaf)
+			pauses := 0
+			saved := pinSleep
+			pinSleep = func(d time.Duration) { pauses++; time.Sleep(d) }
+			t.Cleanup(func() { pinSleep = saved })
+			start := time.Now()
+			_, err := readFileNoFollow(leaf)
+			took := time.Since(start)
+			if !errors.Is(err, ErrHardlinkRefused) || pauses != 0 || took >= 200*time.Millisecond {
+				t.Fatalf("must be refused at once (wait bound %v): %v after %d pauses in %v", maxPinWait, err, pauses, took)
+			}
+		})
+	}
+}
+
+// The second name can appear only once the reader has pinned the file: the check after the pin
+// then counts every live pin of the name except the reader's own, which holds the file by design.
+// Another process's pin is waited out and the file read; counted as well, the reader's own pin
+// would turn that wait into a refusal.
+func TestRootSkipsItsOwnPinWhenAnotherPinNamesTheFile(t *testing.T) {
+	ActAsRootForTest(t)
+	othersAccount(t)
+	dir := t.TempDir()
+	leaf := filepath.Join(dir, "config")
+	if err := os.WriteFile(leaf, []byte("theirs\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	other := filepath.Join(dir, ".config.whisper-pin-0123456789ab")
+	otherFD := -1
+	t.Cleanup(func() {
+		if otherFD >= 0 {
+			_ = unix.Close(otherFD)
+		}
+	})
+	// Just before the reader's rename into its pin, another process pins the same file.
+	LeafSwapForTest(t, func() {
+		if otherFD >= 0 || os.Mkdir(other, 0o700) != nil {
+			return
+		}
+		_ = os.Chmod(other, 0o700)
+		if err := os.Link(leaf, filepath.Join(other, pinEntry)); err != nil {
+			t.Error(err)
+			return
+		}
+		fd, err := unix.Open(other, unix.O_RDONLY|unix.O_DIRECTORY, 0)
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		otherFD = fd
+		if err := unix.Flock(fd, unix.LOCK_EX|unix.LOCK_NB); err != nil {
+			t.Error(err)
+		}
+	}, nil)
+	pauses := 0
+	saved := pinSleep
+	pinSleep = func(d time.Duration) {
+		// The other process finishes: its pin goes, and with it the file's second name.
+		if pauses++; pauses == 1 {
+			_ = os.Remove(filepath.Join(other, pinEntry))
+			_ = os.Remove(other)
+			_ = unix.Close(otherFD)
+		}
+		time.Sleep(d)
+	}
+	t.Cleanup(func() { pinSleep = saved })
+	b, err := readFileNoFollow(leaf)
+	if otherFD < 0 {
+		t.Fatal("the other pin was never made")
+	}
+	if err != nil || string(b) != "theirs\n" || pauses != 1 {
+		t.Fatalf("the other pin should be waited out once and the file read: %q %v after %d pauses", b, err, pauses)
+	}
+	var st unix.Stat_t
+	if err := unix.Lstat(leaf, &st); err != nil || st.Nlink != 1 {
+		t.Fatalf("the file should be back under its one name: %v nlink=%d", err, st.Nlink)
 	}
 }
 

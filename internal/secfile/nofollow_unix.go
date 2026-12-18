@@ -977,6 +977,70 @@ func sweepPin(l *leaf, pname string) (live bool) {
 	return false
 }
 
+// pinNamesOnly judges a regular file st found with more than one name, as the object named by
+// name in dirfd. Restore leaves exactly that for the instant between linking the file back under
+// its name and unlinking it from the pin directory: a second name, but one inside a directory only
+// this account can change, held under flock by the process restoring it. pinNamesBusy says every
+// name beyond one is the entry of a live pin of l's own name other than skip (the caller's own
+// pin); pinNamesChanged says the link count moved while the pins were counted, so the count
+// proves nothing and the caller looks again; pinNamesForeign is anything else, and the refusal
+// stands. A busy or changed answer only makes the caller wait or walk again and judge the name
+// from the start, so this never admits a file; it stops a concurrent reader refusing one for a
+// name that is about to go.
+func pinNamesOnly(l *leaf, st *unix.Stat_t, skip string, dirfd int, name string) pinNames {
+	if !isReg(st) || st.Nlink < 2 {
+		return pinNamesForeign
+	}
+	names, err := readNames(l)
+	if err != nil {
+		return pinNamesForeign
+	}
+	pinned := uint64(0)
+	for _, n := range names {
+		if n != skip && ownPinName(n, l.name, "pin") && livePinHolds(l, n, st) {
+			pinned++
+		}
+	}
+	// Read the count again after the pins: a restore that finished meanwhile took its name away
+	// with it, and the first count is stale.
+	var now unix.Stat_t
+	if unix.Fstatat(dirfd, name, &now, unix.AT_SYMLINK_NOFOLLOW) != nil || !sameFile(&now, st) || now.Nlink != st.Nlink {
+		return pinNamesChanged
+	}
+	if uint64(st.Nlink)-pinned == 1 {
+		return pinNamesBusy
+	}
+	return pinNamesForeign
+}
+
+// pinNames is what pinNamesOnly found.
+type pinNames int
+
+const (
+	pinNamesForeign pinNames = iota // a name nobody can account for: refuse
+	pinNamesBusy                    // every extra name is a live pin's: wait, then look again
+	pinNamesChanged                 // the count moved while it was judged: look again
+)
+
+// livePinHolds reports whether pname is a pin directory of ours (a real directory this account
+// owns, mode 0700) whose lock another holder has, with its entry naming the inode st.
+func livePinHolds(l *leaf, pname string, st *unix.Stat_t) bool {
+	pfd, err := unix.Openat(l.dir.fd, pname, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return false
+	}
+	defer unix.Close(pfd)
+	var pst, fst unix.Stat_t
+	if unix.Fstat(pfd, &pst) != nil || !isDir(&pst) || pst.Uid != uint32(os.Geteuid()) || pst.Mode&0o7777 != 0o700 {
+		return false
+	}
+	if unix.Fstatat(pfd, pinEntry, &fst, unix.AT_SYMLINK_NOFOLLOW) != nil || !sameFile(&fst, st) {
+		return false
+	}
+	// A lock this call wins proves the pin is not live; closing pfd releases it.
+	return errors.Is(unix.Flock(pfd, unix.LOCK_EX|unix.LOCK_NB), unix.EWOULDBLOCK)
+}
+
 // mustDup returns a duplicate of fd, or -1 (which os.NewFile turns into nil).
 func mustDup(fd int) int {
 	n, err := unix.Dup(fd)
@@ -1000,7 +1064,15 @@ func openPinned(l *leaf, lst *unix.Stat_t) (*pinned, int, error) {
 		p.restore()
 		return nil, -1, raced(l.real)
 	case isReg(&p.st) && p.st.Nlink != 1:
+		names := pinNamesOnly(l, &p.st, p.pname, p.pfd, pinEntry)
 		p.restore()
+		switch names {
+		case pinNamesBusy:
+			// Pinned in the instant another process's restore had linked it back (openFileOnce).
+			return nil, -1, &os.PathError{Op: "open", Path: l.real, Err: errPinBusy}
+		case pinNamesChanged:
+			return nil, -1, raced(l.real)
+		}
 		return nil, -1, hardlinkRefusal(l.real, &p.st)
 	}
 	fd, err := unix.Openat(p.pfd, pinEntry, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
@@ -1271,6 +1343,17 @@ func openFileOnce(path string, flag int, perm os.FileMode) (*os.File, *leaf, boo
 		// Judged before the open too, so a planted fifo is refused for what it is rather than
 		// by the open's ENXIO; the descriptor is judged again below, after the open.
 		if err := mayReceive(l.dir, l.real, lst, read); err != nil {
+			if errors.Is(err, ErrHardlinkRefused) {
+				// The second name may be another whisper process's pin, in the instant its restore
+				// has linked the file back and not yet unlinked the pinned name: wait, then judge
+				// the name afresh. A name anyone else gave it is refused.
+				switch pinNamesOnly(l, lst, "", l.dir.fd, l.name) {
+				case pinNamesBusy:
+					err = &os.PathError{Op: "open", Path: l.real, Err: errPinBusy}
+				case pinNamesChanged:
+					err = raced(l.real)
+				}
+			}
 			l.close()
 			return nil, nil, false, err
 		}
