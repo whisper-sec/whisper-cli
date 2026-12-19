@@ -68,6 +68,9 @@ type serviceIdentityContext struct {
 	// rewrite, so the fix says so. Read from the service manager's registration (systemd,
 	// launchd, the Service Control Manager), never from a file only the service can read.
 	ConnectionService bool
+	// Sensor is true when the installed service named in Service is the host sensor, whose
+	// profile keeps only its agent's own key. Set by the platform probe.
+	Sensor bool
 }
 
 // split reports whether the service reads from somewhere this process does not

@@ -53,7 +53,7 @@ func systemProfileDir(t *testing.T) string {
 func sensorHost(dir string, elevated bool) serviceIdentityContext {
 	// CanRead follows Elevated, as the platform half sets it: the SYSTEM profile grants
 	// LocalSystem and Administrators only.
-	return serviceIdentityContext{Installed: true, Service: "whisper-sensor", Account: "LocalSystem",
+	return serviceIdentityContext{Installed: true, Service: "whisper-sensor", Sensor: true, Account: "LocalSystem",
 		Dir: dir, Elevated: elevated, CanRead: elevated}
 }
 
@@ -83,8 +83,8 @@ func TestEnrollAsAnAdministratorBindsWhereTheSensorServiceReads(t *testing.T) {
 		t.Fatalf("the administrator's own profile %s must get no marker: the sensor never reads it", adminHome)
 	}
 	b, err := os.ReadFile(filepath.Join(sys, "key"))
-	if err != nil || strings.TrimSpace(string(b)) != "whisper_live_test" {
-		t.Fatalf("the key the bind used must be the service's key too, or it has a marker and nothing to report with (err %v)", err)
+	if err != nil || strings.TrimSpace(string(b)) != "whisper_live_oncekey" {
+		t.Fatalf("the service must hold the minted agent's own key, never the account key the bind used (err %v, got %q)", err, b)
 	}
 	if got := client.ReadAgentFile(filepath.Join(sys, "agent")); got != res.agent {
 		t.Fatalf("the service's saved agent must be the bound one %q, got %q", res.agent, got)
@@ -213,10 +213,9 @@ func TestEnrollRefusesWhenTheServicesAccountIsUnknown(t *testing.T) {
 	}
 }
 
-// The service already holds a key, and it is not the one this shell would bind with. A
-// marker bound under one account and a key from another is a sensor that reports nowhere,
-// so it refuses before calling anything.
-func TestEnrollRefusesWhenTheServiceHoldsADifferentKey(t *testing.T) {
+// The service holds some other key that is not recorded as an agent key. It is never
+// kept beside the new binding: the bind replaces it with the minted agent's own key.
+func TestEnrollReplacesAKeyTheServiceHoldsWithTheAgentsOwn(t *testing.T) {
 	testenv.HermeticHome(t)
 	sys := systemProfileDir(t)
 	if err := client.SaveServiceKey(filepath.Join(sys, "key"), "whisper_live_other"); err != nil {
@@ -224,22 +223,23 @@ func TestEnrollRefusesWhenTheServiceHoldsADifferentKey(t *testing.T) {
 	}
 	withServiceContext(t, sensorHost(sys, true))
 	withHostname(t, "WIN-FRONTDESK-01")
-	seen := enrollRecording(t, nil)
+	enrollRecording(t, nil)
 
-	_, err := runEnroll("", false)
-	if err == nil || !strings.Contains(err.Error(), "different API key") || !strings.Contains(err.Error(), filepath.Join(sys, "key")) {
-		t.Fatalf("want a refusal naming the service's key file, got %v", err)
+	res, err := runEnroll("", false)
+	if err != nil {
+		t.Fatal(err)
 	}
-	if len(*seen) != 0 || exists(filepath.Join(sys, "bound")) {
-		t.Fatal("a refusal must call nothing and write nothing")
+	if b, _ := os.ReadFile(filepath.Join(sys, "key")); strings.TrimSpace(string(b)) != "whisper_live_oncekey" {
+		t.Fatalf("the service must now hold the agent key, got %q", b)
 	}
-	if b, _ := os.ReadFile(filepath.Join(sys, "key")); string(b) != "whisper_live_other" {
-		t.Fatal("the service's own key must be left alone")
+	if !res.hostKey.stored || heldAgentKey(filepath.Join(sys, "key")) != res.agent {
+		t.Fatalf("the agent key must be recorded as agent %q's own, got %+v", res.agent, res)
 	}
 }
 
-// The service already holds THIS key: bind, and leave the key file as it is.
-func TestEnrollWithTheServicesOwnKeyBindsAndLeavesItAlone(t *testing.T) {
+// The service already holds THIS (account) key: bind, and the account key is replaced by the
+// agent's own.
+func TestEnrollWithTheServicesOwnKeyBindsAndReplacesIt(t *testing.T) {
 	testenv.HermeticHome(t)
 	sys := systemProfileDir(t)
 	if err := client.SaveServiceKey(filepath.Join(sys, "key"), "whisper_live_test"); err != nil {
@@ -253,6 +253,9 @@ func TestEnrollWithTheServicesOwnKeyBindsAndLeavesItAlone(t *testing.T) {
 	}
 	if _, ok := client.ReadBoundFile(filepath.Join(sys, "bound")); !ok {
 		t.Fatal("the marker must land in the service's profile")
+	}
+	if b, _ := os.ReadFile(filepath.Join(sys, "key")); strings.TrimSpace(string(b)) != "whisper_live_oncekey" {
+		t.Fatalf("the account key must be replaced by the agent key, got %q", b)
 	}
 }
 

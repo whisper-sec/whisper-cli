@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/netip"
 	"os"
+	"path/filepath"
 	"runtime"
 	"strings"
 
@@ -55,6 +56,12 @@ type enrollResult struct {
 	// pinRefused: elevated, the saved agent file exists but the guarded read refused it, so it
 	// was left alone. The reason is printed rather than the pin silently not following.
 	pinRefused string
+	// agentKey is the key op:register minted for the agent, shown once; never in the marker.
+	agentKey string
+	// hostKey is what settling the host sensor's key file did.
+	hostKey hostKeyOutcome
+	// agentKeyKept is where the minted agent key was kept, beside the marker.
+	agentKeyKept string
 }
 
 func newEnrollCmd() *cobra.Command {
@@ -136,6 +143,7 @@ func newEnrollCmd() *cobra.Command {
 				fmt.Fprintf(os.Stderr, "whisper: bound %s - %s\n",
 					res.addr, firstNonBlank(res.name, res.agent, "no reverse name yet"))
 			}
+			writeHostKeyNote(os.Stderr, res.agent, res.hostKey)
 			writeServiceBindNote(os.Stderr, res)
 			if r, ok := readConnectRefusal(); ok && r.Kind == refusalIdentityGone {
 				// The refusal was about the identity this verb just replaced; it is no
@@ -227,10 +235,34 @@ func runEnroll(name string, force bool) (enrollResult, error) {
 	// not call the control plane at all: an installer re-run on a flaky network still has to
 	// succeed, and a host that is bound IS bound whether or not we can reach the server.
 	if !force && hadPrev {
-		return enrollResult{
+		res := enrollResult{
 			mode: "existing", addr: prev.Addr.String(), name: prev.Name,
 			agent: prev.Agent, already: true, target: target,
-		}, nil
+		}
+		// A host enrolled before this release holds the account key; the re-run that every
+		// installer makes is where it goes, and where the host gets its agent's own key: a host
+		// sensor that has none kept asks op:rekey, once, with the account key it is about to drop
+		// (or this user's). The only call on this path, made only then; a host that holds its
+		// agent key stays local, and a failed call still answers "bound", keyless.
+		if kp := hostKeyPath(target); kp != "" {
+			dir := filepath.Dir(markerPath)
+			rekeyed, failed := false, ""
+			if wantsReissue(target.ctx, kp, dir, prev.Agent) {
+				if cs := enrollRekeyClients(target, kp); len(cs) > 0 {
+					var key string
+					if key, failed = reissueAgentKeyFrom(cs, prev.Addr.String(), prev.Agent); key != "" {
+						if kerr := saveAgentKey(dir, prev.Agent, key); kerr != nil {
+							failed = "could not keep it: " + kerr.Error()
+						} else {
+							res.agentKeyKept, rekeyed = agentKeyFilePath(dir), true
+						}
+					}
+				}
+			}
+			res.hostKey, _ = settleHostKey(target.ctx, kp, prev.Agent)
+			res.hostKey.rekeyed, res.hostKey.rekeyFailed = rekeyed && res.hostKey.stored, failed
+		}
+		return res, nil
 	}
 
 	// The names the ladder looks for, the first of which a mint registers under. An explicit
@@ -264,23 +296,9 @@ func runEnroll(name string, force bool) (enrollResult, error) {
 		keyFrom = from
 		target.service, target.key, target.agent = true, client.DefaultKeyFile(), client.DefaultAgentFile()
 	}
-	// In the service's profile the key is half the identity. A key there that is not the one
-	// this run binds with would leave a marker made under one account and a key from another,
-	// a sensor that reports nowhere, so that refuses before anything is called.
-	carryKey := false
-	if target.service {
-		have, ok := readKeyFile(target.key)
-		switch {
-		case !ok:
-			// A monitor token is read-only and is not an API key; it is never handed on.
-			carryKey = !c.Credential().Bearer
-		case have != c.Credential().Value || c.Credential().Bearer:
-			return enrollResult{}, &usageError{msg: fmt.Sprintf("the %s service already holds a different "+
-				"API key (%s), so binding with this one would leave it reporting under another account; "+
-				"nothing was written. To hand the service this key, remove that file and run '%s' again",
-				target.ctx.Service, target.key, enrollRetryLine(name, force))}
-		}
-	}
+	// The bind key is the account's and is never written to the host. What the sensor's
+	// profile gets is decided after the bind: the agent's own minted key, or nothing.
+	_ = keyFrom
 
 	// One listing, read once, before any rung acts, and every rung reads that one. A listing
 	// that did not answer (no reply, a timeout, an error status, a body that does not parse, a
@@ -333,16 +351,37 @@ func runEnroll(name string, force bool) (enrollResult, error) {
 			"(got %q); nothing was written", name, res.addr)
 	}
 	res.target = target
-	if target.service {
-		// The key first: a marker with no key beside it is the half identity this exists to end.
-		if carryKey {
-			if kerr := client.SaveServiceKey(target.key, c.Credential().Value); kerr != nil {
-				return enrollResult{}, fmt.Errorf("bound %s but could not give the %s service its API key at %s: %w",
-					res.addr, target.ctx.Service, target.key, kerr)
-			}
-			res.keyCarried = true
-			res.keyFrom = keyFrom
+	// An agent this host re-uses comes with no key; when the host sensor has none of it kept,
+	// ask for its own with the account key this run binds with. A failure leaves the host
+	// keyless, with one line.
+	rekeyFailed := ""
+	if res.reused && res.agentKey == "" && wantsReissue(target.ctx, hostKeyPath(target),
+		filepath.Dir(markerPath), res.agent) {
+		res.agentKey, rekeyFailed = reissueAgentKey(c, res.addr, res.agent)
+	}
+	rekeyed := res.reused && res.agentKey != ""
+	// The minted agent key is kept first, beside the marker, before anything that could
+	// fail and lose it (it is shown once). A failure names the agent, whose key can be reissued.
+	if res.agentKey != "" {
+		dir := filepath.Dir(markerPath)
+		if kerr := saveAgentKey(dir, res.agent, res.agentKey); kerr != nil {
+			return enrollResult{}, fmt.Errorf("bound %s as agent %s but could not keep its agent key in %s: %w"+
+				" (nothing else was written; re-run 'whisper enroll' to bind it again)",
+				res.addr, firstNonBlank(res.agent, "(unnamed)"), dir, kerr)
 		}
+		res.agentKeyKept = agentKeyFilePath(dir)
+	}
+	res.agentKey = "" // kept on disk; never carried further in memory than it must be
+	if kp := hostKeyPath(target); kp != "" {
+		hk, kerr := settleHostKey(target.ctx, kp, res.agent)
+		if kerr != nil {
+			return enrollResult{}, fmt.Errorf("bound %s as agent %s but could not give the host sensor its agent"+
+				" key at %s: %w", res.addr, firstNonBlank(res.agent, "(unnamed)"), kp, kerr)
+		}
+		hk.rekeyed, hk.rekeyFailed = rekeyed && hk.stored, rekeyFailed
+		res.hostKey = hk
+	}
+	if target.service {
 		if werr := client.WriteServiceBoundFile(markerPath, res.mode, addr, res.name, res.agent); werr != nil {
 			return enrollResult{}, fmt.Errorf("bound %s but could not record it at %s: %w "+
 				"(the sensor reads this file to know which /128 to ship as)", res.addr, markerPath, werr)
@@ -418,15 +457,9 @@ func writeServiceBindNote(w io.Writer, res enrollResult) {
 	}
 	fmt.Fprintf(w, "whisper: recorded for the %s service, which runs as %s, at %s\n",
 		res.target.ctx.Service, res.target.ctx.Account, res.target.marker)
-	if res.keyCarried && res.keyFrom != "" {
-		fmt.Fprintf(w, "whisper: gave the %s service %s's API key, which this bind used (%s)\n",
-			res.target.ctx.Service, res.keyFrom, res.target.key)
-	} else if res.keyCarried {
-		fmt.Fprintf(w, "whisper: gave the %s service the API key this bind used (%s)\n",
-			res.target.ctx.Service, res.target.key)
-	} else if _, ok := readKeyFile(res.target.key); !ok {
-		fmt.Fprintf(w, "whisper: the %s service has no API key at %s yet; run 'whisper enroll --force'"+
-			" from this shell to give it yours and keep this identity\n", res.target.ctx.Service, res.target.key)
+	if _, ok := readKeyFile(res.target.key); !ok && !res.hostKey.removed && res.hostKey.rekeyFailed == "" {
+		fmt.Fprintf(w, "whisper: the %s service has no API key at %s; it reports keylessly over its own /128"+
+			" (an account key is never given to a host)\n", res.target.ctx.Service, res.target.key)
 	}
 }
 
@@ -524,8 +557,8 @@ func enrollViaRegister(c *client.Client, live []liveAgent, names []string) (enro
 	}
 	cx, cancel := ctx()
 	defer cancel()
-	// An op:register envelope also carries the minted agent's own API key, shown once. We
-	// parse the address/name/agent out and drop the rest: the marker never holds a secret.
+	// An op:register envelope also carries the minted agent's own API key, shown once. The
+	// marker never holds it; the host's key file does, in place of the account key.
 	env, err := c.Agents(cx, "register", map[string]any{"label": name})
 	if err != nil {
 		return enrollResult{}, err
@@ -533,6 +566,10 @@ func enrollViaRegister(c *client.Client, live []liveAgent, names []string) (enro
 	r := enrollFromEnvelope(env, "register", name)
 	if r.addr == "" {
 		return enrollResult{}, fmt.Errorf("op:register returned no address for %q", name)
+	}
+	// The minted agent's own key, which the host keeps instead of the account's.
+	if recs := env.Result.Records(); len(recs) > 0 {
+		r.agentKey = strings.TrimSpace(field(recs[0], "api_key"))
 	}
 	return r, nil
 }
@@ -613,4 +650,18 @@ func enrollHostNames() []string {
 		names = append(names, raw)
 	}
 	return names
+}
+
+// hostKeyPath is the key file the host sensor reads, when this bind writes into its profile:
+// the service's own copy from an administrator's shell or under sudo, or this process's own
+// profile when that is the sensor's. "" when no sensor is installed: a person's own profile,
+// root's on a VPS included, keeps its login key.
+func hostKeyPath(target identityTarget) string {
+	if !target.ctx.Installed || !target.ctx.Sensor {
+		return ""
+	}
+	if target.service {
+		return target.key
+	}
+	return sensorKeyPath(target.ctx)
 }

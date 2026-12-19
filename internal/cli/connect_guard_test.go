@@ -70,6 +70,8 @@ func recordingServer(t *testing.T, agents []agentChoice, seen *[]recordedCall) *
 			_, _ = w.Write([]byte(`{"ok":true,"status":200,"result":{"columns":["label","address","fqdn"],"rows":[["created-name","2a04:2a01:9::abcd","created-name.agents.whisper.online."]]}}`))
 		case "register":
 			_, _ = w.Write([]byte(`{"ok":true,"status":200,"result":{"columns":["agent","address","api_key","fqdn"],"rows":[["ag_1","2a04:2a01:9::beef","whisper_live_oncekey","ag1beef.agents.whisper.online."]]}}`))
+		case "rekey": // a fresh key for the agent the host re-uses
+			_, _ = w.Write([]byte(`{"ok":true,"status":200,"result":{"columns":["agent","address","api_key","status"],"rows":[["ag_1","2a04:2a01:9::beef","whisper_live_rekeyed","rekeyed"]]}}`))
 		case "connect":
 			_, _ = w.Write([]byte(`{"ok":true,"status":200,"result":{"columns":["tier","address","http_proxy","socks5_endpoint","connection_string"],"rows":[["socks5","2a04:2a01:9::abcd","https://w:et_testbearer@egress.whisper.online:443","egress.whisper.online:443","socks5h://w:et_testbearer@egress.whisper.online:443"]]}}`))
 		case "host":
