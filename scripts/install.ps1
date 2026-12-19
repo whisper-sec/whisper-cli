@@ -798,6 +798,9 @@ public static extern System.IntPtr SendMessageTimeout(System.IntPtr hWnd, uint M
     # service needs an elevated session; when the shell is not elevated we say the
     # one command that finishes the job instead of failing the whole install.
     if ($env:WHISPER_SENSOR -and $env:WHISPER_SENSOR -notin @('0', 'no', 'false', 'off')) {
+        # Bind this host first, as install.sh does: enroll keeps the agent's own key, and the
+        # sensor install below gives the service that key and removes the account key.
+        try { $null = & $dest enroll 2>&1 } catch { }
         $sensorOk = $false
         try {
             $null = & $dest service install --now --sensor 2>&1
