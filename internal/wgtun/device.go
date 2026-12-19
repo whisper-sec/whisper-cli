@@ -183,7 +183,12 @@ func Start(cfg Config, opts Options) (_ *Tunnel, err error) {
 	}
 
 	// 6. The health monitor: poll the handshake, reconnect a dead tunnel with backoff, and
-	// promote or demote the direct peers on the same observation.
+	// promote or demote the direct peers on the same observation. Its record is written by a
+	// goroutine of its own (publishSoon), started first so the monitor's first pass can wake it.
+	if t.pathStateDir() != "" {
+		t.pubKick = make(chan struct{}, 1)
+		go t.publisher()
+	}
 	go t.monitor()
 
 	// 7. The direct-path work: the direct-peer map, refreshed from the control plane. Absent a PeerSource

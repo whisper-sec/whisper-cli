@@ -16,6 +16,7 @@ import (
 	"encoding/json"
 	"math/big"
 	"net"
+	"slices"
 	"strconv"
 	"testing"
 	"time"
@@ -72,32 +73,48 @@ type testKey struct {
 // the commit before and the commit after. It looks exactly like a flake and is not one.
 // Measured: 1 of 200,000 freshly generated ECDSAP256SHA256 keys computes tag 0.
 //
-// Real DNSSEC key generators do the same thing, and for the same reason (they also avoid
-// tag collisions within a zone, which a test hierarchy this small cannot hit).
+// Real DNSSEC key generators do the same thing, and for the same reason. They also avoid
+// tag collisions within a zone, and so does this: a key whose tag is in avoid is redrawn.
+// That is not academic. Two independent keys share a tag about 1 run in 65,536, and the
+// KeyTrap tests count exactly how many keys share the ZSK's tag; a child KSK that landed
+// on it turned "4 keys share the tag" into 5 and tripped the per-tag cap instead.
 // TestGenKeyNeverReturnsAnUnsignableZeroTag pins why this loop is here.
-func genKey(t *testing.T, zone string, flags uint16) testKey {
+func genKey(t *testing.T, zone string, flags uint16, avoid ...uint16) testKey {
 	t.Helper()
-	// Bounded: the chance of N consecutive zeros is 65536^-N, so 8 is already absurd. A
-	// bound rather than `for {}` because a hang in a fixture is the worst way to learn that
-	// key generation has started returning something constant.
+	return pickKey(t, zone, avoid, func() testKey { return drawKey(t, zone, flags) })
+}
+
+// pickKey returns the first key draw yields whose tag is neither zero nor in avoid.
+// Bounded: the chance of N consecutive misses is (4/65536)^N at most, so 8 is already
+// absurd. A bound rather than `for {}` because a hang in a fixture is the worst way to
+// learn that key generation has started returning something constant.
+func pickKey(t *testing.T, zone string, avoid []uint16, draw func() testKey) testKey {
+	t.Helper()
 	for attempt := 0; attempt < 8; attempt++ {
-		k := &dns.DNSKEY{
-			Hdr:       dns.RR_Header{Name: dns.Fqdn(zone), Rrtype: dns.TypeDNSKEY, Class: dns.ClassINET, Ttl: 3600},
-			Flags:     flags,
-			Protocol:  3,
-			Algorithm: dns.ECDSAP256SHA256,
-		}
-		priv, err := k.Generate(256)
-		if err != nil {
-			t.Fatalf("generate DNSKEY for %s: %v", zone, err)
-		}
-		if k.KeyTag() != 0 {
-			return testKey{dnskey: k, signer: priv.(crypto.Signer)}
+		k := draw()
+		if tag := k.dnskey.KeyTag(); tag != 0 && !slices.Contains(avoid, tag) {
+			return k
 		}
 	}
-	t.Fatalf("8 consecutive DNSKEYs for %s computed a key tag of 0, which is not chance "+
-		"(65536^-8) - key generation is returning something constant", zone)
+	t.Fatalf("8 consecutive DNSKEYs for %s computed a key tag of 0 or one of %v, which is not "+
+		"chance - key generation is returning something constant", zone, avoid)
 	return testKey{}
+}
+
+// drawKey generates one ECDSAP256SHA256 key for zone, whatever its tag.
+func drawKey(t *testing.T, zone string, flags uint16) testKey {
+	t.Helper()
+	k := &dns.DNSKEY{
+		Hdr:       dns.RR_Header{Name: dns.Fqdn(zone), Rrtype: dns.TypeDNSKEY, Class: dns.ClassINET, Ttl: 3600},
+		Flags:     flags,
+		Protocol:  3,
+		Algorithm: dns.ECDSAP256SHA256,
+	}
+	priv, err := k.Generate(256)
+	if err != nil {
+		t.Fatalf("generate DNSKEY for %s: %v", zone, err)
+	}
+	return testKey{dnskey: k, signer: priv.(crypto.Signer)}
 }
 
 // signRRSet returns an RRSIG over rrset made by key, signed for the given signer zone.
@@ -145,10 +162,13 @@ func buildHierarchy(t *testing.T, child, leafOwner string, tlsaHex string) *hier
 	t.Helper()
 	now := time.Now()
 	h := &hierarchy{res: newMapResolver(), now: now, child: dns.Fqdn(child)}
+	// The four tags are pairwise distinct, so a test that counts the keys sharing one tag
+	// counts only the keys it published on purpose.
 	h.rootKSK = genKey(t, ".", 257)
-	h.rootZSK = genKey(t, ".", 256)
-	h.childKSK = genKey(t, child, 257)
-	h.childZSK = genKey(t, child, 256)
+	h.rootZSK = genKey(t, ".", 256, h.rootKSK.dnskey.KeyTag())
+	h.childKSK = genKey(t, child, 257, h.rootKSK.dnskey.KeyTag(), h.rootZSK.dnskey.KeyTag())
+	h.childZSK = genKey(t, child, 256,
+		h.rootKSK.dnskey.KeyTag(), h.rootZSK.dnskey.KeyTag(), h.childKSK.dnskey.KeyTag())
 
 	// Root DNSKEY RRset, self-signed by the root KSK.
 	rootKeys := []dns.RR{h.rootKSK.dnskey, h.rootZSK.dnskey}
@@ -317,5 +337,42 @@ func TestGenKeyNeverReturnsAnUnsignableZeroTag(t *testing.T) {
 	if err := mk(0).Sign(key.signer, rrset); err == nil {
 		t.Fatal("signing with a zero key tag succeeded; if that is now allowed the loop in " +
 			"genKey is dead weight and should go, but it was not allowed when it was written")
+	}
+}
+
+// TestBuildHierarchyKeyTagsArePairwiseDistinct pins the fixture guarantee the KeyTrap tests
+// lean on: no generated key shares a tag with another, so the only collisions in a test are
+// the twins it adds itself.
+func TestBuildHierarchyKeyTagsArePairwiseDistinct(t *testing.T) {
+	h := buildHierarchy(t, "example.", "_443._tcp.example.", "aa")
+	tags := []uint16{h.rootKSK.dnskey.KeyTag(), h.rootZSK.dnskey.KeyTag(),
+		h.childKSK.dnskey.KeyTag(), h.childZSK.dnskey.KeyTag()}
+	seen := map[uint16]bool{}
+	for _, tag := range tags {
+		if seen[tag] {
+			t.Fatalf("buildHierarchy produced a repeated key tag: %v", tags)
+		}
+		seen[tag] = true
+	}
+}
+
+// TestPickKeyRedrawsATagItWasToldToAvoid is the deterministic half. A real collision is a
+// 1-in-65,536 event no run can be relied on to meet, so the draw is scripted: the first key
+// carries the forbidden tag and pickKey must pass it over for the second.
+func TestPickKeyRedrawsATagItWasToldToAvoid(t *testing.T) {
+	taken := drawKey(t, "example.", 257)
+	other := pickKey(t, "example.", []uint16{taken.dnskey.KeyTag()},
+		func() testKey { return drawKey(t, "example.", 256) })
+	script := []testKey{taken, other}
+	draws := 0
+	got := pickKey(t, "example.", []uint16{taken.dnskey.KeyTag()}, func() testKey {
+		k := script[draws]
+		draws++
+		return k
+	})
+	if got.dnskey != other.dnskey || draws != 2 {
+		t.Fatalf("pickKey returned tag %d after %d draw(s); want tag %d on the second draw, "+
+			"because tag %d was to be avoided", got.dnskey.KeyTag(), draws, other.dnskey.KeyTag(),
+			taken.dnskey.KeyTag())
 	}
 }

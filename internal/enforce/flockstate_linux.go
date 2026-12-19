@@ -23,6 +23,16 @@ var fstatLockFile = func(dfd int, name string, st *unix.Stat_t) error {
 	return unix.Fstatat(dfd, name, st, unix.AT_SYMLINK_NOFOLLOW)
 }
 
+// fstatfsLockDir reports the file system of the lock directory dfd. A var so a test can answer as
+// overlayfs does.
+var fstatfsLockDir = func(dfd int, st *unix.Statfs_t) error { return unix.Fstatfs(dfd, st) }
+
+// onOverlay reports whether the directory dfd is on overlayfs. A failed statfs answers no.
+func onOverlay(dfd int) bool {
+	var st unix.Statfs_t
+	return fstatfsLockDir(dfd, &st) == nil && uint32(st.Type) == unix.OVERLAYFS_SUPER_MAGIC
+}
+
 // devID is a device as the lock table prints it, major and minor.
 type devID struct{ major, minor uint64 }
 
@@ -33,15 +43,16 @@ func devOf(dev uint64) devID { return devID{uint64(unix.Major(dev)), uint64(unix
 // on. That is the file's own st_dev almost everywhere, but on overlayfs whose layers sit on different
 // file systems (without xino) stat reports a regular file under its upper layer's device while the
 // table prints the overlay's, the same device stat reports for the directory. So the directory's device
-// is accepted too, with the file's inode, which the table prints unchanged; on any other file system the
-// two devices are one. ok is false when either cannot be stat'ed.
+// is accepted too, with the file's inode, which the table prints unchanged, but only when the directory
+// is on overlayfs: anywhere else a second device is not the case this fixes, and a holder is
+// accepted on the narrowest evidence. ok is false when either cannot be stat'ed.
 func lockTableKey(dfd int, name string) (devs []devID, ino uint64, ok bool) {
 	var st, dst unix.Stat_t
 	if fstatLockFile(dfd, name, &st) != nil || unix.Fstat(dfd, &dst) != nil {
 		return nil, 0, false
 	}
 	devs = []devID{devOf(uint64(st.Dev))}
-	if d := devOf(uint64(dst.Dev)); d != devs[0] {
+	if d := devOf(uint64(dst.Dev)); d != devs[0] && onOverlay(dfd) {
 		devs = append(devs, d)
 	}
 	return devs, uint64(st.Ino), true

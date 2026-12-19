@@ -35,7 +35,55 @@ func onOverlayFS(t *testing.T) {
 		st.Dev ^= 1 << 8
 		return nil
 	}
-	t.Cleanup(func() { fstatLockFile = old })
+	oldfs := fstatfsLockDir
+	fstatfsLockDir = func(dfd int, st *unix.Statfs_t) error {
+		if err := oldfs(dfd, st); err != nil {
+			return err
+		}
+		st.Type = unix.OVERLAYFS_SUPER_MAGIC
+		return nil
+	}
+	t.Cleanup(func() { fstatLockFile, fstatfsLockDir = old, oldfs })
+}
+
+// splitDeviceNotOverlay makes the lock file stat under another device, as onOverlayFS does, on a
+// directory that is NOT on overlayfs: the case the overlayfs-only match leaves out.
+func splitDeviceNotOverlay(t *testing.T) {
+	t.Helper()
+	onOverlayFS(t)
+	fstatfsLockDir = func(dfd int, st *unix.Statfs_t) error {
+		if err := unix.Fstatfs(dfd, st); err != nil {
+			return err
+		}
+		if uint32(st.Type) == unix.OVERLAYFS_SUPER_MAGIC {
+			st.Type = unix.TMPFS_MAGIC
+		}
+		return nil
+	}
+}
+
+// The same inode under a device that is not the file's is a holder only on overlayfs. On any other
+// file system a second device is not accepted, so a held lock is not confirmed through it.
+func TestSameInodeOtherDeviceIsNoHolderOffOverlayFS(t *testing.T) {
+	useTempLockDir(t)
+	splitDeviceNotOverlay(t)
+	dfd, err := openLockDir(true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unix.Close(dfd)
+	ex, err := LockExclusive(lockAgent)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ex.Release()
+	devs, _, ok := lockTableKey(dfd, lockName(lockAgent))
+	if !ok || len(devs) != 1 {
+		t.Fatalf("off overlayfs: devs=%v ok=%v, want the file's device alone", devs, ok)
+	}
+	if held, known := exclusiveFlockHeld(dfd, lockName(lockAgent)); !known || held {
+		t.Fatalf("off overlayfs, the directory's device matched: held=%v known=%v, want held false", held, known)
+	}
 }
 
 // On overlayfs the lock table lists a held lock under the directory's device, never the one stat gives

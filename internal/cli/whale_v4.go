@@ -50,7 +50,7 @@ type whaleV4View struct {
 	Endpoint     string `json:"endpoint,omitempty"`
 	NAT64Prefix  string `json:"nat64_prefix,omitempty"`
 	// NAT64PrefixSource says WHERE the prefix above came from: the control plane, an RFC 7050
-	// measurement, an operator pin, or a guess. Before that issue this command named the
+	// measurement, an operator pin, or a guess. Earlier versions of this command named the
 	// prefix THIS process would have guessed, which is not necessarily the one the tunnel wraps
 	// into, and there was no way to tell the two apart from the output.
 	NAT64PrefixSource string `json:"nat64_prefix_source,omitempty"`

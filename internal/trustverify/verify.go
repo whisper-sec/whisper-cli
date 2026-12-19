@@ -210,40 +210,9 @@ func resolveAndValidate(ctx context.Context, v *Validator, target string) (netip
 	check := Check{Name: "dnssec", TrustLevel: TrustDNSSECRoot,
 		Anchor: "IANA DNSSEC root -> TLD -> whisper.online -> agents.whisper.online (+ ip6.arpa reverse)"}
 
-	var addr netip.Addr
-	var fqdn string
-
-	if a, err := netip.ParseAddr(target); err == nil {
-		addr = a.Unmap()
-		name, perr := v.proveName(ctx, addr)
-		if perr != nil {
-			return addr, name, nil, fail(check, perr.Error())
-		}
-		fqdn = name
-	} else {
-		// Name given -> AAAA to find the address, then PTR to confirm the name.
-		fqdn = dns.Fqdn(target)
-		aaaaRRs, err := v.ValidateRRSet(ctx, fqdn, dns.TypeAAAA)
-		if err != nil {
-			return addr, fqdn, nil, fail(check, "AAAA: "+err.Error())
-		}
-		addrs := aaaaAddrs(aaaaRRs)
-		if len(addrs) == 0 {
-			return addr, fqdn, nil, fail(check, "AAAA had no address")
-		}
-		addr = addrs[0].Unmap()
-		rev, rerr := dns.ReverseAddr(addr.String())
-		if rerr != nil {
-			return addr, fqdn, nil, fail(check, "cannot form reverse name: "+rerr.Error())
-		}
-		ptrRRs, err := v.ValidateRRSet(ctx, rev, dns.TypePTR)
-		if err != nil {
-			return addr, fqdn, nil, fail(check, "PTR: "+err.Error())
-		}
-		if !strings.EqualFold(trimDot(ptrTarget(ptrRRs)), trimDot(fqdn)) {
-			return addr, fqdn, nil, fail(check,
-				fmt.Sprintf("PTR(%s)=%q does not match %q", addr, trimDot(ptrTarget(ptrRRs)), trimDot(fqdn)))
-		}
+	addr, fqdn, err := v.proveIdentity(ctx, target)
+	if err != nil {
+		return addr, fqdn, nil, fail(check, err.Error())
 	}
 
 	// TLSA pin (_443._tcp.<fqdn>), DNSSEC-validated in the same secure zone.
@@ -261,6 +230,42 @@ func resolveAndValidate(ctx context.Context, v *Validator, target string) (netip
 	check.Detail = fmt.Sprintf("AAAA, PTR and TLSA(3 1 1) all DNSSEC-validated to the IANA root; %s <-> %s consistent",
 		addr, trimDot(fqdn))
 	return addr, fqdn, pins, check
+}
+
+// proveIdentity proves the (address, name) pair of target, an address or a name, by DNSSEC:
+// for an address, its PTR names it and the name's AAAA holds it again; for a name, its AAAA
+// gives the address and that address's PTR names it again. On failure it returns what it had
+// learnt, so a caller can still say which address or name failed.
+func (v *Validator) proveIdentity(ctx context.Context, target string) (netip.Addr, string, error) {
+	var addr netip.Addr
+	if a, err := netip.ParseAddr(target); err == nil {
+		addr = a.Unmap()
+		name, err := v.proveName(ctx, addr)
+		return addr, name, err
+	}
+	// Name given -> AAAA to find the address, then PTR to confirm the name.
+	fqdn := dns.Fqdn(target)
+	aaaaRRs, err := v.ValidateRRSet(ctx, fqdn, dns.TypeAAAA)
+	if err != nil {
+		return addr, fqdn, fmt.Errorf("AAAA: %v", err)
+	}
+	addrs := aaaaAddrs(aaaaRRs)
+	if len(addrs) == 0 {
+		return addr, fqdn, fmt.Errorf("AAAA had no address")
+	}
+	addr = addrs[0].Unmap()
+	rev, rerr := dns.ReverseAddr(addr.String())
+	if rerr != nil {
+		return addr, fqdn, fmt.Errorf("cannot form reverse name: %v", rerr)
+	}
+	ptrRRs, err := v.ValidateRRSet(ctx, rev, dns.TypePTR)
+	if err != nil {
+		return addr, fqdn, fmt.Errorf("PTR: %v", err)
+	}
+	if !strings.EqualFold(trimDot(ptrTarget(ptrRRs)), trimDot(fqdn)) {
+		return addr, fqdn, fmt.Errorf("PTR(%s)=%q does not match %q", addr, trimDot(ptrTarget(ptrRRs)), trimDot(fqdn))
+	}
+	return addr, fqdn, nil
 }
 
 // ProveName returns the identity FQDN of an address, proven by DNSSEC: the validated PTR of

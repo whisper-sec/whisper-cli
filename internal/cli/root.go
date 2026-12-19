@@ -13,6 +13,7 @@ package cli
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -142,7 +143,7 @@ func NewRootCommand() *cobra.Command {
 	pf.StringVar(&g.verifyURL, "verify-url", "", "override the verify-identity endpoint (default "+client.DefaultVerifyURL+")")
 	pf.StringVar(&g.echoURL, "echo-url", "", "override the egress source-IP echo endpoint (default "+client.DefaultEchoURL+")")
 	pf.StringVar(&g.consoleURL, "console-url", "", "override the console endpoint for device login (default "+client.DefaultConsoleURL+")")
-	pf.StringVar(&g.keyFile, "key-file", "", "override the key file (default ~/.config/whisper/key)")
+	pf.StringVar(&g.keyFile, "key-file", "", "override the key file (default ~/.config/whisper/key); set "+client.NoKeyFileEnv+"=1 to never read a key file or the keychain")
 	pf.DurationVar(&g.timeout, "timeout", 30*time.Second, "per-call timeout")
 	pf.BoolVar(&g.noColor, "no-color", false, "disable colour (NO_COLOR env also honoured)")
 	pf.StringVar(&g.themeName, "theme", "", "TUI theme: whisper (default) | nord | gruvbox")
@@ -170,6 +171,7 @@ func NewRootCommand() *cobra.Command {
 		newQueryCmd(),
 		newGraphCmd(),
 		newPolicyCmd(),
+		newFirewallCmd(),
 		newResolverCmd(),
 		newDomainCmd(),
 		newTokenCmd(),
@@ -184,6 +186,7 @@ func NewRootCommand() *cobra.Command {
 		newLedgerCmd(),
 		newIdentityCmd(),
 		newLoginCmd(),
+		newLogoutCmd(),
 		newConfigCmd(),
 		newWhaleCmd(),
 		newAlertsCmd(),
@@ -338,23 +341,30 @@ func resolveClient(needKey, promptOK bool) (*client.Client, error) {
 // has no key yet, using the invoking user's.
 func resolveClientFrom(needKey, promptOK bool, keyFile string) (*client.Client, error) {
 	opts := client.KeyLadderOptions{
-		FlagKey:    g.key,
-		FlagBearer: g.bearer,
-		KeyFile:    keyFile,
-		AllowEnv:   true,
-		AllowFile:  true,
+		FlagKey:       g.key,
+		FlagBearer:    g.bearer,
+		KeyFile:       keyFile,
+		AllowEnv:      true,
+		AllowFile:     true,
+		AllowKeychain: true,
 	}
 	if keyLadderPromptAllowed(promptOK, isInteractive()) {
 		opts.Prompt = promptForKey
 	}
 	cred, err := client.ResolveCredential(opts)
-	if err != nil {
+	var kcErr *client.KeychainError
+	switch {
+	case err == nil:
+	case !needKey && errors.As(err, &kcErr):
+		// A keyless command does not need the key, so a keychain it cannot read (locked over
+		// SSH, say) is a note, never a failure: the keyless half always answers.
+		fmt.Fprintf(os.Stderr, "whisper: %v; carrying on without a key\n", err)
+		cred = client.Credential{Source: client.SourceNone}
+	default:
 		return nil, err
 	}
 	if needKey && cred.IsZero() {
-		return nil, &client.ProblemError{Status: 401, Title: "no key",
-			Detail: "no API key - run 'whisper login', set WHISPER_API_KEY, or pass --key " +
-				"(get one at " + apiKeysURL() + ")"}
+		return nil, noKeyProblem()
 	}
 	return client.New(client.Config{
 		ControlURL: g.controlURL,
@@ -365,6 +375,18 @@ func resolveClientFrom(needKey, promptOK bool, keyFile string) (*client.Client, 
 		Cred:       cred,
 		Timeout:    g.timeout,
 	}), nil
+}
+
+// noKeyProblem is the error a command that needs a key returns when the ladder found none.
+// With WHISPER_NO_KEY_FILE set it says so in one line rather than suggesting a login whose
+// key file would not be read.
+func noKeyProblem() *client.ProblemError {
+	if client.KeyFileDisabled() {
+		return &client.ProblemError{Status: 401, Title: "no key", Detail: client.NoKeyFileDetail}
+	}
+	return &client.ProblemError{Status: 401, Title: "no key",
+		Detail: "no API key - run 'whisper login', set WHISPER_API_KEY, or pass --key " +
+			"(get one at " + apiKeysURL() + ")"}
 }
 
 // keyLadderPromptAllowed decides whether the last rung of the key ladder - asking the

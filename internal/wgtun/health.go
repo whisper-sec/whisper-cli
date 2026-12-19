@@ -48,12 +48,20 @@ func (t *Tunnel) monitor() {
 	// the sockets and clears each peer's cached source address, then let the backoff continue.
 	const rebindAfter = rebindAfterAttempts
 	sinceRebind := 0
+	var sleep suspendWatch // the host's suspends, which the monotonic clock does not count
 
 	for {
 		select {
 		case <-t.stop:
 			return
 		case <-tick.C:
+			woke := time.Now()
+			if slept := sleep.slept(woke.Round(0), woke); slept > 0 {
+				t.ageDirectEvidence(slept)
+				if !nextReconnect.IsZero() {
+					nextReconnect = nextReconnect.Add(-slept) // the backoff ran in wall time too
+				}
+			}
 			now, read, ok := t.observeAndPass(time.Now, t.readPeers)
 			last := read.handshakes[t.cfg.ServerPublicKeyHex]
 			// Healthy: a handshake within deadAfter. Reset the backoff and move on.
@@ -101,6 +109,66 @@ func (t *Tunnel) monitor() {
 			}
 		}
 	}
+}
+
+// suspendMin is the least gap between the wall clock and the monotonic clock, across one monitor tick, that is read
+// as the host having slept. Go's monotonic clock is CLOCK_MONOTONIC on Linux, which stops while the system
+// is suspended (golang/go), so every interval wgtun measures across a sleep is short by the whole sleep, while
+// the far end, which kept running, measured it in full. A descheduled or stalled process moves both clocks alike and
+// reads as no gap. An NTP step of the wall clock forward by more than this reads as a sleep: the cost is a direct
+// path re-proved early (traffic falls back to the box meanwhile, nothing is lost), where a sleep left unread costs a
+// path routed into a far end that has let go. chrony and ntpd slew offsets this small rather than step them.
+const suspendMin = 5 * time.Second
+
+// suspendWatch finds the host's suspends from two clocks read together each tick: the wall clock, which a suspend
+// moves on, and the monotonic clock, which it does not. The zero value is ready.
+type suspendWatch struct {
+	wall, mono time.Time
+}
+
+// slept is how long the host slept since the previous call, or 0. wall is the wall reading (no monotonic part) and
+// mono the same instant with its monotonic reading: production passes n.Round(0) and n for one time.Now n. The
+// first call only takes the readings.
+func (w *suspendWatch) slept(wall, mono time.Time) time.Duration {
+	if w.mono.IsZero() {
+		w.wall, w.mono = wall, mono
+		return 0
+	}
+	gap := wall.Sub(w.wall) - mono.Sub(w.mono)
+	w.wall, w.mono = wall, mono
+	if gap < suspendMin {
+		return 0
+	}
+	return gap
+}
+
+// ageDirectEvidence makes every direct peer's evidence older by the length of the sleep the host has just ended: the last
+// sign of the far end (lastSeen), the last handshake seen (provenAt), the last kick (armedAt) and this end's last
+// send (txAt). The far end measured the sleep in full, so a path it let go of during the sleep is withdrawn on the
+// next pass instead of up to one dead window later, a proof that aged out must be renewed before the path routes
+// again, and a kick that came due during the sleep goes out at once. demotedAt is left alone, so a peer withdrawn
+// before the sleep still needs a handshake from after it to promote. The punch train's own schedule (its holds and
+// timed windows) still runs on the monotonic clock: after a sleep it is late, which errs on the side of silence.
+func (t *Tunnel) ageDirectEvidence(slept time.Duration) {
+	if slept <= 0 {
+		return
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	for _, d := range t.direct {
+		d.lastSeen = olderBy(d.lastSeen, slept)
+		d.provenAt = olderBy(d.provenAt, slept)
+		d.armedAt = olderBy(d.armedAt, slept)
+		d.txAt = olderBy(d.txAt, slept)
+	}
+}
+
+// olderBy is ts moved back by d, and the zero time (never) left as it is.
+func olderBy(ts time.Time, d time.Duration) time.Time {
+	if ts.IsZero() {
+		return ts
+	}
+	return ts.Add(-d)
 }
 
 // observe is one monitor observation: the clock, the device, and the clock again, so the read is known to have

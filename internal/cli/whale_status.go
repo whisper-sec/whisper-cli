@@ -143,7 +143,7 @@ func buildWhaleStatus(cx context.Context, agentFile string, wantPeers, probe boo
 	}
 
 	cred, _ := client.ResolveCredential(client.KeyLadderOptions{
-		FlagKey: g.key, FlagBearer: g.bearer, KeyFile: g.keyFile, AllowEnv: true, AllowFile: true,
+		FlagKey: g.key, FlagBearer: g.bearer, KeyFile: g.keyFile, AllowEnv: true, AllowFile: true, AllowKeychain: true,
 	})
 	host, _ := os.Hostname()
 	view.Self = whaleSelf{

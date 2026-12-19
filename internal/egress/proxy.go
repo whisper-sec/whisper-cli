@@ -48,6 +48,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/whisper-sec/whisper-cli/internal/peerid"
@@ -112,6 +113,29 @@ type Proxy struct {
 	// credential accepted. gate is the per-proxy admission bookkeeping.
 	access atomic.Pointer[Access]
 	gate   gate
+
+	// breaks counts streams whose upstream leg failed after they were established.
+	breaks atomic.Uint64
+}
+
+// MidStreamBreaks is how many established streams the upstream broke (a reset, a node that
+// went away) rather than closed. Such a stream cannot be re-dialled without corrupting it; its
+// client sees the close, and its next stream goes to a surviving node.
+func (p *Proxy) MidStreamBreaks() uint64 { return p.breaks.Load() }
+
+// Redials is how many streams a surviving egress node carried after the first node tried for
+// them failed. Zero for a dialer that has only one way out.
+func (p *Proxy) Redials() uint64 {
+	if r, ok := p.dialer.(interface{ Redials() uint64 }); ok {
+		return r.Redials()
+	}
+	return 0
+}
+
+func (p *Proxy) countBreak(broke bool) {
+	if broke {
+		p.breaks.Add(1)
+	}
 }
 
 // Endpoint is the load-bearing connection string: socks5h://127.0.0.1:<port>.
@@ -179,6 +203,16 @@ type upstream struct {
 	auth    string      // the full Proxy-Authorization header value (Basic w:<bearer>)
 	tlsConf *tls.Config // SNI/roots for the TLS leg to the egress
 	dialTO  time.Duration
+
+	// alternates are the other egress endpoints the connect answer named (survivor.go).
+	alternates []string
+	// pinnedName is the TLS name a caller's own TLS config pins; "" presents each host's name.
+	pinnedName string
+	// lookup resolves an egress host to its node addresses; nil is the system resolver.
+	lookup func(ctx context.Context, host string) ([]string, error)
+	// connectTO bounds the TCP connect to one candidate; 0 is connectAttempt.
+	connectTO time.Duration
+	health    nodeHealth
 }
 
 // Options tunes a local proxy. The zero value is sensible (TLS verify on, 30s dials).
@@ -197,6 +231,10 @@ type Options struct {
 	// DETERMINISTIC per-project port here so the same project always reuses the same
 	// 127.0.0.1:<port> across runs (and Claude Code's settings env can point at it).
 	Port int
+	// Alternates are further egress endpoints (host:port) beside the primary, from the connect
+	// answer. Every address of the primary and of each alternate is a candidate for
+	// every stream (survivor.go). Empty is the primary's addresses alone.
+	Alternates []string
 }
 
 // StartLocalProxy starts the in-process forward proxy on 127.0.0.1:<free port> and
@@ -233,6 +271,10 @@ func StartLocalProxy(ctx context.Context, upstreamHostPort, bearer string, opts 
 		serverName = h
 	}
 	tlsConf := opts.TLSConfig
+	pinned := ""
+	if tlsConf != nil {
+		pinned = tlsConf.ServerName
+	}
 	if tlsConf == nil {
 		tlsConf = &tls.Config{ServerName: serverName, MinVersion: tls.VersionTLS12}
 	}
@@ -246,11 +288,19 @@ func StartLocalProxy(ctx context.Context, upstreamHostPort, bearer string, opts 
 	}
 
 	_ = ctx // accepted for API symmetry + setup, but deliberately NOT the lifetime signal
+	var alts []string
+	for _, a := range ParseUpstreams(opts.Alternates) {
+		if a != host {
+			alts = append(alts, a)
+		}
+	}
 	return startWithDialer(&upstream{
-		host:    host,
-		auth:    "Basic " + base64.StdEncoding.EncodeToString([]byte("w:"+tok)),
-		tlsConf: tlsConf,
-		dialTO:  dialTO,
+		host:       host,
+		auth:       "Basic " + base64.StdEncoding.EncodeToString([]byte("w:"+tok)),
+		tlsConf:    tlsConf,
+		dialTO:     dialTO,
+		alternates: alts,
+		pinnedName: pinned,
 	}, nil, opts.Port)
 }
 
@@ -523,6 +573,11 @@ func (p *Proxy) handleSocks5(ctx context.Context, conn net.Conn, br *bufio.Reade
 	ad.admit()
 
 	up, err := p.dialer.Dial(ctx, target)
+	if err == nil && up == nil {
+		// A dialer that reports success with no connection has nothing to splice; refuse
+		// the stream with a general failure rather than dereference it.
+		err = errors.New("cannot reach the Whisper egress")
+	}
 	if err != nil {
 		// The REP byte below cannot carry WHY, so keep the reason where a caller can read it.
 		p.noteDialFailure(err)
@@ -539,7 +594,7 @@ func (p *Proxy) handleSocks5(ctx context.Context, conn net.Conn, br *bufio.Reade
 	if _, err := conn.Write([]byte{0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0}); err != nil {
 		return
 	}
-	splice(ctx, conn, br, up)
+	p.countBreak(splice(ctx, conn, br, up))
 }
 
 // readSocks5Target reads DST.ADDR + DST.PORT for the given ATYP and returns
@@ -660,6 +715,10 @@ func (p *Proxy) handleHTTP(ctx context.Context, conn net.Conn, br *bufio.Reader,
 	}
 	ad.admit()
 	up, err := p.dialer.Dial(ctx, target)
+	if err == nil && up == nil {
+		// The same guard as the SOCKS path: no connection means a 502, never a dereference.
+		err = errors.New("cannot reach the Whisper egress")
+	}
 	if err != nil {
 		// The 502 below is bodiless (a proxy must not put a page in a CONNECT reply), so the
 		// reason goes into the record instead of being lost with it.
@@ -673,7 +732,7 @@ func (p *Proxy) handleHTTP(ctx context.Context, conn net.Conn, br *bufio.Reader,
 	if _, err := io.WriteString(conn, "HTTP/1.1 200 Connection Established\r\n\r\n"); err != nil {
 		return
 	}
-	splice(ctx, conn, br, up)
+	p.countBreak(splice(ctx, conn, br, up))
 }
 
 // --- the upstream HTTPS-CONNECT tunnel ---------------------------------------------
@@ -682,13 +741,72 @@ func (p *Proxy) handleHTTP(ctx context.Context, conn net.Conn, br *bufio.Reader,
 // the et_ bearer in Proxy-Authorization. On a 2xx the returned conn is the live byte
 // pipe to <target> (sourced from the agent's /128). The bearer is read from u.auth
 // (in-memory only) and is NEVER logged or returned in any error.
+//
+// Every egress node is a candidate (survivor.go): a node that cannot be reached, or hangs up
+// before it answers, passes the stream on to the next one; the egress's own verdict is final.
 func (u *upstream) Dial(ctx context.Context, target string) (net.Conn, error) {
-	d := &net.Dialer{Timeout: u.dialTO}
-	raw, err := d.DialContext(ctx, "tcp", u.host)
-	if err != nil {
-		return nil, fmt.Errorf("cannot reach the Whisper egress")
+	var lastErr, certErr error
+	for i, c := range u.health.order(u.candidates(ctx)) {
+		if ctx.Err() != nil {
+			break
+		}
+		conn, err := u.dialOne(ctx, c, target)
+		if err == nil {
+			u.health.good(c.addr)
+			if i > 0 {
+				u.health.redials.Add(1)
+			}
+			return conn, nil
+		}
+		if ctx.Err() != nil {
+			// The stream was stopped mid-dial. That says nothing about the node, so it is
+			// not put in the cooldown, and no other node is asked.
+			lastErr = err
+			break
+		}
+		if !isRetryable(err) {
+			return nil, err
+		}
+		u.health.failed(c.addr)
+		if isCertificateFailure(err) && certErr == nil {
+			certErr = err
+		}
+		lastErr = err
 	}
-	tlsConn := tls.Client(raw, u.tlsConf)
+	if certErr != nil {
+		// Every node failed and one of them on its certificate: that is the reason worth
+		// reading, ahead of a later node that was merely unreachable.
+		lastErr = certErr
+	}
+	if lastErr == nil {
+		// No candidate was tried: none to try, or the stream was stopped before the first.
+		return nil, errors.New("cannot reach the Whisper egress")
+	}
+	// Drop the retryable marker so a caller sees the plain reason, but never trade an error
+	// for nil: a (nil, nil) here is a nil conn the caller would dereference.
+	var r retryableError
+	if errors.As(lastErr, &r) && r.err != nil {
+		return nil, r.err
+	}
+	return nil, lastErr
+}
+
+// dialOne is one CONNECT through one egress node. A failure that is the node's, not the
+// egress's verdict, comes back marked retryable.
+func (u *upstream) dialOne(ctx context.Context, c candidate, target string) (net.Conn, error) {
+	cto := u.connectTO
+	if cto <= 0 {
+		cto = connectAttempt
+	}
+	if u.dialTO > 0 && u.dialTO < cto {
+		cto = u.dialTO
+	}
+	d := &net.Dialer{Timeout: cto}
+	raw, err := d.DialContext(ctx, "tcp", c.addr)
+	if err != nil {
+		return nil, retryable(fmt.Errorf("cannot reach the Whisper egress"))
+	}
+	tlsConn := tls.Client(raw, u.tlsFor(c))
 	hsCtx := ctx
 	if u.dialTO > 0 {
 		var cancel context.CancelFunc
@@ -697,7 +815,15 @@ func (u *upstream) Dial(ctx context.Context, target string) (net.Conn, error) {
 	}
 	if err := tlsConn.HandshakeContext(hsCtx); err != nil {
 		raw.Close()
-		return nil, fmt.Errorf("TLS handshake to the Whisper egress failed")
+		var verr *tls.CertificateVerificationError
+		if errors.As(err, &verr) {
+			// One node with a bad certificate (a failed renewal) must not fail every stream
+			// while another node is good. The bearer has not been sent, so trying the next
+			// node is safe; Dial reports this reason only if no node carries the stream.
+			return nil, retryable(certificateError{errors.New(
+				"TLS handshake to the Whisper egress failed: its certificate did not verify")})
+		}
+		return nil, retryable(fmt.Errorf("TLS handshake to the Whisper egress failed"))
 	}
 
 	// The CONNECT request - target sent as a NAME so the egress resolves it remotely.
@@ -712,7 +838,7 @@ func (u *upstream) Dial(ctx context.Context, target string) (net.Conn, error) {
 	}
 	if _, err := io.WriteString(tlsConn, req); err != nil {
 		tlsConn.Close()
-		return nil, fmt.Errorf("egress CONNECT write failed")
+		return nil, retryable(fmt.Errorf("egress CONNECT write failed"))
 	}
 
 	br := bufio.NewReader(tlsConn)
@@ -722,7 +848,14 @@ func (u *upstream) Dial(ctx context.Context, target string) (net.Conn, error) {
 	resp, err := http.ReadResponse(br, &http.Request{Method: http.MethodConnect})
 	if err != nil {
 		tlsConn.Close()
-		return nil, connectReplyError(err, target, u.dialTO)
+		rerr := connectReplyError(err, target, u.dialTO)
+		if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) || isConnReset(err) {
+			// A hang-up or a reset before any answer is a node going away, not a verdict on
+			// the target. A timeout is not in this set: the egress held the CONNECT while its
+			// own dial to the target ran, so it is the egress's answer about the target.
+			return nil, retryable(rerr)
+		}
+		return nil, rerr
 	}
 	_ = resp.Body.Close()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
@@ -734,6 +867,10 @@ func (u *upstream) Dial(ctx context.Context, target string) (net.Conn, error) {
 			return nil, errors.New("the Whisper egress rejected this session's token - " +
 				"run `whisper connect` again to mint a fresh session")
 		}
+		if resp.StatusCode == http.StatusServiceUnavailable {
+			// A node that is draining or not ready: another node can take the stream.
+			return nil, retryable(fmt.Errorf("the Whisper egress refused the connection"))
+		}
 		return nil, fmt.Errorf("the Whisper egress refused the connection")
 	}
 	// Clear deadlines; from here it is an unbounded byte pipe.
@@ -744,6 +881,17 @@ func (u *upstream) Dial(ctx context.Context, target string) (net.Conn, error) {
 		return &prefixedConn{Conn: tlsConn, pre: append([]byte(nil), pre...)}, nil
 	}
 	return tlsConn, nil
+}
+
+// isConnReset is a read the node's side broke: a TCP reset, or any other read error from the
+// socket that is not a timeout. Windows reports a reset as its own errno, which the OpError
+// shape covers on every platform.
+func isConnReset(err error) bool {
+	if errors.Is(err, syscall.ECONNRESET) {
+		return true
+	}
+	var op *net.OpError
+	return errors.As(err, &op) && op.Op == "read" && !op.Timeout()
 }
 
 // connectReplyError says what actually happened when no usable CONNECT reply arrived. "Unreadable"
@@ -758,6 +906,8 @@ func connectReplyError(err error, target string, timeout time.Duration) error {
 		return fmt.Errorf("the Whisper egress did not answer the CONNECT for %s within %s", target, timeout)
 	case errors.Is(err, io.EOF), errors.Is(err, io.ErrUnexpectedEOF):
 		return errors.New("the Whisper egress closed the connection before answering the CONNECT")
+	case isConnReset(err):
+		return errors.New("the Whisper egress reset the connection before answering the CONNECT")
 	default:
 		return errors.New("egress CONNECT reply unreadable")
 	}
@@ -798,7 +948,10 @@ func stripScheme(s string) string {
 // (the proxy's OWN p.life, cancelled ONLY by Stop()) fires, we force BOTH ends shut so a
 // copy parked reading an idle-but-open peer unblocks at once and wg.Wait() returns. The
 // natural-EOF path no longer slams the tunnel - only Stop() does.
-func splice(ctx context.Context, client net.Conn, clientBuf *bufio.Reader, up net.Conn) {
+func splice(ctx context.Context, client net.Conn, clientBuf *bufio.Reader, upConn net.Conn) (broke bool) {
+	// The upstream leg's own errors tell a stream the node broke from one that ended.
+	up := &breakConn{Conn: upConn}
+	defer func() { broke = ctx.Err() == nil && up.broken() }()
 	done := make(chan struct{}, 2)
 	go func() {
 		_, _ = io.Copy(up, clientBuf) // client → egress (drains buffered bytes first)
@@ -829,9 +982,10 @@ func splice(ctx context.Context, client net.Conn, clientBuf *bufio.Reader, up ne
 				<-done
 				n++
 			}
-			return
+			return false
 		}
 	}
+	return false
 }
 
 // halfClose signals EOF to the peer's read side where the conn supports it, so a

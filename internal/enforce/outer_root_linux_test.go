@@ -588,7 +588,9 @@ func TestAMasqueradedPacketNeverLeavesFromTheAgentsAddress(t *testing.T) {
 }
 
 // The check passes what the agent's address sends over loopback, to itself or to the host's own address: a
-// contained process talking to a service on this host is not a leak.
+// contained process talking to a service on this host is not a leak. The datagram goes out the moment
+// CreateHostDevice returns, which is the point: a device handed over before the kernel had made its address
+// local lost it to the tunnel's routes (CreateHostDevice now waits for that, awaitLocal).
 func TestTheAgentsAddressStillSpeaksOverLoopback(t *testing.T) {
 	needRoot(t)
 	startUplink6(t)

@@ -19,7 +19,7 @@ import (
 // worth asserting is reached through panelShow's seams rather than through the platform
 // constant. A test that could only run on a Mac would be a test that runs nowhere.
 
-// TestPanelShowIsARealSubcommand is the measurement the issue was filed on. Before this
+// TestPanelShowIsARealSubcommand is the measurement behind this fix. Before this
 // landed the binary answered:
 //
 //	$ whisper panel show

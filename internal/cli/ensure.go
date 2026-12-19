@@ -16,6 +16,7 @@ import (
 
 	"github.com/whisper-sec/whisper-cli/internal/client"
 	"github.com/whisper-sec/whisper-cli/internal/privilege"
+	"github.com/whisper-sec/whisper-cli/internal/procalive"
 	"github.com/whisper-sec/whisper-cli/internal/projcfg"
 )
 
@@ -277,7 +278,7 @@ var spawnPIDFileRefused string
 func ensurePIDFileNote(port int, agent string) string {
 	agent = strings.TrimSpace(agent)
 	for _, rec := range readSessionRecords() {
-		if rec.Port != port || rec.PIDFileRefused == "" || !pidAlive(rec.PID) {
+		if rec.Port != port || rec.PIDFileRefused == "" || !pidAlive(rec.PID) || !procalive.SameStart(rec.PID, rec.Started) {
 			continue
 		}
 		if looksLikeV6(agent) && !sameAddr(rec.Addr, agent) {

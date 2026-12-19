@@ -967,6 +967,10 @@ type connectEnvelope struct {
 	upstreamHostPort string // the egress host:port (e.g. egress.whisper.online:443)
 	bearer           string // the et_ token (in-memory only from here on)
 	tlsToProxy       bool   // true ⇒ the egress terminates TLS (the https:// proxy form)
+	// upstreamAlternates are the other egress endpoints named by the list form of the answer;
+	// every address of each is a candidate for every stream. Empty on a server older than the
+	// list.
+	upstreamAlternates []string
 
 	// --- Tier-1 WireGuard fields ---
 	wgServerPubKey string // the server's WireGuard public key, base64
@@ -975,6 +979,10 @@ type connectEnvelope struct {
 	wgQuick        string // the full wg-quick config blob (parsed as a fallback)
 	wgPrivKeyB64   string // server-minted private key, base64 - present ONLY on the zero-key path
 	wgNat64Prefix  string // the NAT64 prefix the BOX translates; "" on a server older than it
+	// wgNodes is every node holding this peer, as the answer gave it: nil from a server
+	// that does not send the field, in which case the tunnel is the single endpoint above. Kept raw
+	// and read by wgtun.ParseNodes, which accepts every shape the nodes field may take.
+	wgNodes any
 }
 
 // isWireGuard reports whether the server selected the Tier-1 WireGuard tier for this result.
@@ -1008,6 +1016,7 @@ func parseConnectEnvelope(res *client.Result) (connectEnvelope, error) {
 		// on every server built before that column, which is exactly the older behaviour and
 		// not a fault - FromWgQuick treats "" as "nobody said".
 		out.wgNat64Prefix = field(rec, "nat64_prefix")
+		out.wgNodes = firstPresent(rec, "endpoints", "nodes", "wg_endpoints")
 		if out.wgServerPubKey == "" && out.wgQuick == "" {
 			return connectEnvelope{}, &client.ProblemError{Status: 502,
 				Detail: "the control plane returned a WireGuard tier without a usable config"}
@@ -1049,6 +1058,7 @@ func parseConnectEnvelope(res *client.Result) (connectEnvelope, error) {
 			Detail: "the control plane returned an egress without a usable endpoint"}
 	}
 	out.upstreamHostPort = host
+	out.upstreamAlternates = egress.ParseUpstreams(firstPresent(rec, "egress_endpoints", "egress_hosts", "upstreams"))
 	out.bearer = bearer
 	out.tlsToProxy = isTLS
 	return out, nil
@@ -1098,7 +1108,8 @@ func bringUpEgress(ctx context.Context, ce connectEnvelope, keys *connectKeys, p
 	if ce.isWireGuard() {
 		return bringUpWireGuard(ce, keys, port)
 	}
-	proxy, err := egress.StartLocalProxy(ctx, ce.upstreamHostPort, ce.bearer, egress.Options{Port: port})
+	proxy, err := egress.StartLocalProxy(ctx, ce.upstreamHostPort, ce.bearer,
+		egress.Options{Port: port, Alternates: ce.upstreamAlternates})
 	if err != nil {
 		return nil, &client.ProblemError{Status: 502,
 			Detail: cleanProxyError(err)}
@@ -1299,12 +1310,25 @@ func wireGuardConfig(ce connectEnvelope, wgKey *wgtun.Keypair) (wgtun.Config, er
 		return wgtun.Config{}, &client.ProblemError{Status: 502,
 			Detail: "the control plane returned an unusable WireGuard config"}
 	}
+	// Every node that holds the peer, so a silent box is left for a survivor with no
+	// op:connect. Absent, it is the one endpoint, as before.
+	cfg.Nodes = wgtun.ParseNodes(ce.wgNodes, cfg.Primary())
 	if cfg.PrivateKeyHex == "" && strings.TrimSpace(ce.wgPrivKeyB64) != "" {
 		if hexKey, perr := wgtun.PrivateKeyBase64ToHex(ce.wgPrivKeyB64); perr == nil {
 			cfg.PrivateKeyHex = hexKey
 		}
 	}
 	return cfg, nil
+}
+
+// firstPresent is the first of keys the record carries with a value, raw.
+func firstPresent(rec map[string]any, keys ...string) any {
+	for _, k := range keys {
+		if v, ok := rec[k]; ok && v != nil {
+			return v
+		}
+	}
+	return nil
 }
 
 // cleanWgError maps a wgtun bring-up error to a plain, non-leaky remediation line.

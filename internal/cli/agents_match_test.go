@@ -18,7 +18,7 @@ import (
 //
 // The cause was field(item, "agent", "id", "label"), which returns the FIRST of
 // those keys that exists. Every row carries "agent", so "label" was unreachable.
-// The row shape below is the one the issue observed: label, agent, address, fqdn
+// The row shape below is the one the service returns: label, agent, address, fqdn
 // all present together, which is precisely the case the old code could not match.
 func listRow() map[string]any {
 	return map[string]any{
@@ -102,7 +102,7 @@ func TestAgentItemMatches_FirstKeyWinsWouldHaveFailed(t *testing.T) {
 // helper: reverting the call site to first-key-wins left every one of them green.
 // This closes that gap by driving the real function against a stub control plane.
 //
-// The row it serves is the PRODUCTION shape the issue observed - label, agent,
+// The row it serves is the PRODUCTION shape the service returns - label, agent,
 // address and fqdn together. That matters: the existing listJSON test builder
 // emits only label and address, and with "agent" absent the old
 // field(item,"agent","id","label") fell through to the label and matched. The

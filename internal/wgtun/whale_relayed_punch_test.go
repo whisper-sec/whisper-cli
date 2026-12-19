@@ -569,47 +569,105 @@ func TestRelayedPunch_TheOrderInTheWindowLandsTheFirstHandshakeOverASlowPath(t *
 // are given windows that do not overlap, so each one's handshake reaches the other's NAT after the
 // mapping its own last send opened has expired. If the filter were not real, this pair would go direct
 // anyway and the test above would prove nothing.
+//
+// Both monitors are idle and the test drives each end's pass, as TheOrderInTheWindow... does: what is under
+// test is the windows and the filter, not how promptly a loaded host runs a monitor. With the monitors
+// on the fast tick, a pass that ran late stepped over an end's whole join range (the far end's is the second
+// half of a half-second window), and a train that never sees a window never punches in it. Measured on a
+// loaded host, b's passes went from 7.17 s to 9.12 s over its window at 7.5 to 8 s in five runs of 36, and
+// under the whole package's load b did that in every window the test watched, which is the "b sent a:
+// nothing" failure the test reported under load. The same lag also let a late silence leave a device
+// retrying into the far end's next window, where the two crossed. Here the order is fixed by events, not by the clock: a punches in its window
+// and b's NAT drops it; a is silenced; a's mapping towards b runs out on its NAT's own clock; only then is b's
+// pass driven, and b punches in its own window, which a's NAT drops. Each NAT has then refused the other's
+// handshake and let nothing from it through, and the pair is still relayed.
 func TestRelayedPunch_TwoNatsMissedWindowsNeverMeet(t *testing.T) {
 	if testing.Short() {
 		t.Skip("skipping the real-handshake NAT punch test in -short")
 	}
-	// A mapping lifetime of half a second, and windows half a period apart: each end's handshakes, and
-	// the device's retries of them, land on the far NAT long after the far end last sent.
-	a := startNatNode(t, "2a04:2a01:4::a", newNatBind(500*time.Millisecond), nil, 7043, fastOpts())
-	b := startNatNode(t, "2a04:2a01:4::b", newNatBind(500*time.Millisecond), nil, 7044, fastOpts())
+	const life = 500 * time.Millisecond
+	idle := fastOpts()
+	idle.HealthInterval = time.Hour // idle monitors: every pass is driven here
+	a := startNatNode(t, "2a04:2a01:4::a", newNatBind(life), nil, 7043, idle)
+	b := startNatNode(t, "2a04:2a01:4::b", newNatBind(life), nil, 7044, idle)
+	pass := func(n *natNode, now time.Time) {
+		read, ok := n.tun.readPeers()
+		if !ok {
+			t.Fatal("could not read a device")
+		}
+		n.tun.directPass(now, read)
+	}
+	// silenced reports whether n's device holds the far end's peer with no keepalive and no allowed-ips, which is
+	// what the silence after a window writes: the device's retries of the window's handshake end with it.
+	silenced := func(n, far *natNode) bool {
+		n.tun.peerWrite.Lock()
+		defer n.tun.peerWrite.Unlock()
+		present, ka, allowed := peerSection(t, n.tun, far.pubHex)
+		return present && ka == "0" && len(allowed) == 0
+	}
+	// expired reports whether the mapping that n's last send towards far opened on n's NAT has run out.
+	expired := func(n, far *natNode) bool {
+		sends := n.nat.sendsTo(far.endpoint(t))
+		return len(sends) > 0 && time.Since(sends[len(sends)-1]) > life
+	}
+	var base time.Time
+	evidence := func() string {
+		return fmt.Sprintf("a sent b:%s; b sent a:%s; a received from b:%s; b received from a:%s; "+
+			"a's NAT dropped by source %v (b is %s); b's NAT dropped by source %v (a is %s); a: %+v; b: %+v",
+			kindsSince(a.nat.sentKindsTo(b.endpoint(t)), base), kindsSince(b.nat.sentKindsTo(a.endpoint(t)), base),
+			kindsSince(a.nat.receivedFrom(b.endpoint(t)), base), kindsSince(b.nat.receivedFrom(a.endpoint(t)), base),
+			a.nat.droppedBySource(), b.endpoint(t), b.nat.droppedBySource(), a.endpoint(t),
+			a.tun.DirectPeers(), b.tun.DirectPeers())
+	}
 
-	base := time.Now()
+	// a's window opens now and b's half a period later. Each driven pass places its end's send at its own point
+	// in its own window: a's is due at once, and b's, on its timer, at its window's instant on the real clock.
+	base = time.Now()
 	period := 14 * time.Second
-	wa := Rendezvous{At: base.Add(500 * time.Millisecond), Until: base.Add(time.Second), Period: period, Slot: 2000}
-	wb := Rendezvous{At: base.Add(7500 * time.Millisecond), Until: base.Add(8 * time.Second), Period: period, Slot: 2000}
+	wa := Rendezvous{At: base, Until: base.Add(500 * time.Millisecond), Period: period, Slot: 2000}
+	wb := Rendezvous{At: base.Add(7 * time.Second), Until: base.Add(7500 * time.Millisecond), Period: period, Slot: 2000}
 	if err := a.tun.SetDirectPeers([]Peer{relayedPeer(t, b, wa)}); err != nil {
 		t.Fatal(err)
 	}
 	if err := b.tun.SetDirectPeers([]Peer{relayedPeer(t, a, wb)}); err != nil {
 		t.Fatal(err)
 	}
-	// Watched for a whole period, and on until each NAT has dropped the other's handshake: an end whose rows
-	// a starved host read after its first window punches in its next one, and the pair must stay relayed
-	// through that too. The liveness bound only stops an end that never punches from hanging the test.
-	deadline := base.Add(period + 2*time.Second)
-	for time.Now().Before(deadline) || b.nat.droppedFrom(a.endpoint(t)) == 0 || a.nat.droppedFrom(b.endpoint(t)) == 0 {
-		if a.tun.PathTo(b.addr) != "relayed" || b.tun.PathTo(a.addr) != "relayed" {
-			t.Fatalf("two NATs with disjoint windows went direct, so the NAT filter is not filtering: %+v", a.tun.DirectPeers())
-		}
-		if time.Since(base) > period+liveness {
-			break
-		}
-		time.Sleep(50 * time.Millisecond)
+
+	// a's turn. b has sent nothing towards a, so b's NAT drops a's handshake.
+	pass(a, wa.At)
+	if !waitFor(liveness, func() bool { return b.nat.droppedFrom(a.endpoint(t)) > 0 }) {
+		t.Fatalf("a never punched in its window, or b's NAT let it through: %s", evidence())
 	}
-	if b.nat.droppedFrom(a.endpoint(t)) == 0 || a.nat.droppedFrom(b.endpoint(t)) == 0 {
-		t.Fatalf("neither NAT dropped the other's handshake (b dropped %d, a dropped %d): the punch was never tried; "+
-			"a sent b:%s; b sent a:%s; a received from b:%s; b received from a:%s; a's NAT dropped by source %v (b is %s); "+
-			"b's NAT dropped by source %v (a is %s); a: %+v; b: %+v",
-			b.nat.droppedFrom(a.endpoint(t)), a.nat.droppedFrom(b.endpoint(t)),
-			kindsSince(a.nat.sentKindsTo(b.endpoint(t)), base), kindsSince(b.nat.sentKindsTo(a.endpoint(t)), base),
-			kindsSince(a.nat.receivedFrom(b.endpoint(t)), base), kindsSince(b.nat.receivedFrom(a.endpoint(t)), base),
-			a.nat.droppedBySource(), b.endpoint(t), b.nat.droppedBySource(), a.endpoint(t),
-			a.tun.DirectPeers(), b.tun.DirectPeers())
+	if got := len(b.nat.sendsTo(a.endpoint(t))); got != 0 {
+		t.Fatalf("b sent %d packets at a before its own window: %s", got, evidence())
+	}
+	// a's window is over: the pass at its silence ends the device's retries.
+	pass(a, wa.At.Add(retransmitCover))
+	if !silenced(a, b) {
+		t.Fatalf("a was not silenced after its window: %s", evidence())
+	}
+	// The windows do not overlap: the mapping a's sending opened runs out before b sends.
+	if !waitFor(liveness, func() bool { return expired(a, b) }) {
+		t.Fatalf("a's mapping towards b never ran out: %s", evidence())
+	}
+
+	// b's turn, half its window on: its handshake reaches a's NAT after a's mapping has gone.
+	sendB := wb.At.Add(wb.Until.Sub(wb.At) / 2)
+	pass(b, sendB)
+	if !waitFor(liveness, func() bool { return a.nat.droppedFrom(b.endpoint(t)) > 0 }) {
+		t.Fatalf("b never punched in its window, or a's NAT let it through: %s", evidence())
+	}
+	pass(b, sendB.Add(retransmitCover))
+	if !silenced(b, a) {
+		t.Fatalf("b was not silenced after its window: %s", evidence())
+	}
+
+	// Each NAT refused the far end's handshake and let nothing from it through, and the pair is relayed.
+	if len(a.nat.receivedFrom(b.endpoint(t))) != 0 || len(b.nat.receivedFrom(a.endpoint(t))) != 0 {
+		t.Fatalf("a NAT let the far end through, though the windows do not overlap: %s", evidence())
+	}
+	if a.tun.PathTo(b.addr) != "relayed" || b.tun.PathTo(a.addr) != "relayed" {
+		t.Fatalf("two NATs with disjoint windows went direct, so the NAT filter is not filtering: %s", evidence())
 	}
 }
 

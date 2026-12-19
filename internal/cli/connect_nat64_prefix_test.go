@@ -60,7 +60,7 @@ func configFromResult(t *testing.T, res *client.Result) wgtun.Config {
 }
 
 // TestConnectNat64Prefix_ReachesTheTunnelConfig: the column the box now names arrives, intact, on
-// the Config the tunnel is started from. This is the wiring the issue asks for.
+// the Config the tunnel is started from. This is how the field reaches the tunnel.
 func TestConnectNat64Prefix_ReachesTheTunnelConfig(t *testing.T) {
 	cfg := configFromResult(t, wireguardResult("2a04:2a00:64::/96"))
 	if !cfg.NAT64Prefix.IsValid() {

@@ -254,7 +254,7 @@ func TestAConnectWithNothingToCoordinateWithIsNotRefused(t *testing.T) {
 	}
 }
 
-// Step 11: the enforced run is root's and the connect is not. kill(pid, 0) from another account
+// Seen on a live host: the enforced run is root's and the connect is not. kill(pid, 0) from another account
 // answers EPERM for a process that exists, and the holder must still be seen; only ESRCH means gone.
 func TestAHolderOwnedByAnotherAccountIsSeenThroughEPERM(t *testing.T) {
 	useTempLockDir(t)

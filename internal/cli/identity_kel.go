@@ -23,20 +23,31 @@ import (
 func newIdentityCmd() *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "identity",
-		Short: "Rotate, recover, and prove an agent's identity key",
+		Short: "Mint, rename, release, rotate, recover, prove and share an identity",
 		Long: "An agent's identity key is published in DNS (TLSA, SSHFP, OPENPGPKEY, _whisper-agentkey) and\n" +
 			"moves only by a key event in the transparency log. Each event commits to the next key, which\n" +
 			"stays on this host and is never exported, so a stolen serving key cannot move the identity.\n\n" +
-			"  whisper identity rotate {agent}          move to the committed next key\n" +
+			"  whisper identity mint [--name {name}]    give this host its identity, or name the one it has\n" +
+			"  whisper identity rename {name}           give this host's identity a new name\n" +
+			"  whisper identity release --yes           give this host's identity back (irreversible)\n" +
+			"  whisper identity new --name {name} --yes a new identity for this host; the old one stays\n" +
+			"  whisper identity rotate [agent]          move to the committed next key\n" +
 			"  whisper identity history {agent}         the key history (--export {file} saves it)\n" +
 			"  whisper identity verify {file}           check a saved history against DNSSEC; no key needed\n" +
+			"  whisper identity share [agent]           a card anyone can check: address, name, verify link\n" +
+			"  whisper identity lookups [agent]         who looked it up: resolvers and RDAP reads, masked\n" +
+			"  whisper identity record [agent]          its public record, each part checked here; no key\n" +
+			"  whisper identity withdraw [agent]        the kill switch: its address and records stop answering\n" +
+			"  whisper identity restore [agent]         take a withdraw back (this account's own identity)\n" +
 			"  whisper identity recover {agent}         owner only: a fresh key when the next one is lost\n" +
 			"  whisper identity cancel {agent}          owner only: withdraw a pending recovery",
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error { return cmd.Help() },
 	}
 	cmd.AddCommand(newIdentityRotateCmd(), newIdentityRecoverCmd(), newIdentityCancelCmd(),
-		newIdentityHistoryCmd(), newIdentityVerifyCmd())
+		newIdentityHistoryCmd(), newIdentityVerifyCmd(), newIdentityShareCmd(), newIdentityLookupsCmd(),
+		newIdentityMintCmd(), newIdentityRenameCmd(), newIdentityReleaseCmd(), newIdentityNewCmd(),
+		newIdentityRecordCmd(), newIdentityWithdrawCmd(), newIdentityRestoreCmd())
 	return cmd
 }
 
@@ -117,21 +128,34 @@ func headEvent(pages []*kel.Page) *kel.Event {
 }
 
 func newIdentityRotateCmd() *cobra.Command {
-	return &cobra.Command{
-		Use:   "rotate <agent|address>",
+	var withReadBack bool
+	cmd := &cobra.Command{
+		Use:   "rotate [agent|address]",
 		Short: "Move the identity to its committed next key",
 		Long: "Reveals the next key this host committed to, commits to the one after it, and publishes the\n" +
 			"new key beside the old one. The old key keeps serving until the new one has reached every\n" +
-			"DNS cache (serve_new_after), then the new key serves alone. Run it on the host that runs the agent.",
-		Args: cobra.ExactArgs(1),
+			"DNS cache (serve_new_after), then the new key serves alone. Run it on the host that runs the agent.\n" +
+			"With no argument it rotates this host's identity (before, the argument was required); when\n" +
+			"this host answers as more than one identity it refuses and lists them, so name the one you mean.\n\n" +
+			"--read-back then reads the key history back and checks it on this host against DNSSEC and the\n" +
+			"transparency log, and answers the Identity, Manage document (schema 1) under --json. The\n" +
+			"rotation counts as confirmed only when that check verifies; otherwise it is unconfirmed.",
+		Args: cobra.MaximumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
+			target := ""
+			if len(args) == 1 {
+				target = args[0]
+			}
+			if withReadBack {
+				return finishManage(runRotateCmd(target), nil)
+			}
 			c, err := resolveClient(true, false)
 			if err != nil {
 				return err
 			}
 			cx, cancel := ctx()
 			defer cancel()
-			addr, err := identityAddress(c, args[0])
+			addr, err := rotateTarget(cx, c, target)
 			if err != nil {
 				return err
 			}
@@ -142,6 +166,50 @@ func newIdentityRotateCmd() *cobra.Command {
 			return renderMove(res, "rotated", addr, next)
 		},
 	}
+	cmd.Flags().BoolVar(&withReadBack, "read-back", false,
+		"read the key history back after the rotation and check it against DNSSEC and the log")
+	return cmd
+}
+
+// runRotateCmd is rotate --read-back: the target resolved as every manage verb resolves it.
+func runRotateCmd(target string) manageResult {
+	c, err := resolveClient(true, false)
+	if err != nil {
+		return refusedResult("rotate", err)
+	}
+	cx, cancel := ctx()
+	defer cancel()
+	cur, err := manageTarget(cx, c, target, "rotate")
+	if err != nil {
+		return refusedResult("rotate", err)
+	}
+	addr, err := netip.ParseAddr(cur.addr)
+	if err != nil {
+		return refusedResult("rotate", agentNotFound(cur.addr))
+	}
+	r := runRotateReadBack(cx, c, addr)
+	if r.Name == "" {
+		r.Name = cur.label
+	}
+	return r
+}
+
+// rotateTarget is the identity a plain rotate acts on: the one named, or, with none named, this
+// host's, resolved as every manage verb resolves it (refusing when this host answers as more
+// than one identity).
+func rotateTarget(cx context.Context, c *client.Client, target string) (netip.Addr, error) {
+	if strings.TrimSpace(target) != "" {
+		return identityAddress(c, target)
+	}
+	cur, err := manageTarget(cx, c, "", "rotate")
+	if err != nil {
+		return netip.Addr{}, err
+	}
+	a, err := netip.ParseAddr(cur.addr)
+	if err != nil {
+		return netip.Addr{}, agentNotFound(cur.addr)
+	}
+	return a, nil
 }
 
 // rotateIdentity makes one pre-committed rotation of the identity at addr.

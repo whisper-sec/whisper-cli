@@ -12,6 +12,7 @@ import (
 	"net/netip"
 	"sync/atomic"
 	"syscall"
+	"time"
 	"unsafe"
 
 	"golang.org/x/sys/unix"
@@ -333,4 +334,107 @@ func ifIndex(name string) (int, error) {
 		return 0, err
 	}
 	return int(ifr.Uint32()), nil
+}
+
+// awaitLocalBound is how long awaitLocal waits for the kernel to install an address's local route. On an
+// idle host it is there in well under a millisecond; the bound only says when a kernel that never does it
+// is an error rather than a slow host.
+const awaitLocalBound = 10 * time.Second
+
+// awaitLocal returns once a packet addressed to a would be delivered to this host: once the kernel's
+// route lookup for it answers RTN_LOCAL. Adding an IPv6 address does not do that by itself. The kernel
+// accepts the address at once, and sources packets from it at once, but it inserts the address's route
+// in the local table from its address-configuration work queue (addrconf_dad_start schedules it, even
+// for an IFA_F_NODAD address), after the netlink call that added it has returned. Until that runs, a
+// reply to the address is routed like any other destination and dropped (Ip6InAddrErrors). On a loaded
+// host the queue runs milliseconds late, which cost an agent's first connection a full SYN
+// retransmission (1 s), and the loopback datagram of a containment made a moment earlier. So a
+// device is not handed over until its address answers.
+func (r *rtnl) awaitLocal(a netip.Addr) error {
+	deadline := time.Now().Add(awaitLocalBound)
+	for wait := 100 * time.Microsecond; ; wait = min(2*wait, 20*time.Millisecond) {
+		typ, err := r.routeType(a)
+		if err != nil {
+			return fmt.Errorf("could not look up the route to %s: %w", a, err)
+		}
+		if typ == unix.RTN_LOCAL {
+			return nil
+		}
+		if time.Now().After(deadline) {
+			return fmt.Errorf("the kernel did not make %s local within %s (its route is of type %d)", a, awaitLocalBound, typ)
+		}
+		time.Sleep(wait)
+	}
+}
+
+// routeType asks the kernel to route a packet to a (RTM_GETROUTE, not a dump) and returns the type of the
+// route it chose: RTN_LOCAL when the packet would be delivered to this host.
+func (r *rtnl) routeType(a netip.Addr) (uint8, error) {
+	var m unix.RtMsg
+	m.Family = unix.AF_INET
+	if a.Is6() {
+		m.Family = unix.AF_INET6
+	}
+	m.Dst_len = uint8(a.BitLen())
+	body := append([]byte(nil), (*[unix.SizeofRtMsg]byte)(unsafe.Pointer(&m))[:]...)
+	body = append(body, nlAttr(unix.RTA_DST, a.AsSlice())...)
+	seq := nlSeq.Add(1)
+	msg := make([]byte, unix.SizeofNlMsghdr+len(body))
+	binary.NativeEndian.PutUint32(msg[0:4], uint32(len(msg)))
+	binary.NativeEndian.PutUint16(msg[4:6], unix.RTM_GETROUTE)
+	binary.NativeEndian.PutUint16(msg[6:8], unix.NLM_F_REQUEST)
+	binary.NativeEndian.PutUint32(msg[8:12], seq)
+	copy(msg[unix.SizeofNlMsghdr:], body)
+	if err := unix.Sendto(r.fd, msg, 0, &unix.SockaddrNetlink{Family: unix.AF_NETLINK}); err != nil {
+		return 0, err
+	}
+	buf := make([]byte, 8192)
+	for {
+		n, from, err := unix.Recvfrom(r.fd, buf, 0)
+		if err != nil {
+			if errors.Is(err, unix.EINTR) {
+				continue
+			}
+			return 0, err
+		}
+		if !fromKernel(from) {
+			continue
+		}
+		if typ, done, err := routeTypeAnswer(buf[:n], seq); done || err != nil {
+			return typ, err
+		}
+	}
+}
+
+// routeTypeAnswer reads one datagram of the kernel's answers for routeType's request seq: the route's type
+// once the answer is there (done), the kernel's error when it refused the lookup, and nothing (not done)
+// for a datagram that holds no answer to seq.
+func routeTypeAnswer(buf []byte, seq uint32) (typ uint8, done bool, err error) {
+	msgs, err := syscall.ParseNetlinkMessage(buf)
+	if err != nil {
+		return 0, false, fmt.Errorf("an answer that is not whole netlink messages: %w", err)
+	}
+	for _, m := range msgs {
+		if m.Header.Seq != seq {
+			continue
+		}
+		switch m.Header.Type {
+		case syscall.NLMSG_ERROR:
+			if len(m.Data) < 4 {
+				return 0, false, errors.New("a netlink status too short to read")
+			}
+			if code := int32(binary.NativeEndian.Uint32(m.Data[0:4])); code != 0 {
+				return 0, false, unix.Errno(-code)
+			}
+			return 0, false, errors.New("the kernel acknowledged a route lookup without answering it")
+		case unix.RTM_NEWROUTE:
+			if len(m.Data) < unix.SizeofRtMsg {
+				return 0, false, errors.New("a route answer too short to read")
+			}
+			return (*unix.RtMsg)(unsafe.Pointer(&m.Data[0])).Type, true, nil
+		default:
+			return 0, false, fmt.Errorf("an answer of type %d to a route lookup", m.Header.Type)
+		}
+	}
+	return 0, false, nil
 }

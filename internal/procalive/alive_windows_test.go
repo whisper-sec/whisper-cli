@@ -113,3 +113,23 @@ func TestHelperSleep(t *testing.T) {
 	}
 	time.Sleep(time.Hour)
 }
+
+// AliveCreatedAt is enforce's run fence: this process at its own creation time is alive,
+// the same pid at another creation time is a reused pid, and a pid that cannot exist is gone.
+func TestAliveCreatedAtFencesOnTheCreationTime(t *testing.T) {
+	ft, ok := creation(os.Getpid())
+	if !ok {
+		t.Fatal("cannot read this process's creation time")
+	}
+	created := uint64(ft.HighDateTime)<<32 | uint64(ft.LowDateTime)
+	me := uint32(os.Getpid())
+	if !AliveCreatedAt(me, created) {
+		t.Fatal("this process at its own creation time reads as gone")
+	}
+	if AliveCreatedAt(me, created+1) {
+		t.Fatal("a live pid at another creation time reads as the recorded run")
+	}
+	if AliveCreatedAt(0xFFFFFFF0, created) {
+		t.Fatal("a pid that cannot exist reads as alive")
+	}
+}

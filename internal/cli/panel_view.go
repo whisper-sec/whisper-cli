@@ -6,6 +6,7 @@ package cli
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/netip"
 	"os"
@@ -15,6 +16,7 @@ import (
 	"time"
 
 	"github.com/whisper-sec/whisper-cli/internal/client"
+	"github.com/whisper-sec/whisper-cli/internal/idkey"
 	"github.com/whisper-sec/whisper-cli/internal/observed"
 	"github.com/whisper-sec/whisper-cli/internal/secfile"
 	"github.com/whisper-sec/whisper-cli/internal/wgtun"
@@ -108,15 +110,47 @@ type panelKey struct {
 	Source  string `json:"source"`
 }
 
+// panelKeyFrom is the key line of the panel from what the ladder said. A keychain that could not
+// be read (locked over SSH, say) leaves it unknown whether it holds a key, so the source says so
+// rather than a flat "no key".
+func panelKeyFrom(cred client.Credential, err error) panelKey {
+	var kcErr *client.KeychainError
+	if errors.As(err, &kcErr) {
+		return panelKey{Present: false, Source: panelKeySourceKeychainUnreadable}
+	}
+	return panelKey{Present: !cred.IsZero(), Source: string(cred.Source)}
+}
+
+// panelKeySourceKeychainUnreadable is the key source when no earlier rung had a key and the
+// login keychain could not be read (a locked keychain over SSH, say).
+const panelKeySourceKeychainUnreadable = "keychain-unreadable"
+
 // panelIdentity is who this host is on the Whisper network, and how well that stood up to being
 // checked. Address is the pinned or live /128; the name, fqdn and tenant come from whatever
 // actually named THIS node (the fleet listing, or the keyless verify verdict).
 type panelIdentity struct {
-	Address string      `json:"address"`
-	Name    string      `json:"name"`
-	FQDN    string      `json:"fqdn"`
-	Tenant  string      `json:"tenant"`
-	Verify  panelVerify `json:"verify"`
+	Address string `json:"address"`
+	Name    string `json:"name"`
+	FQDN    string `json:"fqdn"`
+	// Reverse is the ip6.arpa name of Address, the owner name whose PTR anyone can look up to
+	// get from this Mac's address back to its name. "" when there is no address.
+	Reverse string `json:"reverse"`
+	Tenant  string `json:"tenant"`
+	// Keys says where each key behind this identity lives today, from what this host can
+	// see for itself. Never null; empty when there is no identity yet.
+	Keys   []panelKeyHome `json:"keys"`
+	Verify panelVerify    `json:"verify"`
+}
+
+// panelKeyHome is one key and where it lives. Lives is "file" when this host holds the key in a
+// file it can name, and "unknown" when it holds none for the address, so the card shows the line
+// for what it rests on and never claims a place it did not see (it never says "enclave": no key
+// lives in the Secure Enclave today).
+type panelKeyHome struct {
+	Role   string `json:"role"`
+	Lives  string `json:"lives"`
+	Where  string `json:"where,omitempty"`
+	Detail string `json:"detail"`
 }
 
 // panelVerify is the keyless identity check. DaneOK is the load-bearing field (a DNSSEC-anchored
@@ -127,6 +161,10 @@ type panelVerify struct {
 	DaneOK    bool   `json:"dane_ok"`
 	Detail    string `json:"detail"`
 	CheckedAt string `json:"checked_at"`
+	// GradedAt is when the verify endpoint graded the verdict, and AgeSeconds how old that was
+	// when this document was built. Both are absent when the server did not say.
+	GradedAt   string `json:"graded_at,omitempty"`
+	AgeSeconds *int64 `json:"age_seconds,omitempty"`
 }
 
 // panelConnection is the live local egress, read from the session registry rather than assumed.
@@ -336,10 +374,10 @@ func buildPanelView(cx context.Context, agentFile string, probe bool) panelView 
 		CLIVersion:  Version,
 	}
 
-	cred, _ := client.ResolveCredential(client.KeyLadderOptions{
-		FlagKey: g.key, FlagBearer: g.bearer, KeyFile: g.keyFile, AllowEnv: true, AllowFile: true,
+	cred, kerr := client.ResolveCredential(client.KeyLadderOptions{
+		FlagKey: g.key, FlagBearer: g.bearer, KeyFile: g.keyFile, AllowEnv: true, AllowFile: true, AllowKeychain: true,
 	})
-	view.Key = panelKey{Present: !cred.IsZero(), Source: string(cred.Source)}
+	view.Key = panelKeyFrom(cred, kerr)
 
 	// The live session is the most authoritative statement this host can make about itself: it
 	// is the one that was verified against the echo when it came up, and its liveness is
@@ -359,6 +397,8 @@ func buildPanelView(cx context.Context, agentFile string, probe bool) panelView 
 		addr = client.ReadAgentFile(agentFile)
 	}
 	view.Identity.Address = addr
+	view.Identity.Reverse = panelReverseName(addr)
+	view.Identity.Keys = panelKeyHomes(addr)
 
 	// resolveClient never prompts and never hard-fails on a missing key: verify and the egress
 	// echo are both keyless, so a signed-out host still gets the honest half of the answer.
@@ -563,6 +603,7 @@ func panelVerifyLeg(cx context.Context, c *client.Client, addr string, errs *pan
 	out := panelVerify{CheckedAt: checked}
 	fqdn, tenant := "", ""
 	if v != nil {
+		out.GradedAt, out.AgeSeconds = panelGradedAge(v.VerifiedAt, time.Now())
 		out.DaneOK = v.DaneOK
 		out.Detail = v.Detail
 		fqdn, tenant = trimDot(v.FQDN), v.Tenant
@@ -1072,6 +1113,68 @@ func panelSelfFQDN(w whaleStatusView) string {
 		}
 	}
 	return ""
+}
+
+// panelReverseName is the ip6.arpa (or in-addr.arpa) owner name of addr, without the trailing
+// dot, or "" when addr is not an address.
+func panelReverseName(addr string) string {
+	a, err := netip.ParseAddr(strings.TrimSpace(addr))
+	if err != nil {
+		return ""
+	}
+	a = a.Unmap()
+	const hexdigits = "0123456789abcdef"
+	var b strings.Builder
+	if a.Is4() {
+		o := a.As4()
+		for i := 3; i >= 0; i-- {
+			fmt.Fprintf(&b, "%d.", o[i])
+		}
+		b.WriteString("in-addr.arpa")
+		return b.String()
+	}
+	o := a.As16()
+	for i := 15; i >= 0; i-- {
+		b.WriteByte(hexdigits[o[i]&0x0f])
+		b.WriteByte('.')
+		b.WriteByte(hexdigits[o[i]>>4])
+		b.WriteByte('.')
+	}
+	b.WriteString("ip6.arpa")
+	return b.String()
+}
+
+// panelKeyHomes says where the identity key for addr lives, from the identity directory this
+// process reads: a file it can name, or not on this host. It reads file names only, so it is
+// cheap enough for a polled surface.
+func panelKeyHomes(addr string) []panelKeyHome {
+	homes := []panelKeyHome{}
+	a, err := netip.ParseAddr(strings.TrimSpace(addr))
+	if err != nil {
+		return homes
+	}
+	for _, h := range idkey.HeldAddresses() {
+		if h.Addr == a.Unmap() && len(h.Paths) > 0 {
+			return append(homes, panelKeyHome{Role: "identity", Lives: "file", Where: h.Paths[0],
+				Detail: "the identity key (the DANE-EE pin) is a file on this computer"})
+		}
+	}
+	return append(homes, panelKeyHome{Role: "identity", Lives: "unknown",
+		Detail: "no identity key file for this address on this computer: the key is hosted by Whisper or held elsewhere"})
+}
+
+// panelGradedAge renders the server's verified_at (epoch milliseconds) and its age at now. A
+// zero stamp gives nothing; a stamp ahead of this clock (skew) reads as age 0, never negative.
+func panelGradedAge(verifiedAtMillis int64, now time.Time) (string, *int64) {
+	if verifiedAtMillis <= 0 {
+		return "", nil
+	}
+	t := time.UnixMilli(verifiedAtMillis).UTC()
+	age := int64(now.Sub(t) / time.Second)
+	if age < 0 {
+		age = 0
+	}
+	return t.Format(time.RFC3339), &age
 }
 
 // panelFirstLabel is the last-resort name: the first label of the fqdn. Used only when the fleet

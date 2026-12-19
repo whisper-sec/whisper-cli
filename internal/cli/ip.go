@@ -127,8 +127,10 @@ func newIPCmd() *cobra.Command {
 
 // enforcedIP is `whisper ip` inside an enforced agent. There is no proxy to bring up and no key
 // to spend. On Linux the namespace's network IS the tunnel, so the keyless echo is asked directly;
-// on Windows the local proxy is the agent's only door, so it is asked through the proxy
-// the run put in the environment. Either way the source the echo saw must be the /128 the agent
+// on macOS it is asked directly too, and the Whisper network extension carries that direct dial
+// into the tunnel, which is the very property an enforced run exists for. On Windows the local
+// proxy is the agent's only door, so it is asked through the proxy the run put in the environment.
+// Either way the source the echo saw must be the /128 the agent
 // was enforced as.
 func enforcedIP(addr string) error {
 	c, err := resolveClient(false, false)

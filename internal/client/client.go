@@ -88,6 +88,10 @@ type Client struct {
 	// failed attempt so the next reconnect lands on the other node.
 	monitorURLs []string
 	monitorIdx  atomic.Uint32
+	// lastEventID is the monitor stream's resume cursor: the last SSE id seen,
+	// sent back as Last-Event-ID on every reconnect. It carries one position per ns
+	// node, so a reconnect that lands on the other node is replayed what it missed.
+	lastEventID atomic.Value
 	rdapURL     string
 	verifyURL   string
 	echoURL     string
@@ -250,43 +254,85 @@ func (c *Client) Query(ctx context.Context, query string) (*Envelope, error) {
 // pass "" for the whole tenant. A non-2xx response is surfaced as a *ProblemError
 // (e.g. 503 subscriber-cap with Retry-After) so the caller can back off.
 func (c *Client) StreamMonitor(ctx context.Context, agentAddr string, emit func(MonitorEvent)) error {
-	if c.cred.IsZero() {
-		return &ProblemError{Status: 401, Detail: "no API key for the monitor stream"}
+	rotate, err := c.streamMonitor(ctx, c.MonitorURL(), agentAddr, nil, true, emit)
+	if rotate {
+		c.monitorIdx.Add(1) // fail over: next reconnect tries the other node
 	}
-	monitorURL := c.MonitorURL()
+	return err
+}
+
+// MonitorURLs returns every monitor endpoint this client knows: the active/active pair
+// by default, or the one pinned URL. Each node's stream carries the events THAT node
+// served, so a caller that must see every event follows all of them.
+func (c *Client) MonitorURLs() []string {
+	return append([]string(nil), c.monitorURLs...)
+}
+
+// StreamMonitorAt is StreamMonitor against one named endpoint, with no rotation, and
+// with an optional kinds narrow (?kind=lookups): the server sends only those event
+// kinds, and a server that predates the narrow ignores it, so the caller still checks
+// each event's Kind. It neither sends nor moves the client's Last-Event-ID
+// cursor: a caller following every node runs one of these per node at once,
+// and one shared cursor written by both streams would resume each node from a
+// position the other one stored. Such a caller covers its own gaps.
+func (c *Client) StreamMonitorAt(ctx context.Context, monitorURL, agentAddr string, kinds []string, emit func(MonitorEvent)) error {
+	_, err := c.streamMonitor(ctx, monitorURL, agentAddr, kinds, false, emit)
+	return err
+}
+
+// streamMonitor is the one stream read. rotate reports a failure that should move the
+// next attempt to the other node (unreachable, or a non-2xx answer). resume sends the
+// client's Last-Event-ID cursor and records each id the stream carries.
+func (c *Client) streamMonitor(ctx context.Context, monitorURL, agentAddr string, kinds []string, resume bool, emit func(MonitorEvent)) (rotate bool, err error) {
+	if c.cred.IsZero() {
+		return false, &ProblemError{Status: 401, Detail: "no API key for the monitor stream"}
+	}
 	u, err := url.Parse(monitorURL)
 	if err != nil {
-		return err
+		return false, err
 	}
+	q := u.Query()
 	if a := strings.TrimSpace(agentAddr); a != "" {
-		q := u.Query()
 		q.Set("agent", a) // the ?agent= narrow takes a /128 literal
-		u.RawQuery = q.Encode()
 	}
+	if len(kinds) > 0 {
+		q.Set("kind", strings.Join(kinds, ","))
+	}
+	u.RawQuery = q.Encode()
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
 	if err != nil {
-		return err
+		return false, err
 	}
 	req.Header.Set("Accept", "text/event-stream")
 	req.Header.Set("Cache-Control", "no-cache")
 	req.Header.Set("User-Agent", userAgent)
+	if id := c.LastEventID(); resume && id != "" {
+		req.Header.Set("Last-Event-ID", id) // resume, here or on the other node
+	}
 	c.applyAuth(req)
 
 	resp, err := c.sse.Do(req)
 	if err != nil {
-		c.monitorIdx.Add(1) // fail over: next reconnect tries the other node
-		return fmt.Errorf("monitor stream unreachable at %s: %w", monitorURL, err)
+		return true, fmt.Errorf("monitor stream unreachable at %s: %w", monitorURL, err)
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		c.monitorIdx.Add(1) // fail over: next reconnect tries the other node
 		pe := &ProblemError{Status: resp.StatusCode, Detail: "monitor stream rejected the request"}
 		if resp.StatusCode == http.StatusServiceUnavailable {
 			pe.Detail = "monitor subscriber cap reached - back off and retry"
 		}
-		return pe
+		return true, pe
 	}
-	return ReadSSE(ctx, resp.Body, emit)
+	if !resume {
+		return false, ReadSSE(ctx, resp.Body, emit)
+	}
+	return false, ReadSSEWithID(ctx, resp.Body, emit, func(id string) { c.lastEventID.Store(id) })
+}
+
+// LastEventID is the monitor stream's current resume cursor, "" before any was seen.
+func (c *Client) LastEventID() string {
+	id, _ := c.lastEventID.Load().(string)
+	return id
 }
 
 // applyAuth sets exactly ONE auth header from the resolved credential: an et_ monitor

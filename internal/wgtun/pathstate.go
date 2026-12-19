@@ -16,6 +16,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/whisper-sec/whisper-cli/internal/procalive"
 	"github.com/whisper-sec/whisper-cli/internal/secfile"
 )
 
@@ -99,8 +100,11 @@ type PathPeerRecord struct {
 
 // PathStateRecord is one node's published path table.
 type PathStateRecord struct {
-	Address string           `json:"address"`
-	PID     int              `json:"pid"`
+	Address string `json:"address"`
+	PID     int    `json:"pid"`
+	// Started is the holder's start token (procalive.Self), so a reused pid does not keep a dead
+	// holder's paths on the board. Absent on older records; the pid check then stands alone.
+	Started string           `json:"started,omitempty"`
 	Updated time.Time        `json:"updated"`
 	Peers   []PathPeerRecord `json:"peers"`
 
@@ -213,7 +217,7 @@ func ReadPathStates(dir string) []PathStateRecord {
 		if json.Unmarshal(b, &rec) != nil || rec.Address == "" {
 			continue
 		}
-		if rec.PID > 0 && !processIsAlive(rec.PID) {
+		if rec.PID > 0 && (!processIsAlive(rec.PID) || !procalive.SameStart(rec.PID, rec.Started)) {
 			// The holder is gone, so its claim about a live path describes nothing. Sweep it,
 			// the way the session registry sweeps a record whose probe failed.
 			_ = secfile.Remove(filepath.Join(dir, e.Name()))
@@ -273,6 +277,7 @@ func (t *Tunnel) publishPaths() bool {
 	rec := PathStateRecord{
 		Address:       t.cfg.Address.String(),
 		PID:           os.Getpid(),
+		Started:       procalive.Self(),
 		Instance:      t.instance,
 		ProxyPort:     t.proxyPort(),
 		Updated:       time.Now(),
@@ -332,6 +337,42 @@ func (t *Tunnel) publishPaths() bool {
 	t.pathFP, t.pathAt = fp, rec.Updated
 	t.mu.Unlock()
 	return true
+}
+
+// publishSoon asks for publishPaths without waiting for it. The monitor calls it at the end of every pass:
+// the write ends in an fsync, which on a busy disk takes seconds, and a pass that waited on it observed
+// nothing for that long. A handshake the device had completed went unread, so no promotion; no punch went out,
+// and no kick, which can cost a path at the far end. That is a CI run where the node with a record sat
+// in one fsync for fifteen seconds while the node without one promoted in 45 ms.
+//
+// Requests coalesce: the channel holds one, and the publisher snapshots the state when it writes, under
+// pubMu, so a burst of passes costs one write of the newest state, never a write of an older one. Ordering
+// is unchanged where it matters: a write that takes a route away still publishes first and waits for it
+// (publishBeforeUnroute), and that publish takes pubMu, so it lands after any write already under way. A
+// tunnel built without Start has no publisher and publishes inline, as before.
+func (t *Tunnel) publishSoon() {
+	if t.pubKick == nil {
+		t.publishPaths()
+		return
+	}
+	select {
+	case t.pubKick <- struct{}{}:
+	default: // one is pending already, and it will read the state as it is when it runs
+	}
+}
+
+// publisher writes the record each time publishSoon asks, until the tunnel stops. Stop retires the record
+// under pubMu (retirePaths), so a write in flight at the stop either lands first and is removed, or finds
+// pathsRetired and writes nothing.
+func (t *Tunnel) publisher() {
+	for {
+		select {
+		case <-t.stop:
+			return
+		case <-t.pubKick:
+			t.publishPaths()
+		}
+	}
 }
 
 // writeRecordFile is writePathRecord, as a seam so a test can make the write fail.

@@ -29,6 +29,15 @@ func readSystemProxy(livePorts []int) (systemProxyState, error) {
 	return systemProxyState{Supported: systemProxySupported}, nil
 }
 
+// readSystemProxyService matches the darwin reader's signature; there is nothing to read here.
+func readSystemProxyService(svc string, livePorts []int) (systemProxyState, error) {
+	return systemProxyState{Supported: systemProxySupported}, nil
+}
+
+// listNetworkServices has no services to name on a platform whose system proxy this build never
+// reads or writes.
+func listNetworkServices() ([]string, error) { return nil, nil }
+
 // writeSystemProxy refuses, clearly and with the platform named, so nobody is left wondering
 // whether it quietly worked.
 func writeSystemProxy(on bool, port int) error {

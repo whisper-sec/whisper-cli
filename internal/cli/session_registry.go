@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/whisper-sec/whisper-cli/internal/client"
+	"github.com/whisper-sec/whisper-cli/internal/procalive"
 	"github.com/whisper-sec/whisper-cli/internal/secfile"
 )
 
@@ -48,6 +49,10 @@ type sessionRecord struct {
 	Tier     string `json:"tier"`     // socks5 | anyip | wireguard
 	Port     int    `json:"port"`     // the ACTUAL bound local port (random interactive ports included)
 	PID      int    `json:"pid"`      // the holding process; the owner check on teardown reads it
+	// Started is the holder's start token (procalive.Self), so a pid the system reused for
+	// another process once the holder exited does not read as the holder. Absent on a
+	// record written before it, and on a platform with no token; liveness then rests on the pid.
+	Started string `json:"started,omitempty"`
 	// NAT64Prefix / NAT64Source are what the TUNNEL settled on. They are here because
 	// `whisper whale ip -4` runs in a DIFFERENT process from the one holding the tunnel, and
 	// re-deriving the prefix there would report this process's guess rather than the tunnel's
@@ -183,6 +188,7 @@ func writeSessionRecord(sess *egressSession) {
 		Tier:     firstNonBlank(sess.tier, "socks5"),
 		Port:     endpointPort(sess.endpoint),
 		PID:      os.Getpid(),
+		Started:  procalive.Self(),
 		Auth:     sess.share.String(),
 		// The holder's own words when it wrote no pidfile, so status can say why there is none.
 		PIDFileRefused: sess.pidfileRefused,
@@ -323,7 +329,7 @@ func heldWithoutProxy(rec sessionRecord) bool {
 	if time.Now().After(rec.ReconnectingAt.Add(holderStaleAfter)) {
 		return false
 	}
-	return holderAlive(rec.PID)
+	return holderAlive(rec.PID) && procalive.SameStart(rec.PID, rec.Started)
 }
 
 // holderStaleAfter is how far past its own next try a between-sessions record may be and still
@@ -567,7 +573,7 @@ func findProvenSession(cx context.Context, c *client.Client, sel string, require
 			// No observation (the echo itself may be down). A record this host trusts whose holder is still
 			// running is reused with a warning: refusing it would fail every run while the echo is down, and a
 			// fresh session would replace that holder's tunnel. Anything else stops the run.
-			if pidAlive(r.PID) {
+			if pidAlive(r.PID) && procalive.SameStart(r.PID, r.Started) {
 				// An alive pid is not proof it still holds this port. A known different owner means
 				// the record describes a port someone else now listens on: sweep it, never route
 				// through it. Unknown keeps the warning path below.

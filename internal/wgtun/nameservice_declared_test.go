@@ -19,7 +19,7 @@ import (
 
 const declaredNSP = "2a04:2a00:64::/96"
 
-// TestTheDeclaredPrefixIsUsedWhenTheResolverCannotBeMeasured: the case the issue exists for. The
+// TestTheDeclaredPrefixIsUsedWhenTheResolverCannotBeMeasured: the case the declared prefix exists for. The
 // resolver recurses but does not synthesise, so before that there was nothing to refine the
 // guess with and the node wrapped into 64:ff9b::/96 - a translator it cannot reach.
 func TestTheDeclaredPrefixIsUsedWhenTheResolverCannotBeMeasured(t *testing.T) {
@@ -48,7 +48,7 @@ func TestTheDeclaredPrefixIsUsedWhenTheResolverCannotBeMeasured(t *testing.T) {
 	}
 }
 
-// TestAMeasurementOutranksTheDeclaration: the control the issue asks for by name - a node whose
+// TestAMeasurementOutranksTheDeclaration: the control for the case above: a node whose
 // resolver DOES answer RFC 7050 follows the measurement, not the declaration. A box can be
 // reconfigured between the connect and the next packet, and only the wire knows.
 func TestAMeasurementOutranksTheDeclaration(t *testing.T) {

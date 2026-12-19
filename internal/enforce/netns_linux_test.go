@@ -258,6 +258,19 @@ func TestDirectV4DialIsTranslatedIntoTheTunnel(t *testing.T) {
 	verify6(t, p)
 }
 
+// A refused destination fails the dial at once: the filter answers the SYN with an ICMP error the kernel
+// turns into the errno, instead of leaving the dial to a connect timeout.
+//
+// "At once" is judged on the namespace's own TCP counters, not the wall clock. The kernel ends a
+// connecting socket on the first ICMP error that reaches it, except when that error lands while the
+// connect syscall still holds the socket's lock: then the error is parked as a soft one and counted in
+// TcpExt LockDroppedIcmps (tcp_v6_err and tcp_v4_err), and the socket waits for its first SYN
+// retransmit, TCP_TIMEOUT_INIT (1 s) later, whose refusal ends it. On a loaded 2-CPU runner the filter
+// can answer that fast, so a correct refusal measured 1.003 s and 1.023 s against the old 1 s bound. What
+// the property excludes is a retransmit the kernel did not have to send: a SYN that went unanswered. So
+// every SYN retransmit the dial cost must be paid for by an answer the kernel dropped on its own lock.
+// A filter that leaves a SYN unanswered fails that count, and one that lets the SYN through ends in the
+// dial's 3 s deadline, which fails the errno.
 func TestRefusalsFailTheDialAtOnce(t *testing.T) {
 	needRoot(t)
 	l := startNS(t)
@@ -266,15 +279,72 @@ func TestRefusalsFailTheDialAtOnce(t *testing.T) {
 		"[2001:4860:4860::8888]:53":  syscall.EACCES,
 		"[2001:4860:4860::8888]:853": syscall.EACCES,
 	} {
+		before := tcpCounters(t, l)
 		start := time.Now()
 		err := <-dialAsync(t, l, addr)
+		el := time.Since(start)
+		after := tcpCounters(t, l)
 		if !errors.Is(err, want) {
-			t.Fatalf("%s: got %v, want %v", addr, err, want)
+			t.Fatalf("%s: got %v after %s, want %v", addr, err, el, want)
 		}
-		if el := time.Since(start); el > time.Second {
-			t.Fatalf("%s: refusal took %s, want immediate", addr, el)
+		retrans := after.retransSegs - before.retransSegs
+		lockDropped := after.lockDroppedICMPs - before.lockDroppedICMPs
+		if retrans > lockDropped {
+			t.Fatalf("%s: the dial retransmitted its SYN %d time(s), but the kernel dropped only %d refusal(s) on "+
+				"its own socket lock: a SYN went unanswered, so the refusal was not immediate (took %s)",
+				addr, retrans, lockDropped, el)
+		}
+		t.Logf("%s: %v after %s, SYN retransmits %d, refusals dropped on the socket lock %d", addr, err, el, retrans, lockDropped)
+	}
+}
+
+// nsTCPCounters are the namespace-wide TCP counters TestRefusalsFailTheDialAtOnce judges a dial by.
+type nsTCPCounters struct {
+	retransSegs      uint64 // Tcp RetransSegs (/proc/net/snmp): SYN retransmits count here
+	lockDroppedICMPs uint64 // TcpExt LockDroppedIcmps (/proc/net/netstat): ICMP errors parked as soft errors
+}
+
+// tcpCounters reads the counters from a thread inside the agent's namespace, so they are the namespace's
+// own: no other test's sockets and none of the host's.
+func tcpCounters(t *testing.T, l *liveNS) nsTCPCounters {
+	t.Helper()
+	var c nsTCPCounters
+	err := l.ns.run(func() error {
+		var err error
+		if c.retransSegs, err = procNetCounter("/proc/thread-self/net/snmp", "Tcp:", "RetransSegs"); err != nil {
+			return err
+		}
+		c.lockDroppedICMPs, err = procNetCounter("/proc/thread-self/net/netstat", "TcpExt:", "LockDroppedIcmps")
+		return err
+	})
+	if err != nil {
+		t.Fatalf("reading the namespace's TCP counters: %v", err)
+	}
+	return c
+}
+
+// procNetCounter reads one counter from a /proc/net/snmp-style file: a header line of names and a value
+// line, both starting with prefix.
+func procNetCounter(path, prefix, name string) (uint64, error) {
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return 0, err
+	}
+	var rows [][]string
+	for _, line := range strings.Split(string(b), "\n") {
+		if f := strings.Fields(line); len(f) > 0 && f[0] == prefix {
+			rows = append(rows, f)
 		}
 	}
+	if len(rows) != 2 || len(rows[0]) != len(rows[1]) {
+		return 0, fmt.Errorf("%s: want a %s header and value line of the same length, found %d line(s)", path, prefix, len(rows))
+	}
+	for i, n := range rows[0] {
+		if n == name {
+			return strconv.ParseUint(rows[1][i], 10, 64)
+		}
+	}
+	return 0, fmt.Errorf("%s: no %s %s", path, prefix, name)
 }
 
 func TestKillSwitchRefusesAndAClosedTUNLeavesNoRoute(t *testing.T) {

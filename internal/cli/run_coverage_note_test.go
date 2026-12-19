@@ -59,14 +59,19 @@ func TestRunCoverageNote_NamesTheGapAndTheWayAround(t *testing.T) {
 	if n := runCoverageNote("windows", runEnforceForm("windows", "claude", true)); !strings.Contains(n, "whisper claude --enforce (from an elevated terminal)") {
 		t.Errorf("windows claude: got %q", n)
 	}
+	// On macOS it is runnable too, with sudo, through the Whisper network extension.
+	if n := runCoverageNote("darwin", runEnforceForm("darwin", "python3", false)); !strings.Contains(n, "sudo whisper run --enforce -- python3") ||
+		!strings.Contains(n, "network extension") {
+		t.Errorf("darwin run: the note must give the sudo --enforce form and name the extension, got %q", n)
+	}
 	// Elsewhere it must not offer a command that only refuses: it says where --enforce runs.
-	for _, goos := range []string{"darwin", "freebsd"} {
+	for _, goos := range []string{"freebsd"} {
 		n := runCoverageNote(goos, runEnforceForm(goos, "python3", false))
 		if strings.Contains(n, "sudo whisper") || strings.Contains(n, "whisper run --enforce") {
 			t.Errorf("%s: the note offers --enforce as runnable where it is refused: %q", goos, n)
 		}
-		if !strings.Contains(n, "Linux or Windows") {
-			t.Errorf("%s: the note must say --enforce needs Linux or Windows, got %q", goos, n)
+		if !strings.Contains(n, "Linux, Windows or macOS") {
+			t.Errorf("%s: the note must say --enforce needs Linux, Windows or macOS, got %q", goos, n)
 		}
 	}
 }
@@ -194,8 +199,8 @@ func TestRunHelp_DoesNotPromiseMoreThanTheProxy(t *testing.T) {
 	if !strings.Contains(runTierUsage, "TCP") {
 		t.Errorf("--tier help must say the proxy carries TCP only, got %q", runTierUsage)
 	}
-	if !strings.Contains(enforceUnsupported("darwin").Error(), "TCP") {
-		t.Errorf("the --enforce refusal must not claim the proxy covers more than TCP: %q", enforceUnsupported("darwin"))
+	if !strings.Contains(enforceUnsupported("freebsd").Error(), "TCP") {
+		t.Errorf("the --enforce refusal must not claim the proxy covers more than TCP: %q", enforceUnsupported("freebsd"))
 	}
 }
 

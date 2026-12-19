@@ -100,8 +100,19 @@ func (s ServeState) URL() string {
 }
 
 // Live reports whether the process that wrote this record is still running. A record whose
-// holder is gone describes nothing.
-func (s ServeState) Live() bool { return s.PID > 0 && processAlive(s.PID) }
+// holder is gone describes nothing, and neither does one whose pid now names a process that
+// started at another time: the holder exited and the system reused its pid. A start
+// time that cannot be read, or a record from before it was written, leaves the pid check alone.
+func (s ServeState) Live() bool {
+	if s.PID <= 0 || !processAlive(s.PID) {
+		return false
+	}
+	if s.Started == "" {
+		return true
+	}
+	id, err := processIdentity(s.PID)
+	return err != nil || id.Start == s.Started
+}
 
 // serveStateFile is the record's path under a config root.
 func serveStateFile(dir string) string { return filepath.Join(dir, "whale", "serve.json") }

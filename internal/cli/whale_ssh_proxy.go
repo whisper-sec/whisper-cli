@@ -19,6 +19,7 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/whisper-sec/whisper-cli/internal/client"
+	"github.com/whisper-sec/whisper-cli/internal/procalive"
 )
 
 // whale_ssh_proxy.go is the ProxyCommand `whisper whale ssh` hands to OpenSSH. It
@@ -98,7 +99,7 @@ func pickRoutedSession(recs []sessionRecord, alive func(int) bool) (sessionRecor
 			continue
 		}
 		// A record whose holder is gone is not a session, whatever now answers on its port.
-		if rank > bestRank && holderAlive(rec.PID) && alive(rec.Port) {
+		if rank > bestRank && holderAlive(rec.PID) && procalive.SameStart(rec.PID, rec.Started) && alive(rec.Port) {
 			best, bestRank = i, rank
 		}
 	}

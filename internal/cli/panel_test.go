@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -62,7 +63,12 @@ func panelIsolation(t *testing.T) string {
 	// nothing; a test that cares installs its own with panelStubReach.
 	prevReach := panelReachLeg
 	panelReachLeg = func(context.Context, statusSession) panelReach { return panelReach{} }
+	// The per-service reader and the service list too: on a Mac they shell out to networksetup.
+	prevReadSvc, prevList := readSystemProxyServiceFn, listNetworkServicesFn
+	readSystemProxyServiceFn = func(string, []int) (systemProxyState, error) { return systemProxyState{}, nil }
+	listNetworkServicesFn = func() ([]string, error) { return nil, nil }
 	t.Cleanup(func() {
+		readSystemProxyServiceFn, listNetworkServicesFn = prevReadSvc, prevList
 		sessionsDirFn = prevSessions
 		g = prevG
 		newSysProxyLegs, systemProxyDrivable = prevLegs, prevDrive
@@ -136,6 +142,24 @@ type panelSysProxyMac struct {
 	restored   []sysProxyPrevious
 	writeErr   error
 	restoreErr error
+	// others are the services that are not primary, by name. current is the primary one, named
+	// by current.Service. A release must read and restore the service Whisper wrote, which is
+	// not always the primary one, so the fake keeps both.
+	others map[string]systemProxyState
+}
+
+// service returns the state of a named service, the primary one for "" or its own name.
+func (m *panelSysProxyMac) service(svc string) *systemProxyState {
+	if svc != "" && !strings.EqualFold(svc, m.current.Service) {
+		if m.others == nil {
+			m.others = map[string]systemProxyState{}
+		}
+		st := m.others[svc]
+		st.Service = svc
+		m.others[svc] = st
+		return nil
+	}
+	return &m.current
 }
 
 // install wires the fake Mac into all three platform seams and switches the flow on, so the
@@ -175,10 +199,43 @@ func (m *panelSysProxyMac) install(t *testing.T) *panelSysProxyMac {
 			return m.restoreErr
 		}
 		m.restored = append(m.restored, prev)
-		m.current.Enabled, m.current.Host, m.current.Port = prev.Enabled, prev.Host, prev.Port
+		if p := m.service(prev.Service); p != nil {
+			p.Enabled, p.Host, p.Port = prev.Enabled, prev.Host, prev.Port
+		} else {
+			st := m.others[prev.Service]
+			st.Enabled, st.Host, st.Port = prev.Enabled, prev.Host, prev.Port
+			m.others[prev.Service] = st
+		}
 		return nil
 	}
-	t.Cleanup(func() { readSystemProxyState = readSaved })
+	readServiceSaved, listSaved := readSystemProxyServiceFn, listNetworkServicesFn
+	readSystemProxyServiceFn = func(svc string, livePorts []int) (systemProxyState, error) {
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		var st systemProxyState
+		if p := m.service(svc); p != nil {
+			st = *p
+		} else {
+			st = m.others[svc]
+		}
+		st.Supported = true
+		st.PointsAtWhisper = systemProxyPointsAtWhisper(st.Host, st.Port, livePorts)
+		return st, nil
+	}
+	listNetworkServicesFn = func() ([]string, error) {
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		names := []string{m.current.Service}
+		for n := range m.others {
+			names = append(names, n)
+		}
+		sort.Strings(names[1:])
+		return names, nil
+	}
+	t.Cleanup(func() {
+		readSystemProxyState = readSaved
+		readSystemProxyServiceFn, listNetworkServicesFn = readServiceSaved, listSaved
+	})
 	return m
 }
 
@@ -365,6 +422,9 @@ func TestPanelStatus_EmitsTheWholeDocument(t *testing.T) {
 	if _, ok := doc["errors"].([]any); !ok {
 		t.Fatalf("errors must be an array, never null - an absent array and an empty one are "+
 			"different claims: %v", doc["errors"])
+	}
+	if _, ok := panelSub(t, doc, "identity")["keys"].([]any); !ok {
+		t.Fatalf("identity.keys must be an array, never null: %v", panelSub(t, doc, "identity")["keys"])
 	}
 	whalenet := panelSub(t, doc, "whalenet")
 	if _, ok := whalenet["peers"].([]any); !ok {

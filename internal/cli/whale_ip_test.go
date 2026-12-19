@@ -54,7 +54,7 @@ func TestWhaleIP_BothFamiliesAtOnceIsAUsageError(t *testing.T) {
 func TestWhaleIP_NoAddressIsExplainedNotBlank(t *testing.T) {
 	whaleTestIsolation(t)
 	// Point the pinned-agent file at nothing: the default path is a real file on a
-	// developer's machine, and a test that reads it is not testing this branch.
+	// developer's machine, and a test that reads it is not testing the no-address case.
 	none := t.TempDir() + "/no-such-agent"
 	var err error
 	stdout, _ := captureStd(t, func() { err = deepencli_exec(t, newWhaleIPCmd(), "--agent-file", none) })

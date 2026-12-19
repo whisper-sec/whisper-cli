@@ -71,7 +71,7 @@ func TestStoppingOneSessionLeavesTheOtherRegistered(t *testing.T) {
 	writeSessionRecord(resident)
 	writeSessionRecord(interactive)
 
-	// The terminal session ends. This is the exact sequence from the issue.
+	// The terminal session ends. This is the exact sequence that once removed the resident session's entry.
 	clearSessionRecord(interactive)
 
 	recs := readSessionRecords()

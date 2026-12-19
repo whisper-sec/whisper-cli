@@ -331,6 +331,13 @@ func whaleSSHPrincipalNote(cx context.Context, c *client.Client) string {
 	if err == nil {
 		err = envelopeError(env)
 	}
+	if err == nil {
+		_, err = env.Listing()
+	}
+	// A failed read, or one that claims success with no listing, says nothing about the ssh
+	// block, so the note keeps only the sentence that holds regardless of what the policy read
+	// says: where a login is decided. It never guesses that the block is absent, and it does
+	// not fail the command, which only prints this note beside its real output.
 	if err != nil {
 		return where
 	}

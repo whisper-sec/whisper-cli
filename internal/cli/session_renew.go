@@ -24,6 +24,7 @@ import (
 
 	"github.com/whisper-sec/whisper-cli/internal/client"
 	"github.com/whisper-sec/whisper-cli/internal/idkey"
+	"github.com/whisper-sec/whisper-cli/internal/procalive"
 	"github.com/whisper-sec/whisper-cli/internal/secfile"
 	"github.com/whisper-sec/whisper-cli/internal/wgtun"
 )
@@ -425,7 +426,8 @@ func (s *sessionSupervisor) yieldToAnotherHolder() bool {
 		// record is fresh. A pid alone can be a stranger's after a reboot.
 		renewing := rec.Renews && (rec.TunnelState == tunnelHandshaking || rec.TunnelState == tunnelDown)
 		live := probeWhisperProxy(rec.Port) || heldWithoutProxy(rec)
-		first := renewing && live && rec.PID > 0 && rec.PID < os.Getpid() && holderAlive(rec.PID)
+		first := renewing && live && rec.PID > 0 && rec.PID < os.Getpid() && holderAlive(rec.PID) &&
+			procalive.SameStart(rec.PID, rec.Started)
 		if up || first {
 			if !s.yielded {
 				s.yielded = true
@@ -712,7 +714,7 @@ func (s *sessionSupervisor) publishHolder(state, reason string, now time.Time) {
 	}
 	rec := sessionRecord{
 		Addr: s.addr, Endpoint: s.endpoint, Tier: firstNonBlank(s.tier, "wireguard"),
-		Port: s.port(), PID: os.Getpid(), TunnelState: state, TunnelSince: since.UTC(),
+		Port: s.port(), PID: os.Getpid(), Started: procalive.Self(), TunnelState: state, TunnelSince: since.UTC(),
 		TunnelReason: reason, ReconnectingAt: next, NoProxy: true, Renews: s.renew != nil,
 		Service: s.renew != nil && s.renew.supervised, PIDFileRefused: s.pidfileRefused,
 	}

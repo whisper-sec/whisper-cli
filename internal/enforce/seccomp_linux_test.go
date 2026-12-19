@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"runtime"
+	"strconv"
 	"strings"
 	"syscall"
 	"testing"
@@ -72,7 +73,7 @@ func TestSeccompProbeHelper(t *testing.T) {
 	case "status":
 		b, _ := os.ReadFile("/proc/self/status")
 		for _, l := range strings.Split(string(b), "\n") {
-			if strings.HasPrefix(l, "Seccomp:") || strings.HasPrefix(l, "NoNewPrivs:") {
+			if strings.HasPrefix(l, "Seccomp:") || strings.HasPrefix(l, "Seccomp_filters:") || strings.HasPrefix(l, "NoNewPrivs:") {
 				os.Stdout.WriteString(strings.Join(strings.Fields(l), " ") + "\n")
 			}
 		}
@@ -167,38 +168,80 @@ func TestAPartialThreadSyncIsAFailureNotASuccess(t *testing.T) {
 }
 
 func TestTheFilterIsReallyInstalled(t *testing.T) {
+	// Measured against the state this test process starts in, never an absolute: a process inside a
+	// container runtime's filter hands that filter to every child, so a child of ours reads Seccomp: 2
+	// with nothing of ours installed. The filter count is what tells "ours" from "inherited".
+	before := seccompStatus(t, readFile(t, "/proc/self/status"))
 	out, _ := runUnderFilter(t, SeccompDefault, "status")
-	if !strings.Contains(out, "Seccomp: 2") || !strings.Contains(out, "NoNewPrivs: 1") {
+	on := seccompStatus(t, out)
+	if on.mode != "2" || on.nnp != "1" {
 		t.Fatalf("/proc/self/status under the filter: %q", out)
 	}
+	if before.counted && on.filters < before.filters+1 {
+		t.Fatalf("the filter added no filter: %d attached before, %d under it (%q)", before.filters, on.filters, out)
+	}
 	off, _ := runUnderFilter(t, SeccompOff, "status")
-	if !strings.Contains(off, "Seccomp: 0") {
-		if inherited := inheritedSeccomp(t); inherited != "0" && os.Getenv("WHISPER_CI_KERNEL") == "container" {
-			t.Skipf("needs a test process with no seccomp filter of its own: this one already runs under "+
-				"Seccomp: %s (WHISPER_CI_KERNEL=container), so --seccomp=off cannot read Seccomp: 0 here; "+
-				"the filter half above passed", inherited)
+	got := seccompStatus(t, off)
+	switch {
+	case before.counted && got.counted:
+		if got.filters != before.filters || got.mode != before.mode {
+			t.Fatalf("--seccomp=off must install nothing: %q, against Seccomp: %s with %d filters before",
+				off, before.mode, before.filters)
 		}
-		t.Fatalf("--seccomp=off must install nothing: %q", off)
+	case before.mode == "0":
+		if got.mode != "0" {
+			t.Fatalf("--seccomp=off must install nothing: %q", off)
+		}
+	default:
+		t.Skipf("this kernel has no Seccomp_filters: line and the test process already runs under Seccomp: %s, "+
+			"so nothing can tell an inherited filter from one of ours; the filter half above passed", before.mode)
 	}
 }
 
-// inheritedSeccomp is this test process's own seccomp mode from /proc/self/status, before any filter of
-// ours: "0" on an unconfined host, "2" inside a container runtime that applies its own filter. Only a
-// runner that declares WHISPER_CI_KERNEL=container may skip on it; anywhere else a filter the test did
-// not expect is still a failure.
-func inheritedSeccomp(t *testing.T) string {
+// seccompState is the seccomp part of a /proc/<pid>/status: the mode, whether no_new_privs is set, and
+// the number of filters attached. counted is false on a kernel older than 5.9, which has no
+// Seccomp_filters: line.
+type seccompState struct {
+	mode, nnp string
+	filters   int
+	counted   bool
+}
+
+func seccompStatus(t *testing.T, status string) seccompState {
 	t.Helper()
-	b, err := os.ReadFile("/proc/self/status")
-	if err != nil {
-		t.Fatalf("reading /proc/self/status: %v", err)
-	}
-	for _, line := range strings.Split(string(b), "\n") {
-		if v, ok := strings.CutPrefix(line, "Seccomp:"); ok {
-			return strings.TrimSpace(v)
+	var s seccompState
+	for _, line := range strings.Split(status, "\n") {
+		k, v, ok := strings.Cut(line, ":")
+		if !ok {
+			continue
+		}
+		v = strings.TrimSpace(v)
+		switch strings.TrimSpace(k) {
+		case "Seccomp":
+			s.mode = v
+		case "NoNewPrivs":
+			s.nnp = v
+		case "Seccomp_filters":
+			n, err := strconv.Atoi(v)
+			if err != nil {
+				t.Fatalf("Seccomp_filters: %q is not a count", v)
+			}
+			s.filters, s.counted = n, true
 		}
 	}
-	t.Fatal("/proc/self/status has no Seccomp: line")
-	return ""
+	if s.mode == "" {
+		t.Fatalf("no Seccomp: line in %q", status)
+	}
+	return s
+}
+
+func readFile(t *testing.T, name string) string {
+	t.Helper()
+	b, err := os.ReadFile(name)
+	if err != nil {
+		t.Fatalf("reading %s: %v", name, err)
+	}
+	return string(b)
 }
 
 func TestTheNumbersAreTheKernelsForThisArch(t *testing.T) {

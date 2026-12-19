@@ -49,12 +49,14 @@ func newPanelCmd() *cobra.Command {
 			"                                    leave from your /128 too (needs admin rights)\n" +
 			"  whisper panel system-proxy off    put the system network settings back\n" +
 			"  whisper panel system-proxy reap   put them back if they point at a dead session\n" +
-			"  whisper panel system-proxy        show what the system settings say right now\n\n" +
+			"  whisper panel system-proxy        show what the system settings say right now\n" +
+			"  whisper panel whalenet            one JSON document: the Whalenet policy, nodes,\n" +
+			"                                    and a node's peers and ssh view (and `ask`)\n\n" +
 			"Anything the panel could not READ comes back as `unknown` with a line in `errors`,\n" +
 			"never as a confident negative: a probe that timed out is not a stopped sensor and\n" +
 			"not a dead connection.",
 	})
-	cmd.AddCommand(newPanelShowCmd(), newPanelStatusCmd(), newPanelSystemProxyCmd())
+	cmd.AddCommand(newPanelShowCmd(), newPanelStatusCmd(), newPanelSystemProxyCmd(), newPanelWhalenetCmd())
 	return cmd
 }
 
@@ -99,8 +101,9 @@ func newPanelStatusCmd() *cobra.Command {
 // machine's networking for somebody who only asked a question.
 func newPanelSystemProxyCmd() *cobra.Command {
 	opt := sysProxyEnableOptions{verifyTimeout: defaultSysProxyVerifyTimeout}
+	var rel sysProxyReleaseOptions
 	cmd := &cobra.Command{
-		Use:     "system-proxy [on|off|status|reap]",
+		Use:     "system-proxy [on|off|status|reap|release]",
 		Aliases: []string{"sysproxy"},
 		Short:   "Send Safari and other GUI apps through your Whisper egress too (macOS)",
 		Long: "GUI apps do not read ALL_PROXY. Safari, Chrome, Mail and everything else with a\n" +
@@ -111,7 +114,9 @@ func newPanelSystemProxyCmd() *cobra.Command {
 			"  whisper panel system-proxy        what the system settings say right now\n" +
 			"  whisper panel system-proxy on     point them at the live session (needs admin)\n" +
 			"  whisper panel system-proxy off    put them back\n" +
-			"  whisper panel system-proxy reap   put them back if they point at a dead session\n\n" +
+			"  whisper panel system-proxy reap   put them back if they point at a dead session\n" +
+			"  whisper panel system-proxy release  put them back only if Whisper's setting is still\n" +
+			"                                      the live one, and otherwise leave them alone\n\n" +
 			"`on` is the one that can hurt, so it proves three things before it changes anything:\n" +
 			"the session's local port answers, traffic through it leaves from your Whisper\n" +
 			"address, and a site that has no IPv6 address still loads through it. That last one\n" +
@@ -138,10 +143,12 @@ func newPanelSystemProxyCmd() *cobra.Command {
 				return runPanelSystemProxySet(false, opt)
 			case "reap", "sweep":
 				return runPanelSystemProxyReap()
+			case "release":
+				return runPanelSystemProxyRelease(rel)
 			case "dead-man", "deadman":
 				return runPanelSystemProxyDeadMan()
 			default:
-				return usageErr("system-proxy takes on, off, status, reap or dead-man, got %q", action)
+				return usageErr("system-proxy takes on, off, status, reap, release or dead-man, got %q", action)
 			}
 		},
 	}
@@ -153,6 +160,13 @@ func newPanelSystemProxyCmd() *cobra.Command {
 	cmd.Flags().DurationVar(&opt.verifyTimeout, "verify-timeout", defaultSysProxyVerifyTimeout,
 		"with on: how long to wait for proof that traffic still works after the setting is "+
 			"applied, before putting the previous settings back")
+	cmd.Flags().IntSliceVar(&rel.whisperPorts, "whisper-port", nil,
+		"with release: a loopback port Whisper serves on this Mac (repeatable), so a proxy left "+
+			"pointing at it is switched off")
+	cmd.Flags().BoolVar(&rel.previousOff, "previous-off", false,
+		"with release: hand a Whisper setting back as off rather than the recorded previous one")
+	cmd.Flags().BoolVar(&rel.sweepOnly, "sweep-only", false,
+		"with release: skip this account's record and only switch off Whisper proxies on every service")
 	return cmd
 }
 
@@ -195,6 +209,198 @@ func runPanelSystemProxyReap() error {
 	return err
 }
 
+// runPanelSystemProxyRelease hands the setting back before Whisper's own proxy goes away, which is
+// what an installer or an uninstaller must do FIRST: stop the local proxy server while the Mac
+// still points at it and every app on the machine loses the internet.
+//
+// It differs from `off` in one way, and the difference is the point. `off` is a person's
+// instruction, so on a setting Whisper no longer owns it still switches the proxy off. `release`
+// runs unattended, for every account on the Mac, so it never touches a setting Whisper did not
+// write. It works in two steps:
+//
+//  1. THE RECORD. The setting is read on the service the record names, which is where Whisper
+//     wrote it, never only on whichever service is primary now: a laptop that switched the proxy
+//     on over Wi-Fi and runs the installer on Ethernet still has the Wi-Fi setting, and stopping
+//     the agents without handing it back leaves Wi-Fi pointed at nothing. When the live setting
+//     there is still exactly Whisper's, the previous one goes back on that same service.
+//  2. THE SWEEP. Every service is then read, and an enabled SOCKS proxy on this machine's own
+//     loopback, on a port Whisper serves or wrote (a live session's port, this record's, or one
+//     the caller names with --whisper-port), is switched off with its fields cleared. This is
+//     what covers a missing or unreadable record when the live setting itself proves it is ours,
+//     and what makes a machine with several accounts end in the same place whatever order they
+//     are released in: a recorded "previous" that is itself a Whisper loopback port is never
+//     restored, because restoring it reinstates the dead proxy this exists to remove.
+//
+// The record goes only when step 1 restored it, when the live setting on its service is provably
+// not Whisper's, or when the sweep switched that service off. A read or a restore that fails
+// keeps the record and fails the command, so the caller stops before the proxy server goes and a
+// later run can still hand the setting back.
+func runPanelSystemProxyRelease(opt sysProxyReleaseOptions) error {
+	livePorts := sysProxyLivePorts(liveStatusSessions())
+	whisperPorts := map[int]bool{}
+	for _, p := range append(append([]int(nil), livePorts...), opt.whisperPorts...) {
+		if p > 0 {
+			whisperPorts[p] = true
+		}
+	}
+	isWhisperLoopback := func(host string, port int) bool {
+		return port > 0 && whisperPorts[port] && isLoopbackHost(host)
+	}
+
+	rec, hasRec := sysProxyRecord{}, false
+	if !opt.sweepOnly {
+		rec, hasRec = readSysProxyRecord()
+	}
+	recSvc := ""
+	recResolved := false
+	if hasRec {
+		whisperPorts[rec.Port] = true
+		recSvc = strings.TrimSpace(rec.Service)
+		cur, err := readSystemProxyServiceFn(recSvc, livePorts)
+		if err != nil && recSvc != "" && !sysProxyServiceExists(recSvc) {
+			// The service is gone (a USB adapter removed, a VPN uninstalled), and its proxy setting
+			// went with it: nothing of Whisper's is left there to hand back.
+			fmt.Fprintf(os.Stderr, "whisper: the network service %s that Whisper set the proxy on no longer exists\n", recSvc)
+			cur, err = systemProxyState{Supported: true, Service: recSvc}, nil
+		}
+		if err != nil {
+			return &client.ProblemError{Status: 500, Detail: "cannot read the system proxy setting on " +
+				orVal(recSvc, "this Mac's primary network service") + ", where Whisper set it, so it was left " +
+				"as it is and Whisper's record of it was kept: " + friendly(err)}
+		}
+		if recSvc == "" {
+			recSvc = cur.Service
+		}
+		if cur.Service == "" {
+			cur.Service = recSvc
+		}
+		switch {
+		case sysProxyRecordMatches(rec, cur):
+			prev := rec.Previous
+			why := describeSysProxyPrevious(prev)
+			switch {
+			case opt.previousOff:
+				prev = sysProxyPrevious{Known: true}
+				why = "the system proxy is switched off (the setting it had before was recorded by an account " +
+					"that cannot change it for the whole Mac, so it was not applied)"
+			case isWhisperLoopback(prev.Host, prev.Port):
+				prev = sysProxyPrevious{Known: true}
+				why = "the system proxy is switched off (the setting recorded as the one before was itself a " +
+					"Whisper proxy on this Mac, and putting that back would point it at nothing)"
+			}
+			if recSvc != "" {
+				prev.Service = recSvc
+			}
+			if err := restoreSystemProxyFn(prev); err != nil {
+				return &client.ProblemError{Status: 500, Detail: "putting the system proxy on " +
+					orVal(recSvc, "this Mac") + " back failed, so Whisper's record of it was kept: " + friendly(err)}
+			}
+			fmt.Fprintf(os.Stderr, "whisper: released the system proxy on %s: %s\n", orVal(recSvc, "this Mac"), why)
+			recResolved = true
+		case cur.Enabled && isWhisperLoopback(cur.Host, cur.Port):
+			// Not this record's setting, but still a Whisper proxy on this machine: the sweep below
+			// switches it off, and the record goes only once it has.
+		default:
+			fmt.Fprintf(os.Stderr, "whisper: the system proxy on %s is no longer Whisper's setting (%s); left as it is\n",
+				orVal(recSvc, "this Mac"), sysProxyStateWords(cur))
+			recResolved = true
+		}
+	} else if !opt.sweepOnly {
+		fmt.Fprintln(os.Stderr, "whisper: no record of a system proxy setting of Whisper's; checking the live settings")
+	}
+
+	swept, err := sweepWhisperSystemProxies(livePorts, isWhisperLoopback, recSvc)
+	for _, svc := range swept {
+		if hasRec && strings.EqualFold(svc, recSvc) {
+			recResolved = true
+		}
+	}
+	if err != nil {
+		return err
+	}
+	if hasRec && recResolved {
+		removeSysProxyRecord()
+		clearSysProxyVerdictCache()
+	}
+	if hasRec && !recResolved {
+		return &client.ProblemError{Status: 500, Detail: "the system proxy on " + orVal(recSvc, "this Mac") +
+			" still points at a Whisper port and could not be switched off, so Whisper's record of it was kept"}
+	}
+	return nil
+}
+
+// sweepWhisperSystemProxies switches off every service's SOCKS proxy that is enabled and points at
+// a Whisper port on this machine's loopback, and returns the services it switched off. A service
+// that cannot be read is an error only when it is the one the record names (mustRead) or the
+// primary one: those are where a Whisper setting is known or likely to be, and stopping the proxy
+// server while one of them might still point at it cuts the internet. Any other unreadable
+// service is reported and skipped.
+func sweepWhisperSystemProxies(livePorts []int, isWhisper func(string, int) bool, mustRead string) ([]string, error) {
+	services, err := listNetworkServicesFn()
+	if err != nil || len(services) == 0 {
+		// Nothing listed: fall back to the primary service, which is still a real check.
+		services = []string{""}
+	}
+	var swept []string
+	seen := map[string]bool{}
+	for _, svc := range services {
+		key := strings.ToLower(strings.TrimSpace(svc))
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
+		cur, rerr := readSystemProxyServiceFn(svc, livePorts)
+		if rerr != nil {
+			if svc == "" || (mustRead != "" && strings.EqualFold(svc, mustRead)) {
+				return swept, &client.ProblemError{Status: 500, Detail: "cannot read the system proxy setting on " +
+					orVal(svc, "this Mac's primary network service") + ", so it was left as it is: " + friendly(rerr)}
+			}
+			fmt.Fprintf(os.Stderr, "whisper: could not read the system proxy on %s, so it was not checked: %s\n", svc, friendly(rerr))
+			continue
+		}
+		name := orVal(strings.TrimSpace(svc), cur.Service)
+		if !cur.Enabled || !isWhisper(cur.Host, cur.Port) {
+			continue
+		}
+		if err := restoreSystemProxyFn(sysProxyPrevious{Known: true, Service: name}); err != nil {
+			return swept, &client.ProblemError{Status: 500, Detail: "the system proxy on " + orVal(name, "this Mac") +
+				" points at Whisper's " + panelHostPort(cur.Host, cur.Port) + " and switching it off failed: " + friendly(err)}
+		}
+		fmt.Fprintf(os.Stderr, "whisper: switched off the system proxy on %s, which pointed at Whisper's %s\n",
+			orVal(name, "this Mac"), panelHostPort(cur.Host, cur.Port))
+		swept = append(swept, name)
+	}
+	return swept, nil
+}
+
+// sysProxyServiceExists reports whether this Mac still lists the service. A listing that cannot
+// be read answers yes, so an unreadable setting is never mistaken for a missing one.
+func sysProxyServiceExists(svc string) bool {
+	services, err := listNetworkServicesFn()
+	if err != nil || len(services) == 0 {
+		return true
+	}
+	for _, s := range services {
+		if strings.EqualFold(strings.TrimSpace(s), strings.TrimSpace(svc)) {
+			return true
+		}
+	}
+	return false
+}
+
+// sysProxyReleaseOptions are release's knobs, all set by the installer rather than a person.
+type sysProxyReleaseOptions struct {
+	// whisperPorts are loopback ports other accounts' records name, so the sweep recognises them.
+	whisperPorts []int
+	// previousOff restores a matching setting to off instead of the recorded previous one. The
+	// installer sets it for an account that is not an administrator: release runs as root, and
+	// a standard user must not be able to choose a proxy for the whole Mac by editing a file in
+	// their own home.
+	previousOff bool
+	// sweepOnly skips the record and runs only the sweep: the installer's final, machine-wide step.
+	sweepOnly bool
+}
+
 // runPanelSystemProxyStatus reads the setting and renders the same sentence the panel document
 // carries, so the CLI and the panel can never say different things about the same machine.
 func runPanelSystemProxyStatus() error {
@@ -216,8 +422,10 @@ var systemProxyDrivable = systemProxySupported
 
 // The two platform writers, behind vars for the same reason readSystemProxyState is (panel_view.go).
 var (
-	writeSystemProxyFn   = writeSystemProxy
-	restoreSystemProxyFn = restoreSystemProxy
+	writeSystemProxyFn       = writeSystemProxy
+	restoreSystemProxyFn     = restoreSystemProxy
+	readSystemProxyServiceFn = readSystemProxyService
+	listNetworkServicesFn    = listNetworkServices
 )
 
 // runPanelSystemProxySet turns the system proxy on or off.

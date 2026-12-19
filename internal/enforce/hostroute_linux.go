@@ -1120,6 +1120,9 @@ func (hr *HostRoute) install(self netip.Addr) error {
 	steps = append(steps,
 		step{"bring the tunnel interface up", func() error { return r.setUp(hr.Index) }},
 		step{"route IPv6 into the tunnel", func() error { return r.addTableDefault(hr.Index, hr.Table, self, minMTU) }},
+		// Until the kernel's address work has run, a packet to the agent's address, the loopback datagram
+		// of a process on this host among them, is routed like any other and lost (awaitLocal).
+		step{"make the agent address local", func() error { return r.awaitLocal(self) }},
 	)
 	rules := hr.rules(self)
 	addRules := func(fam uint8) {

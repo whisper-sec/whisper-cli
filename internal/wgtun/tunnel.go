@@ -73,6 +73,10 @@ type Config struct {
 	// relayed east-west plane, exactly as before direct paths. Peers learned later arrive through
 	// Tunnel.SetDirectPeers.
 	Peers []Peer
+	// Nodes are every Whisper box that holds this agent's peer, the primary (Endpoint and
+	// ServerPublicKeyHex) first. Empty is the primary alone, every server before the
+	// column. A tunnel whose box goes silent moves to the next node by itself (failover.go).
+	Nodes []Node
 	// MTU for the netstack interface. 0 ⇒ a safe default (1280, the IPv6 minimum - robust
 	// across every underlay without PMTUD surprises). Conservative-emit (Postel).
 	MTU int
@@ -215,6 +219,10 @@ type Tunnel struct {
 	instance string
 	// pathsRetired is set, under pubMu, once the tunnel has begun to stop: nothing is published after.
 	pathsRetired bool
+	// pubKick wakes the publisher goroutine (publishSoon) for a started tunnel that keeps a record. The
+	// monitor's end-of-pass publish goes through it, so a disk that takes seconds over its fsync holds up
+	// the record and nothing else. Nil for a tunnel built without Start, which publishes inline.
+	pubKick chan struct{}
 	// monitorExit, when set, runs as the monitor exits and before its own record cleanup. A test seam:
 	// it lets a test hold the monitor's cleanup back and see that Stop itself removed the record first.
 	monitorExit func()

@@ -30,15 +30,49 @@ func nextRenewBackoff(cur, max time.Duration, err error) (wait, next time.Durati
 	return cur, next
 }
 
-// renewedConfig merges what a re-registration answered into the running configuration. The
-// /128 must not move: the namespace, the filter and the agent's sockets are all built on it,
-// and an answer naming a different address is refused rather than followed. The private key
-// is kept unless the control plane minted a new one, and the endpoint is resolved to the
-// literal the device needs. Direct peers stay off.
 // samePeer reports two configurations for the same box side: one endpoint and one server key.
 func samePeer(a, b wgtun.Config) bool {
 	return a.Endpoint == b.Endpoint && a.ServerPublicKeyHex == b.ServerPublicKeyHex
 }
+
+// keepActiveNode is a check-in's answer with the tunnel left on the node it is on, when that
+// node is still one of the answer's. The answer names its primary first, and after a
+// failover that is usually the node the tunnel just left because it went silent: following it
+// back would undo the move. ok is false when the answer no longer names the active node, and
+// the caller follows the answer's primary as before.
+func keepActiveNode(cur, next wgtun.Config) (wgtun.Config, bool) {
+	if !next.HasNode(cur.Primary()) {
+		return next, false
+	}
+	return next.WithNode(cur.Primary()), true
+}
+
+// resolveNodes resolves every node of c to the literal ip:port the device needs, the primary
+// first. A primary that does not resolve is an error, as it always was; an alternate that does
+// not is left out, since the tunnel works without it.
+func resolveNodes(c wgtun.Config, resolve func(string) (string, error)) ([]wgtun.Node, error) {
+	var out []wgtun.Node
+	for i, n := range c.AllNodes() {
+		ep, err := resolve(n.Endpoint)
+		if err != nil {
+			if i == 0 {
+				return nil, errors.New("could not resolve the WireGuard endpoint")
+			}
+			continue
+		}
+		out = append(out, wgtun.Node{Endpoint: ep, ServerPublicKeyHex: n.ServerPublicKeyHex})
+	}
+	if len(out) == 0 {
+		return nil, errors.New("the control plane answered without a usable tunnel")
+	}
+	return out, nil
+}
+
+// renewedConfig merges what a re-registration answered into the running configuration. The
+// /128 must not move: the namespace, the filter and the agent's sockets are all built on it,
+// and an answer naming a different address is refused rather than followed. The private key
+// is kept unless the control plane minted a new one, and every node's endpoint is resolved to
+// the literal the device needs. Direct peers stay off.
 
 func renewedConfig(cur, fresh wgtun.Config, resolve func(string) (string, error)) (wgtun.Config, error) {
 	if fresh.Address != cur.Address {
@@ -50,11 +84,12 @@ func renewedConfig(cur, fresh wgtun.Config, resolve func(string) (string, error)
 	if fresh.PrivateKeyHex == "" {
 		fresh.PrivateKeyHex = cur.PrivateKeyHex
 	}
-	ep, err := resolve(fresh.Endpoint)
+	nodes, err := resolveNodes(fresh, resolve)
 	if err != nil {
-		return wgtun.Config{}, errors.New("could not resolve the WireGuard endpoint")
+		return wgtun.Config{}, err
 	}
-	fresh.Endpoint = ep
+	fresh.Endpoint = nodes[0].Endpoint
+	fresh.Nodes = nodes
 	fresh.Peers = nil
 	if fresh.Keepalive <= 0 {
 		fresh.Keepalive = cur.Keepalive

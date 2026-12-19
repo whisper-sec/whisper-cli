@@ -594,13 +594,15 @@ func runCoverageNote(goos, enforceForm string) string {
 		return covered + " Everything from the /128: " + enforceForm
 	case "windows":
 		return covered + " The proxy as the only way out, direct dials refused: " + enforceForm
+	case "darwin":
+		return covered + " Direct dials carried to the /128 by the Whisper network extension (not yet measured on a real Mac): " + enforceForm
 	}
-	return covered + " --enforce, which sends everything from the /128, needs Linux or Windows."
+	return covered + " --enforce, which sends everything from the /128, needs Linux, Windows or macOS."
 }
 
 // runEnforceForm is the --enforce spelling of the command the person ran, for the coverage note:
 // `whisper claude` gets `whisper claude --enforce`, anything else `whisper run --enforce -- <name>`.
-// Linux needs sudo; Windows needs an elevated terminal, which no prefix can give.
+// Linux and macOS need sudo; Windows needs an elevated terminal, which no prefix can give.
 func runEnforceForm(goos, name string, viaClaude bool) string {
 	prefix, suffix := "sudo ", ""
 	if goos == "windows" {

@@ -31,5 +31,9 @@ func main() {
 	if run := enforce.ReexecEntry(os.Args); run != nil {
 		run()
 	}
+	// A macOS enforced run killed without its teardown leaves its ICMP anchor and pf reference
+	// behind; the next whisper run as root cleans up after it. It reads one directory and calls
+	// pfctl only for a dead run's record, and does nothing elsewhere or for an ordinary user.
+	enforce.SweepICMPBlocks(false)
 	os.Exit(cli.Execute())
 }

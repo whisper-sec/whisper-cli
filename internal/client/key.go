@@ -4,12 +4,16 @@
 package client
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
+	"time"
 
+	"github.com/whisper-sec/whisper-cli/internal/keychain"
 	"github.com/whisper-sec/whisper-cli/internal/privilege"
 	"github.com/whisper-sec/whisper-cli/internal/secfile"
 )
@@ -112,13 +116,14 @@ func SaveAgent(path, agent string) error {
 type KeySource string
 
 const (
-	SourceFlag   KeySource = "flag"        // --key
-	SourceBearer KeySource = "bearer-flag" // --bearer (an et_ monitor token)
-	SourceEnvKey KeySource = "WHISPER_API_KEY"
-	SourceEnvAlt KeySource = "WHISPER_KEY"
-	SourceFile   KeySource = "key-file"
-	SourcePrompt KeySource = "prompt"
-	SourceNone   KeySource = "none"
+	SourceFlag     KeySource = "flag"        // --key
+	SourceBearer   KeySource = "bearer-flag" // --bearer (an et_ monitor token)
+	SourceEnvKey   KeySource = "WHISPER_API_KEY"
+	SourceEnvAlt   KeySource = "WHISPER_KEY"
+	SourceFile     KeySource = "key-file"
+	SourceKeychain KeySource = "keychain" // the macOS login keychain
+	SourcePrompt   KeySource = "prompt"
+	SourceNone     KeySource = "none"
 )
 
 // Credential is a resolved principal: either an X-API-Key (owner key) or an et_ Bearer
@@ -140,10 +145,43 @@ type KeyLadderOptions struct {
 	KeyFile    string // override the on-disk key path; empty => DefaultKeyFile()
 	AllowEnv   bool   // consult WHISPER_API_KEY / WHISPER_KEY (default true)
 	AllowFile  bool   // consult the key file (default true)
+	// AllowKeychain consults the macOS login keychain after the key file, where
+	// `whisper login --keychain` keeps the key when the user opts in. It is off on other systems,
+	// and never consulted by a process beyond its user's reach, whose login keychain is not the user's.
+	AllowKeychain bool
 	// Prompt, when non-nil and a usable terminal exists, is called as the LAST resort.
 	// It must return the entered key (or "" if none). Leave nil for non-interactive runs.
 	Prompt func() (string, error)
 }
+
+// NoKeyFileEnv names the switch that turns the key-file and keychain rungs off for the whole
+// ladder.
+// On a shared host an automated agent with no key of its own would otherwise pick
+// up the account owner's key from DefaultKeyFile() without the command ever naming the path.
+// With the switch set the key file is never opened, the login keychain is never read and
+// the prompt never runs: the credential comes from a flag or the environment, or there is
+// none.
+const NoKeyFileEnv = "WHISPER_NO_KEY_FILE"
+
+// NoKeyFileDetail is the one line a command that needs a key prints when the switch is set
+// and no key was found. It names the switch, so the reason is never a mystery.
+const NoKeyFileDetail = "no API key: " + NoKeyFileEnv + " is set, so neither the key file nor the keychain is read; set WHISPER_API_KEY"
+
+// KeyFileDisabled reports whether WHISPER_NO_KEY_FILE is set. Liberal in what it accepts:
+// "1", "true", "yes", "on" (any case) and any other non-empty value turn it on; unset,
+// empty, "0", "false", "no" and "off" leave it off. An unrecognised value fails closed,
+// because the switch exists to keep a key out of reach.
+func KeyFileDisabled() bool {
+	switch strings.ToLower(strings.TrimSpace(os.Getenv(NoKeyFileEnv))) {
+	case "", "0", "false", "no", "off":
+		return false
+	}
+	return true
+}
+
+// readKeyFileFn is the key-file read, a variable so a test can prove the file is never
+// opened while the switch is set.
+var readKeyFileFn = secfile.ReadFileTrusted
 
 // ResolveCredential walks the key ladder in strict precedence order and returns the
 // first credential it finds:
@@ -153,12 +191,24 @@ type KeyLadderOptions struct {
 // 3. WHISPER_API_KEY env
 // 4. WHISPER_KEY env (the alias the shell CLI also honoured)
 // 5. ~/.config/whisper/key (mode-600 file)
-// 6. interactive prompt (only when opts.Prompt != nil AND it yields a value)
+// 6. the macOS login keychain (only when opts.AllowKeychain)
+// 7. interactive prompt (only when opts.Prompt != nil AND it yields a value)
 //
 // Conservative+liberal: try every place a key could legitimately live; prompt only
 // when one is offered, never an opaque hang. Returns a SourceNone credential (not an
 // error) when nothing is found - the caller renders the helpful "no key" guidance.
+//
+// WHISPER_NO_KEY_FILE (KeyFileDisabled) removes rungs 5, 6 and 7 whatever the caller asked
+// for: the file is not opened, the keychain is not read and nobody is prompted. The
+// keychain goes with the file because `whisper login --keychain` moves the same owner key
+// there; leaving it on would make the switch a no-op on such a Mac. A keyless command
+// still runs; one that needs a key renders NoKeyFileDetail.
 func ResolveCredential(opts KeyLadderOptions) (Credential, error) {
+	if KeyFileDisabled() {
+		opts.AllowFile = false
+		opts.AllowKeychain = false
+		opts.Prompt = nil
+	}
 	// 1. --bearer (an explicit monitor token wins; it pins a read-only stream).
 	if v := strings.TrimSpace(opts.FlagBearer); v != "" {
 		return Credential{Value: v, Bearer: true, Source: SourceBearer}, nil
@@ -182,7 +232,7 @@ func ResolveCredential(opts KeyLadderOptions) (Credential, error) {
 		if path == "" {
 			path = DefaultKeyFile()
 		}
-		b, err := secfile.ReadFileTrusted(path)
+		b, err := readKeyFileFn(path)
 		if err == nil {
 			if v := strings.TrimSpace(string(b)); v != "" {
 				return Credential{Value: v, Source: SourceFile}, nil
@@ -198,7 +248,19 @@ func ResolveCredential(opts KeyLadderOptions) (Credential, error) {
 			return Credential{}, fmt.Errorf("could not read the key file %s while elevated: %w (point --key-file at the real file, or run without elevation)", path, err)
 		}
 	}
-	// 6. interactive prompt (last resort).
+	// 6. the login keychain. No item, or no keychain on this OS, falls through; any other
+	// failure (a locked keychain over SSH, say) is a *KeychainError, which a caller that
+	// needs no key treats as keyless (resolveClient) and one that needs a key reports.
+	if opts.AllowKeychain && !privilege.Current().BeyondUserReach() {
+		v, err := keychainRead()
+		switch {
+		case err == nil && strings.TrimSpace(v) != "":
+			return Credential{Value: strings.TrimSpace(v), Source: SourceKeychain}, nil
+		case err != nil && !errors.Is(err, keychain.ErrNotFound) && !errors.Is(err, keychain.ErrUnsupported):
+			return Credential{}, &KeychainError{Err: err}
+		}
+	}
+	// 7. interactive prompt (last resort).
 	if opts.Prompt != nil {
 		v, err := opts.Prompt()
 		if err != nil {
@@ -209,6 +271,59 @@ func ResolveCredential(opts KeyLadderOptions) (Credential, error) {
 		}
 	}
 	return Credential{Source: SourceNone}, nil
+}
+
+// KeychainError is a login-keychain read that failed for a reason other than "no item".
+// Only a command that needs the key should fail on it; a keyless one carries on without.
+type KeychainError struct{ Err error }
+
+func (e *KeychainError) Error() string {
+	return fmt.Sprintf("could not read the Whisper key from the login keychain: %v (unlock the keychain, sign in again with 'whisper login', or pass --key)", e.Err)
+}
+
+func (e *KeychainError) Unwrap() error { return e.Err }
+
+// keychainRead reads the API key from the login keychain; a test replaces it.
+var keychainRead = cachedKeychainRead
+
+// keychainCacheTTL bounds how long one keychain answer is reused, so a command that walks the
+// ladder several times spawns /usr/bin/security once, while a long-lived process (whisper mcp)
+// still sees a sign-in or a sign-out within half a minute.
+const keychainCacheTTL = 30 * time.Second
+
+var keychainCache struct {
+	sync.Mutex
+	at  time.Time
+	v   string
+	err error
+}
+
+func cachedKeychainRead() (string, error) {
+	keychainCache.Lock()
+	defer keychainCache.Unlock()
+	if !keychainCache.at.IsZero() && time.Since(keychainCache.at) < keychainCacheTTL {
+		return keychainCache.v, keychainCache.err
+	}
+	v, err := keychain.Default().Read(context.Background())
+	keychainCache.at, keychainCache.v, keychainCache.err = time.Now(), v, err
+	return v, err
+}
+
+// ForgetKeychainRead drops the cached keychain answer; login and logout call it after they
+// change the item so the same process never reads a stale one.
+func ForgetKeychainRead() {
+	keychainCache.Lock()
+	keychainCache.at = time.Time{}
+	keychainCache.Unlock()
+}
+
+// SetKeychainReaderForTest replaces the login-keychain read for a whole test binary and
+// returns the restore. Another package's TestMain calls it so a suite run on a Mac, under
+// a scratch HOME, never asks the real keychain. Never called from production code.
+func SetKeychainReaderForTest(fn func() (string, error)) (restore func()) {
+	saved := keychainRead
+	keychainRead = fn
+	return func() { keychainRead = saved }
 }
 
 // SaveKey writes key to the key file as an owner-only file in an owner-only
@@ -227,7 +342,8 @@ func SaveKey(path, key string) error {
 	if err := secfile.MkdirAll(dir); err != nil {
 		return err
 	}
-	return secfile.WriteFile(path, []byte(strings.TrimSpace(key)))
+	// Temp-then-rename: a crash in the middle of replacing a key never leaves an empty key file.
+	return secfile.WriteFileAtomic(path, []byte(strings.TrimSpace(key)))
 }
 
 // SaveServiceKey and SaveServiceAgent are SaveKey and SaveAgent for the copies a

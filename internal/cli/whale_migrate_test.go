@@ -72,6 +72,8 @@ type aclCAS struct {
 	dropNext bool   // when set, the next write is LOST before it lands, and so is its reply
 	stomp    string // when set, another writer replaces the next write right after it lands
 	fail500  bool   // when set, the next write LANDS and is answered ok:false with status 500
+	// readNoListing makes every policy READ answer ok:true, status 200 and an empty result.
+	readNoListing bool
 }
 
 type aclWrite struct {
@@ -283,8 +285,12 @@ func migrateControlServer(t *testing.T, calls *[]migrateCall) *migrateControl {
 			_, _ = w.Write([]byte(`{"ok":true,"status":200,"result":{"columns":["key","value"],"rows":[` + a.rows() + `]}}`))
 		case op == "policy":
 			ctl.acl.mu.Lock()
-			rows := ctl.acl.rows()
+			rows, empty := ctl.acl.rows(), ctl.acl.readNoListing
 			ctl.acl.mu.Unlock()
+			if empty {
+				_, _ = w.Write([]byte(`{"ok":true,"status":200,"result":{}}`))
+				return
+			}
 			_, _ = w.Write([]byte(`{"ok":true,"status":200,"result":{"columns":["key","value"],"rows":[` + rows + `]}}`))
 		case strings.Contains(q.Query, "kind:'whale'"):
 			// Like the server: only a node registered with whale settings has a row.

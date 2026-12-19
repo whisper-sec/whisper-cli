@@ -83,6 +83,52 @@ func readSystemProxy(livePorts []int) (systemProxyState, error) {
 	return st, nil
 }
 
+// readSystemProxyService reads the SOCKS proxy on one NAMED service, which is how a release
+// judges the setting Whisper wrote: on the service the record names, not whichever one is primary
+// now. A laptop that switched the proxy on over Wi-Fi and is on Ethernet when the installer runs
+// still has the Wi-Fi setting, and that is the one that must be handed back. An empty name means
+// the primary service, as readSystemProxy has it.
+func readSystemProxyService(svc string, livePorts []int) (systemProxyState, error) {
+	svc = strings.TrimSpace(svc)
+	if svc == "" {
+		return readSystemProxy(livePorts)
+	}
+	st := systemProxyState{Supported: systemProxySupported, Service: svc}
+	out, err := runSysProxyCmd(networksetupPath, "-getsocksfirewallproxy", svc)
+	if err != nil {
+		return st, err
+	}
+	st.Enabled, st.Host, st.Port = parseSocksFirewallProxy(out)
+	st.PointsAtWhisper = systemProxyPointsAtWhisper(st.Host, st.Port, livePorts)
+	return st, nil
+}
+
+// listNetworkServices names every network service on this Mac, disabled ones included: a
+// disabled service keeps its SOCKS setting, and enabling it again brings that setting back.
+func listNetworkServices() ([]string, error) {
+	out, err := runSysProxyCmd(networksetupPath, "-listallnetworkservices")
+	if err != nil {
+		return nil, err
+	}
+	return parseNetworkServices(out), nil
+}
+
+// parseNetworkServices reads `networksetup -listallnetworkservices`: a legend line, then one
+// service per line, a disabled one prefixed with an asterisk.
+func parseNetworkServices(out string) []string {
+	var names []string
+	for i, raw := range strings.Split(out, "\n") {
+		line := strings.TrimSpace(raw)
+		if i == 0 || line == "" {
+			continue
+		}
+		if name := strings.TrimSpace(strings.TrimPrefix(line, "*")); name != "" {
+			names = append(names, name)
+		}
+	}
+	return names
+}
+
 // writeSystemProxy points the primary service's SOCKS proxy at the live local session, or turns
 // it off. The caller has already established that port is one a live session is serving; this
 // function will not invent one.

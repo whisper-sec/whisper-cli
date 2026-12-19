@@ -9,7 +9,9 @@ import (
 	"path/filepath"
 	"testing"
 
+	"github.com/whisper-sec/whisper-cli/internal/client"
 	"github.com/whisper-sec/whisper-cli/internal/enforce"
+	"github.com/whisper-sec/whisper-cli/internal/keychain"
 	"github.com/whisper-sec/whisper-cli/internal/testenv"
 )
 
@@ -47,12 +49,21 @@ func TestMain(m *testing.M) {
 	for _, k := range []string{"SUDO_USER", "SUDO_UID", "SUDO_GID", "SUDO_COMMAND", "SUDO_HOME", "PKEXEC_UID"} {
 		_ = os.Unsetenv(k)
 	}
+	// No test reads the developer's or the CI runner's real login keychain: a test that
+	// wants a keychain key stubs it itself (keychainStub).
+	_ = client.SetKeychainReaderForTest(func() (string, error) { return "", keychain.ErrNotFound }) // for the whole binary
+	// Nor does any test write to or delete from it: a test that wants a keychain stands in
+	// its own (useMemKeychain, or the darwin test's throwaway keychain).
+	keychainSupported = func() bool { return false }
 	machine, err := os.MkdirTemp("", "whisper-cli-machine-sessions-")
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "TestMain: refusing to run: no scratch machine registry:", err)
 		os.Exit(1)
 	}
 	machineSessionsDirFn = func() string { return filepath.Join(machine, "sessions") }
+	for _, f := range testMainMachine {
+		f(machine)
+	}
 	runState, err := testenv.RootRunState()
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "TestMain: refusing to run: no scratch run state for a root run:", err)
@@ -92,3 +103,8 @@ var testMainBefore []func()
 // run-state directory, before any test runs. The sensor's seams live in files the public copy
 // leaves out, so the sensor test file registers its redirect here instead of this file naming them.
 var testMainRunState []func(runState string)
+
+// testMainMachine is setup a file adds from its init for every run: each hook gets the run-wide
+// scratch machine directory, which is removed when the run ends. A seam that lives in a file the
+// public copy leaves out is redirected here, so this file never names it.
+var testMainMachine []func(machine string)

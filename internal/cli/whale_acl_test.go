@@ -33,6 +33,13 @@ type aclFixture struct {
 	acltest    string // the rows op:list{kind:'whale',view:'acltest'} returns
 	failWrite  int    // when non-zero, a policy WRITE fails with this status
 	failBody   string // the error body for that failure
+	// noListing makes a policy READ answer ok:true, status 200 and an empty result: a reply that
+	// claims success and carries nothing.
+	noListing bool
+	// writeNoListing makes a policy WRITE answer the same way: accepted, with nothing in it.
+	writeNoListing bool
+	// noListingAfterWrite makes every policy READ after the first write answer with no listing.
+	noListingAfterWrite bool
 
 	mu    sync.Mutex
 	calls []recordedCall
@@ -86,6 +93,10 @@ func (f *aclFixture) server(t *testing.T) *httptest.Server {
 					`,"detail":`+f.failBody+`}`))
 				return
 			}
+			if f.writeNoListing {
+				_, _ = w.Write(carried("policy", `"ok":true,"status":200,"result":{},"error":null`))
+				return
+			}
 			rows := f.policy
 			if f.afterWrite != "" {
 				rows = f.afterWrite
@@ -93,6 +104,10 @@ func (f *aclFixture) server(t *testing.T) *httptest.Server {
 			_, _ = w.Write(carried("policy", `"ok":true,"status":200,"result":{"columns":["key","value"],`+
 				`"rows":[`+rows+`]},"error":null`))
 		default:
+			if f.noListing || (f.noListingAfterWrite && len(f.writes()) > 0) {
+				_, _ = w.Write(carried("policy", `"ok":true,"status":200,"result":{},"error":null`))
+				return
+			}
 			_, _ = w.Write(carried("policy", `"ok":true,"status":200,"result":{"columns":["key","value"],`+
 				`"rows":[`+f.policy+`]},"error":null`))
 		}
@@ -601,5 +616,105 @@ func TestSSHNoteSaysWhatTheControlPlaneReportsAboutTheSshBlock(t *testing.T) {
 		if got := whaleSSHNoteFor("where", env); !strings.Contains(got, want) {
 			t.Fatalf("state %q: note = %q", state, got)
 		}
+	}
+}
+
+// A policy read that claims success and carries no listing never happened. Summarised, it would
+// print "none published" (or {"published":false}) and exit 0, which is a security claim nobody
+// made. show, in both forms, must fail and say why.
+func TestWhaleACLShowRefusesAReplyWithNoListing(t *testing.T) {
+	for _, argv := range [][]string{
+		{"whale", "acl", "show"},
+		{"whale", "acl", "show", "--json"},
+	} {
+		f := &aclFixture{noListing: true}
+		srv := f.server(t)
+		out, _, err := runWhaleACL(t, srv, argv...)
+		srv.Close()
+		if err == nil {
+			t.Fatalf("%v: a reply with no listing exited 0:\n%s", argv, out)
+		}
+		if strings.Contains(out, "none published") || strings.Contains(out, `"published"`) {
+			t.Fatalf("%v: a failed read was printed as a policy:\n%s", argv, out)
+		}
+		if !strings.Contains(err.Error(), "without a listing") {
+			t.Fatalf("%v: the error must say the read did not happen: %v", argv, err)
+		}
+	}
+}
+
+// The --base resolver reads the policy to decide what a write is based on. On a reply with no
+// listing it would settle on "" and send an unbased write over whatever is really there.
+func TestWhaleACLSetRefusesToWriteUnbasedOnAReplyWithNoListing(t *testing.T) {
+	f := &aclFixture{noListing: true}
+	srv := f.server(t)
+	defer srv.Close()
+
+	path := filepath.Join(t.TempDir(), "policy.hujson")
+	if err := os.WriteFile(path, []byte(`{"grants":[{"src":["group:sre"],"dst":["tag:prod"],"ip":["tcp:22"]}]}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_, _, err := runWhaleACL(t, srv, "whale", "acl", "set", path)
+	if err == nil || !strings.Contains(err.Error(), "without a listing") {
+		t.Fatalf("set must refuse on a policy read with no listing: %v", err)
+	}
+	if w := f.writes(); len(w) != 0 {
+		t.Fatalf("an unbased write went out on a read that never happened: %v", w)
+	}
+
+	if _, _, err := runWhaleACL(t, srv, "whale", "acl", "withdraw"); err == nil {
+		t.Fatal("withdraw must refuse on a policy read with no listing")
+	}
+	if w := f.writes(); len(w) != 0 {
+		t.Fatalf("an unbased withdrawal went out on a read that never happened: %v", w)
+	}
+}
+
+// A write that is accepted but answered with no listing must not be summarised as "none
+// published": the document it carried may be in force. The command reads the policy back and
+// renders that; when the read-back fails too, it says the outcome is unknown and exits non-zero.
+func TestWhaleACLSetNeverReadsAWriteReplyWithNoListingAsNoDocument(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "policy.hujson")
+	if err := os.WriteFile(path, []byte(`{"grants":[{"src":["group:sre"],"dst":["tag:prod"],"ip":["tcp:22"]}]}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	f := &aclFixture{policy: aclPublishedRows, writeNoListing: true}
+	srv := f.server(t)
+	defer srv.Close()
+	out, _, err := runWhaleACL(t, srv, "whale", "acl", "set", path, "--base", "sha256:32f4f68a5010")
+	if err != nil {
+		t.Fatalf("an accepted write whose reply was empty must render the read-back: %v", err)
+	}
+	if strings.Contains(out, "none published") || strings.Contains(out, "tenancy alone") {
+		t.Fatalf("an empty write reply was rendered as no document:\n%s", out)
+	}
+	if !strings.Contains(out, "sha256:32f4f68a5010") {
+		t.Fatalf("the read-back of the document in force was not rendered:\n%s", out)
+	}
+	if w := f.writes(); len(w) != 1 {
+		t.Fatalf("expected exactly one write, got %d", len(w))
+	}
+
+	out, _, err = runWhaleACL(t, srv, "whale", "acl", "set", path, "--base", "sha256:32f4f68a5010", "--json")
+	if err != nil {
+		t.Fatalf("--json: %v", err)
+	}
+	if !strings.Contains(out, "sha256:32f4f68a5010") || strings.Contains(out, `"result":{}`) {
+		t.Fatalf("--json emitted the empty write reply instead of the read-back:\n%s", out)
+	}
+
+	f2 := &aclFixture{policy: aclPublishedRows, writeNoListing: true, noListingAfterWrite: true}
+	srv2 := f2.server(t)
+	defer srv2.Close()
+	out, _, err = runWhaleACL(t, srv2, "whale", "acl", "set", path, "--base", "sha256:32f4f68a5010")
+	if err == nil || !strings.Contains(err.Error(), "accepted the write") {
+		t.Fatalf("an empty write reply with a failed read-back must say the outcome is unknown: %v\n%s", err, out)
+	}
+	if strings.Contains(out, "none published") {
+		t.Fatalf("rendered no document on an unknown outcome:\n%s", out)
+	}
+	if w := f2.writes(); len(w) != 1 {
+		t.Fatalf("the write must go out once and never be retried blind, got %d", len(w))
 	}
 }

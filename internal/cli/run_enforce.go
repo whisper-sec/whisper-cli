@@ -75,7 +75,8 @@ func enforcedEnv(base []string, user, home, runtimeDir, addr string) []string {
 // `--enforce` with. The agent is not started: asking for enforcement and silently getting
 // the proxy variables instead would be the worst possible answer.
 func enforceUnsupported(goos string) error {
-	return usageErr("--enforce needs Linux (a network namespace) or Windows (filtering-platform rules); it is not "+
+	return usageErr("--enforce needs Linux (a network namespace), Windows (filtering-platform rules) or macOS (the "+
+		"Whisper network extension); it is not "+
 		"available on %s yet, so the command was not started. Without --enforce, `whisper run` sets the proxy "+
 		"variables, which carry the TCP of every tool that honours them; UDP and direct dials leave from this host's own address", goos)
 }
@@ -95,6 +96,26 @@ func windowsEnforcedEnv(base []string, endpoint, addr string, runPID int) []stri
 		out = append(out, kv)
 	}
 	return append(out, enforcedAddrEnv+"="+addr, "WHISPER_RUN="+strconv.Itoa(runPID))
+}
+
+// darwinEnforcedEnv is an enforced agent's environment on macOS. The agent
+// shares the host's loopback, so, unlike on Linux, the proxy variables are set: a tool that honours
+// them reaches the run's proxy directly and can hand it a name, resolved inside the tunnel, instead
+// of an address it resolved first. A dial that ignores them is carried by the network extension to
+// the same proxy, so nothing is lost either way. NO_PROXY is removed (a host listed there would be
+// dialled directly, which the extension carries anyway, so it only hides the intent), the account
+// the agent runs as is put back as enforcedEnv does, the /128 is marked for `whisper ip`, and
+// WHISPER_RUN names this run for the host sensor.
+func darwinEnforcedEnv(base []string, user, home, endpoint, addr string, runPID int) []string {
+	out := make([]string, 0, len(base)+12)
+	for _, kv := range proxyInjectedEnv(enforcedEnv(base, user, home, "", addr), endpoint) {
+		k, _, _ := strings.Cut(kv, "=")
+		if strings.EqualFold(k, "NO_PROXY") || strings.EqualFold(k, "WHISPER_RUN") {
+			continue
+		}
+		out = append(out, kv)
+	}
+	return append(out, "WHISPER_RUN="+strconv.Itoa(runPID))
 }
 
 // proxyPortOf is the loopback port of the local proxy endpoint (socks5h://127.0.0.1:<port>), the

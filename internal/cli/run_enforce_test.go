@@ -53,7 +53,7 @@ func TestEnforcedEnvDropsProxiesAndSudoAndRestoresTheUser(t *testing.T) {
 }
 
 func TestEnforceIsRefusedWithASentenceWhereThereAreNoNamespaces(t *testing.T) {
-	err := enforceUnsupported("darwin")
+	err := enforceUnsupported("freebsd")
 	if err == nil || !strings.Contains(err.Error(), "needs Linux") || !strings.Contains(err.Error(), "Windows") ||
 		!strings.Contains(err.Error(), "not started") {
 		t.Fatalf("unsupported platform error: %v", err)
@@ -124,5 +124,39 @@ func TestABorrowedIdentityKeyIsPreferredAndProvesPossession(t *testing.T) {
 	}
 	if _, ok := args["identity_public_key"]; ok {
 		t.Fatal("with nothing to borrow, the sudo context must not mint a key of its own")
+	}
+}
+
+// macOS shares the host's loopback, so the proxy variables point at the run's proxy (a tool that
+// honours them hands it a name), NO_PROXY and a forged mark or run id are replaced, and the agent's
+// own account is put back over sudo's.
+func TestDarwinEnforcedEnvPointsAtTheRunsProxyAndMarksTheRun(t *testing.T) {
+	base := []string{"PATH=/usr/bin", "HOME=/var/root", "USER=root", "SUDO_USER=ann", "NO_PROXY=example.com",
+		"no_proxy=example.com", "ALL_PROXY=socks5h://evil:1", "WHISPER_RUN=1", enforcedAddrEnv + "=2a04:2a01::bad"}
+	got := darwinEnforcedEnv(base, "ann", "/Users/ann", "socks5h://127.0.0.1:41000", "2a04:2a01::42", 4242)
+	m := envMap(got)
+	want := map[string]string{
+		"PATH": "/usr/bin", "HOME": "/Users/ann", "USER": "ann", "LOGNAME": "ann",
+		"ALL_PROXY": "socks5h://127.0.0.1:41000", "all_proxy": "socks5h://127.0.0.1:41000",
+		"HTTPS_PROXY": "http://127.0.0.1:41000", "HTTP_PROXY": "http://127.0.0.1:41000", "NODE_USE_ENV_PROXY": "1",
+		enforcedAddrEnv: "2a04:2a01::42", "WHISPER_RUN": "4242",
+	}
+	for k, v := range want {
+		if m[k] != v {
+			t.Errorf("%s = %q, want %q", k, m[k], v)
+		}
+	}
+	for _, k := range []string{"NO_PROXY", "no_proxy", "SUDO_USER", "XDG_RUNTIME_DIR"} {
+		if _, ok := m[k]; ok {
+			t.Errorf("%s survived: %q", k, got)
+		}
+	}
+	seen := map[string]int{}
+	for _, kv := range got {
+		k, _, _ := strings.Cut(kv, "=")
+		seen[k]++
+		if seen[k] > 1 {
+			t.Errorf("%s is set twice: %q", k, got)
+		}
 	}
 }

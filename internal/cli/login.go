@@ -6,6 +6,7 @@ package cli
 import (
 	"bufio"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -17,6 +18,8 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/whisper-sec/whisper-cli/internal/client"
+	"github.com/whisper-sec/whisper-cli/internal/keychain"
+	"github.com/whisper-sec/whisper-cli/internal/secfile"
 )
 
 // --- login -----------------------------------------------------------------------
@@ -29,8 +32,11 @@ var deviceFlowFn = runDeviceFlow
 
 func newLoginCmd() *cobra.Command {
 	var (
-		web    bool
-		manual bool
+		web        bool
+		manual     bool
+		toKeychain bool
+		migrate    bool
+		noBrowser  bool
 	)
 	cmd := &cobra.Command{
 		Use:   "login [key]",
@@ -45,11 +51,37 @@ func newLoginCmd() *cobra.Command {
 			"  whisper login {key}           # save a key non-interactively\n" +
 			"  whisper login -               # read the key from stdin (keeps it off the command line)\n" +
 			"  whisper login --web           # force the browser device flow (no prompt)\n" +
-			"  whisper login --manual        # force the manual key prompt",
+			"  whisper login --manual        # force the manual key prompt\n\n" +
+			"On macOS, --keychain keeps the key in your login keychain instead of the key file,\n" +
+			"and removes the key file once the keychain holds the key. That keeps it encrypted at\n" +
+			"rest; like the key file, any program running as you can still read it (through\n" +
+			"/usr/bin/security), with no prompt. If the keychain will not take the key, it goes to\n" +
+			"the key file and login says so. --migrate moves a key file you already have into the\n" +
+			"keychain without signing in again. With --json, sign-in\n" +
+			"reports each step as one JSON object per line on stdout (the Whisper app reads them);\n" +
+			"the key itself is never printed.\n\n" +
+			"  whisper login --web --json --no-browser              # what the Whisper app runs\n" +
+			"  whisper login --migrate                              # key file -> login keychain",
 		Args: cobra.MaximumNArgs(1),
-		RunE: func(cmd *cobra.Command, args []string) error {
+		RunE: func(cmd *cobra.Command, args []string) (err error) {
+			lo = loginOptions{keychain: toKeychain || migrate, noBrowser: noBrowser, json: g.jsonOut, out: cmd.OutOrStdout()}
+			defer func() {
+				if err != nil {
+					lo.emitError(err)
+				}
+				lo = loginOptions{}
+			}()
 			if web && manual {
 				return usageErr("choose at most one of --web / --manual")
+			}
+			if migrate && (len(args) == 1 || web || manual) {
+				return usageErr("--migrate moves the key you already have; it takes no key, --web or --manual")
+			}
+			if lo.keychain && !keychainSupported() {
+				return usageErr("--keychain and --migrate keep the key in the macOS login keychain, which this system does not have; plain 'whisper login' saves it to the key file")
+			}
+			if migrate {
+				return migrateKeyFile()
 			}
 
 			// A managed host can switch interactive sign-in off. Saving a key you
@@ -119,6 +151,9 @@ func newLoginCmd() *cobra.Command {
 	cmd.Flags().BoolVar(&web, "web", false, "force the browser sign-in (device flow) - useful with no key on hand")
 	cmd.Flags().BoolVar(&web, "device", false, "alias for --web (the RFC 8628 device flow)")
 	cmd.Flags().BoolVar(&manual, "manual", false, "force the manual API-key prompt instead of the browser sign-in")
+	cmd.Flags().BoolVar(&toKeychain, "keychain", false, "macOS: keep the key in the login keychain (encrypted at rest; readable by your own programs) and remove the key file")
+	cmd.Flags().BoolVar(&migrate, "migrate", false, "macOS: move the existing key file into the login keychain (no sign-in)")
+	cmd.Flags().BoolVar(&noBrowser, "no-browser", false, "do not open a browser for the device flow; print (or, with --json, report) the URL only")
 	_ = cmd.Flags().MarkHidden("device") // keep --help tidy; --web is the documented name
 	return cmd
 }
@@ -186,13 +221,20 @@ func runDeviceFlow(consoleURL string, timeout time.Duration) (string, error) {
 
 	// Tell the user exactly what to do (on stderr - stdout stays clean), then make a
 	// best-effort attempt to open the browser. A failed open is fine: the URL is printed.
+	// The device_code is the secret half and is never reported; the user code is meant to
+	// be shown.
 	openURL := auth.OpenURL()
+	lo.emit(loginEvent{Event: "code", UserCode: auth.UserCode, VerificationURI: auth.VerificationURI,
+		OpenURL: openURL, ExpiresIn: int(auth.Lifetime().Seconds()), Interval: int(auth.PollInterval().Seconds())})
 	fmt.Fprintf(os.Stderr, "whisper: open %s to authorize (code: %s)\n", openURL, auth.UserCode)
-	if err := openBrowser(openURL); errors.Is(err, errBrowserWhilePrivileged) {
+	if lo.noBrowser {
+		// The caller (the Whisper app) opens the page itself, in the user's own session.
+	} else if err := openBrowser(openURL); errors.Is(err, errBrowserWhilePrivileged) {
 		fmt.Fprintln(os.Stderr, privilegedNoBrowserNote)
 	} else if err != nil {
 		fmt.Fprintln(os.Stderr, "whisper: couldn't open a browser automatically - open the URL above by hand")
 	}
+	lo.emit(loginEvent{Event: "waiting"})
 	fmt.Fprintln(os.Stderr, "whisper: waiting for approval…")
 
 	// Poll until the console approves (the deadline is its expires_in, not our per-call
@@ -216,9 +258,6 @@ func deviceCallTimeout(timeout time.Duration) time.Duration {
 	return client.DeviceClientTimeout
 }
 
-// saveAndVerify writes the key to the key file (mode 600) and verifies it with a quick
-// op:list. A saved-but-unverified key is still saved (fail-soft) - verification failure
-// is reported but is not fatal, exactly like the prior behaviour.
 // readKeyStdin reads the key `whisper login -` was given on stdin: the first non-blank line,
 // trimmed. A key is short, so the read is bounded; nothing it reads is ever echoed back.
 func readKeyStdin(r io.Reader) (string, error) {
@@ -237,6 +276,9 @@ func readKeyStdin(r io.Reader) (string, error) {
 	return "", usageErr("no key on stdin - usage: echo {key} | whisper login - (get one at %s)", apiKeysURL())
 }
 
+// saveAndVerify writes the key to the key file (mode 600), or with --keychain to the login
+// keychain, and verifies it with a quick op:list. A saved-but-unverified key is still saved
+// (fail-soft) - verification failure is reported but is not fatal.
 func saveAndVerify(key string) error {
 	if key == "" {
 		return usageErr("no key supplied - usage: whisper login <key> (get one at %s)", apiKeysURL())
@@ -245,10 +287,30 @@ func saveAndVerify(key string) error {
 	if path == "" {
 		path = client.DefaultKeyFile()
 	}
-	if err := client.SaveKey(path, key); err != nil {
-		return fmt.Errorf("could not save the key to %s: %w", path, err)
+	ev := loginEvent{Event: "signed_in", Store: "key-file"}
+	stored := false
+	if lo.keychain {
+		removed, err := storeInKeychain(key, path)
+		if err == nil {
+			stored = true
+			ev.Store, ev.KeyFileRemoved = "keychain", removed
+			fmt.Fprintln(os.Stderr, "whisper: key saved to your login keychain")
+			if removed {
+				fmt.Fprintf(os.Stderr, "whisper: removed the old key file %s\n", path)
+			}
+		} else {
+			// The keychain would not take it. A key that was just minted must not be lost, so
+			// it goes to the key file instead and the run says so (and keeps exit 0).
+			ev.Warning, ev.Message = "keychain_unavailable", err.Error()
+			fmt.Fprintf(os.Stderr, "whisper: %v; keeping the key in the key file instead\n", err)
+		}
 	}
-	fmt.Fprintf(os.Stderr, "whisper: key saved to %s\n", path)
+	if !stored {
+		if err := client.SaveKey(path, key); err != nil {
+			return fmt.Errorf("could not save the key to %s: %w", path, err)
+		}
+		fmt.Fprintf(os.Stderr, "whisper: key saved to %s\n", path)
+	}
 
 	// Verify (fail-soft: a saved-but-unverified key is still saved).
 	c := client.New(client.Config{
@@ -260,10 +322,136 @@ func saveAndVerify(key string) error {
 	defer cancel()
 	if _, err := accountListing(c, cx); err != nil {
 		fmt.Fprintln(os.Stderr, "whisper: saved - but the control plane didn't accept it yet (check the key / connectivity)")
+		lo.emit(ev)
 		return nil
 	}
+	ev.Verified = true
+	lo.emit(ev)
 	fmt.Fprintln(os.Stderr, "whisper: key saved and verified")
 	return nil
+}
+
+// --- the login keychain ------------------------------------------------
+
+// keychainSupported and loginKeychain are seams: a test on any OS stands in an in-memory
+// keychain. In production the item is the login keychain's API-key item, which only
+// /usr/bin/security is trusted to read: encrypted at rest, readable by the user's own
+// processes without a prompt, never protected from them.
+var (
+	keychainSupported = keychain.Supported
+	loginKeychain     = keychain.Default
+)
+
+// storeInKeychain writes key to the login keychain and, once it reads back, removes the key
+// file at path so the Mac holds the key in one place. It reports whether a file was removed.
+// A failed write leaves the earlier keychain item and the key file as they were. A key file
+// that cannot be removed is an error: the point is that it is gone.
+func storeInKeychain(key, path string) (bool, error) {
+	cx, cancel := context.WithTimeout(context.Background(), keychainCallBudget)
+	defer cancel()
+	defer client.ForgetKeychainRead()
+	if err := loginKeychain().Write(cx, key); err != nil {
+		return false, fmt.Errorf("could not keep the key in your login keychain: %w", err)
+	}
+	switch err := os.Remove(path); {
+	case err == nil:
+		return true, nil
+	case errors.Is(err, os.ErrNotExist):
+		return false, nil
+	default:
+		return false, fmt.Errorf("the key is in your login keychain, but the old key file %s could not be removed: %w", path, err)
+	}
+}
+
+// keychainCallBudget bounds one keychain step. No read prompts (the item trusts the tool
+// that reads it), but a locked keychain may ask to be unlocked during a write.
+const keychainCallBudget = 2 * time.Minute
+
+// migrateKeyFile moves an existing key file into the login keychain with no sign-in: the
+// first run of the Whisper app on a Mac that signed in from the terminal before.
+func migrateKeyFile() error {
+	path := g.keyFile
+	if path == "" {
+		path = client.DefaultKeyFile()
+	}
+	raw, err := secfile.ReadFileTrusted(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return usageErr("no key file at %s to move into the keychain; sign in with 'whisper login --keychain'", path)
+	}
+	if err != nil {
+		return fmt.Errorf("could not read the key file %s: %w", path, err)
+	}
+	key := strings.TrimSpace(string(raw))
+	if key == "" {
+		return usageErr("the key file %s is empty; sign in with 'whisper login --keychain'", path)
+	}
+	removed, err := storeInKeychain(key, path)
+	if err != nil {
+		return err
+	}
+	fmt.Fprintf(os.Stderr, "whisper: moved the key from %s into your login keychain\n", path)
+	lo.emit(loginEvent{Event: "migrated", Store: "keychain", KeyFileRemoved: removed})
+	return nil
+}
+
+// --- machine-readable sign-in (--json) ---------------------------------------------------
+
+// loginOptions is one login run's choices. It is package state, like g, set at the top of
+// RunE and cleared when it returns.
+type loginOptions struct {
+	keychain  bool
+	noBrowser bool
+	json      bool
+	out       io.Writer
+}
+
+var lo loginOptions
+
+// loginEvent is one line of `whisper login --json`. It never carries the API key or the
+// device_code; the user code is the half meant to be shown.
+type loginEvent struct {
+	Event           string `json:"event"`
+	UserCode        string `json:"user_code,omitempty"`
+	VerificationURI string `json:"verification_uri,omitempty"`
+	OpenURL         string `json:"open_url,omitempty"`
+	ExpiresIn       int    `json:"expires_in,omitempty"`
+	Interval        int    `json:"interval,omitempty"`
+	Store           string `json:"store,omitempty"`
+	KeyFileRemoved  bool   `json:"key_file_removed,omitempty"`
+	Verified        bool   `json:"verified,omitempty"`
+	KeychainRemoved bool   `json:"keychain_item_removed,omitempty"`
+	// Warning names a step that degraded without failing the run: "keychain_unavailable"
+	// when --keychain could not store the key and it went to the key file instead.
+	Warning string `json:"warning,omitempty"`
+	Code    string `json:"code,omitempty"`
+	Message string `json:"message,omitempty"`
+}
+
+func (o loginOptions) emit(ev loginEvent) {
+	if !o.json || o.out == nil {
+		return
+	}
+	b, err := json.Marshal(ev)
+	if err != nil {
+		return
+	}
+	_, _ = o.out.Write(append(b, '\n'))
+}
+
+// emitError reports a failed run as its last line, with a stable code the app can branch on.
+func (o loginOptions) emitError(err error) {
+	code := "failed"
+	var pe *client.ProblemError
+	var ue *usageError
+	switch {
+	case errors.As(err, &pe) && pe.Status == 410:
+		code = "expired"
+	case errors.As(err, &pe) && pe.Status == 408:
+		code = "timeout"
+	case errors.As(err, &ue):
+		code = "usage"
+	}
+	o.emit(loginEvent{Event: "error", Code: code, Message: err.Error()})
 }
 
 // --- config ----------------------------------------------------------------------
@@ -278,11 +466,12 @@ func newConfigCmd() *cobra.Command {
 		Args: cobraNoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			opts := client.KeyLadderOptions{
-				FlagKey:    g.key,
-				FlagBearer: g.bearer,
-				KeyFile:    g.keyFile,
-				AllowEnv:   true,
-				AllowFile:  true,
+				FlagKey:       g.key,
+				FlagBearer:    g.bearer,
+				KeyFile:       g.keyFile,
+				AllowEnv:      true,
+				AllowFile:     true,
+				AllowKeychain: true,
 			}
 			cred, _ := client.ResolveCredential(opts)
 			keyFile := g.keyFile

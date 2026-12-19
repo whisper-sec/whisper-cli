@@ -443,7 +443,8 @@ var connectVia = func(opts guidedOptions, gio guidedIO, choice agentChoice) erro
 	// A choice may carry only a NAME (an explicit --agent on the guided front
 	// door, or an op:list row with no address column) - resolve it through the
 	// SHARED resolver so op:connect gets the /128/id it understands. The common
-	// picker path (addr set) passes through with zero extra round-trips. The
+	// picker path, where the choice already carries its address, passes through
+	// with zero extra round-trips. The
 	// choice is always explicit here (picked or flagged), never the persisted
 	// file, so the stale-file fallback does not apply.
 	rawSel := firstNonBlank(choice.addr, choice.name)

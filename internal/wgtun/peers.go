@@ -1461,7 +1461,8 @@ func (t *Tunnel) reconcileDirectPeersAt(before, now time.Time, seen map[string]t
 
 	// Publish what the device just told us, so the surfaces in other processes report the path a
 	// packet is actually taking rather than the one the control plane offered (see pathstate.go).
-	t.publishPaths()
+	// Off this goroutine: the write ends in an fsync, and the pass must not wait on a disk.
+	t.publishSoon()
 }
 
 // promoteChecked writes a promotion and reads it back, under the peer-write lock and only while the

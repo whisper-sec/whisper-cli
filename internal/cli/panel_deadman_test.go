@@ -607,3 +607,244 @@ func TestPanelSystemProxyOff_OnASettingWhisperNoLongerOwnsJustSwitchesOff(t *tes
 		t.Fatal("`off` did not switch the proxy off")
 	}
 }
+
+// --- "release" hands back only what is still Whisper's -------------------------------------------
+
+// TestPanelSystemProxyRelease_PutsThePreviousSettingBack: the installer's first migration step. The
+// live setting is still the one Whisper wrote, so the previous one (a corporate proxy) comes back
+// exactly, and the record goes.
+func TestPanelSystemProxyRelease_PutsThePreviousSettingBack(t *testing.T) {
+	panelIsolation(t)
+	deepencli_globals(t, globalFlags{})
+	stubProbe(t, true, nil)
+	mac := (&panelSysProxyMac{current: systemProxyState{
+		Supported: true, Enabled: true, Host: "127.0.0.1", Port: 55312, Service: "Wi-Fi",
+	}}).install(t)
+	writeSessionRecord(ownedSession("2a04:2a01:9::abcd", "socks5h://127.0.0.1:55312", "wireguard"))
+	writeSysProxyRecord(sysProxyRecord{
+		Service: "Wi-Fi", Host: "127.0.0.1", Port: 55312,
+		Previous: sysProxyPrevious{Known: true, Enabled: true, Host: "proxy.corp.example", Port: 1080, Service: "Wi-Fi"},
+	})
+
+	if err := runPanelSystemProxyRelease(sysProxyReleaseOptions{}); err != nil {
+		t.Fatalf("system-proxy release: %v", err)
+	}
+	got := mac.restores()
+	if len(got) != 1 || !got[0].Enabled || got[0].Host != "proxy.corp.example" || got[0].Port != 1080 {
+		t.Fatalf("release did not put the previous setting back exactly: restores=%+v writes=%v", got, mac.writes())
+	}
+	if len(mac.writes()) != 0 {
+		t.Fatalf("release wrote the setting instead of restoring it: %v", mac.writes())
+	}
+	if _, ok := readSysProxyRecord(); ok {
+		t.Fatal("release kept the record")
+	}
+}
+
+// TestPanelSystemProxyRelease_LeavesASettingWhisperNoLongerOwnsAlone is where release and off part:
+// off switches a foreign setting off because a person asked; release runs unattended for every
+// account, so it must leave the person's own proxy exactly as it is.
+func TestPanelSystemProxyRelease_LeavesASettingWhisperNoLongerOwnsAlone(t *testing.T) {
+	panelIsolation(t)
+	deepencli_globals(t, globalFlags{})
+	stubProbe(t, true, nil)
+	mac := (&panelSysProxyMac{current: systemProxyState{
+		Supported: true, Enabled: true, Host: "proxy.corp.example", Port: 1080, Service: "Wi-Fi",
+	}}).install(t)
+	writeSysProxyRecord(sysProxyRecord{
+		Service: "Wi-Fi", Host: "127.0.0.1", Port: 55312,
+		Previous: sysProxyPrevious{Known: true, Enabled: true, Host: "old.example", Port: 3128},
+	})
+
+	if err := runPanelSystemProxyRelease(sysProxyReleaseOptions{}); err != nil {
+		t.Fatalf("system-proxy release: %v", err)
+	}
+	if len(mac.restores()) != 0 || len(mac.writes()) != 0 {
+		t.Fatalf("release touched a setting Whisper does not own: restores=%+v writes=%v", mac.restores(), mac.writes())
+	}
+	if !mac.current.Enabled || mac.current.Host != "proxy.corp.example" {
+		t.Fatalf("the person's proxy changed: %+v", mac.current)
+	}
+	if _, ok := readSysProxyRecord(); ok {
+		t.Fatal("release kept a record for a setting Whisper no longer owns")
+	}
+}
+
+// TestPanelSystemProxyRelease_NoRecordIsNothingToDo: an account that never switched it on.
+func TestPanelSystemProxyRelease_NoRecordIsNothingToDo(t *testing.T) {
+	panelIsolation(t)
+	deepencli_globals(t, globalFlags{})
+	mac := (&panelSysProxyMac{current: systemProxyState{
+		Supported: true, Enabled: true, Host: "proxy.corp.example", Port: 1080, Service: "Wi-Fi",
+	}}).install(t)
+	if err := runPanelSystemProxyRelease(sysProxyReleaseOptions{}); err != nil {
+		t.Fatalf("system-proxy release with no record: %v", err)
+	}
+	if len(mac.restores()) != 0 || len(mac.writes()) != 0 {
+		t.Fatalf("release changed something with no record: restores=%+v writes=%v", mac.restores(), mac.writes())
+	}
+}
+
+// TestPanelSystemProxyRelease_AFailedRestoreFailsAndKeepsTheRecord: the migration must stop before
+// the proxy server goes, and a later run must still be able to hand the setting back.
+func TestPanelSystemProxyRelease_AFailedRestoreFailsAndKeepsTheRecord(t *testing.T) {
+	panelIsolation(t)
+	deepencli_globals(t, globalFlags{})
+	stubProbe(t, true, nil)
+	mac := (&panelSysProxyMac{current: systemProxyState{
+		Supported: true, Enabled: true, Host: "127.0.0.1", Port: 55312, Service: "Wi-Fi",
+	}, restoreErr: errors.New("networksetup refused")}).install(t)
+	writeSessionRecord(ownedSession("2a04:2a01:9::abcd", "socks5h://127.0.0.1:55312", "wireguard"))
+	writeSysProxyRecord(sysProxyRecord{
+		Service: "Wi-Fi", Host: "127.0.0.1", Port: 55312,
+		Previous: sysProxyPrevious{Known: true, Enabled: false},
+	})
+	if err := runPanelSystemProxyRelease(sysProxyReleaseOptions{}); err == nil {
+		t.Fatal("release reported success after the restore failed")
+	}
+	if _, ok := readSysProxyRecord(); !ok {
+		t.Fatal("a failed release dropped the record, so nothing can hand the setting back later")
+	}
+	_ = mac
+}
+
+// TestPanelSystemProxyRelease_ReadsTheServiceWhisperWroteNotThePrimaryOne is the laptop that
+// switched the proxy on over Wi-Fi and runs the migration on Ethernet. The Wi-Fi setting is the one
+// Whisper wrote and the one that must come back, or Wi-Fi is left pointing at a proxy the
+// migration is about to stop; the record goes only once it has.
+func TestPanelSystemProxyRelease_ReadsTheServiceWhisperWroteNotThePrimaryOne(t *testing.T) {
+	panelIsolation(t)
+	deepencli_globals(t, globalFlags{})
+	stubProbe(t, true, nil)
+	mac := (&panelSysProxyMac{
+		current: systemProxyState{Supported: true, Service: "Ethernet"},
+		others:  map[string]systemProxyState{"Wi-Fi": {Enabled: true, Host: "127.0.0.1", Port: 55312}},
+	}).install(t)
+	writeSysProxyRecord(sysProxyRecord{
+		Service: "Wi-Fi", Host: "127.0.0.1", Port: 55312,
+		Previous: sysProxyPrevious{Known: true, Enabled: true, Host: "proxy.corp.example", Port: 1080, Service: "Wi-Fi"},
+	})
+
+	if err := runPanelSystemProxyRelease(sysProxyReleaseOptions{}); err != nil {
+		t.Fatalf("system-proxy release: %v", err)
+	}
+	got := mac.restores()
+	if len(got) != 1 || got[0].Service != "Wi-Fi" || !got[0].Enabled || got[0].Host != "proxy.corp.example" {
+		t.Fatalf("release did not hand the Wi-Fi setting back on Wi-Fi: restores=%+v", got)
+	}
+	if wifi := mac.others["Wi-Fi"]; wifi.Host != "proxy.corp.example" || wifi.Port != 1080 {
+		t.Fatalf("Wi-Fi still carries Whisper's setting: %+v", wifi)
+	}
+	if mac.current.Enabled || mac.current.Host != "" {
+		t.Fatalf("Ethernet, which Whisper never touched, changed: %+v", mac.current)
+	}
+	if _, ok := readSysProxyRecord(); ok {
+		t.Fatal("release kept the record after handing the setting back")
+	}
+}
+
+// TestPanelSystemProxyRelease_AFailedRestoreOnTheRecordedServiceKeepsTheRecord: the same laptop,
+// and networksetup refuses. The record is the only thing that can still fix Wi-Fi later.
+func TestPanelSystemProxyRelease_AFailedRestoreOnTheRecordedServiceKeepsTheRecord(t *testing.T) {
+	panelIsolation(t)
+	deepencli_globals(t, globalFlags{})
+	stubProbe(t, true, nil)
+	(&panelSysProxyMac{
+		current:    systemProxyState{Supported: true, Service: "Ethernet"},
+		others:     map[string]systemProxyState{"Wi-Fi": {Enabled: true, Host: "127.0.0.1", Port: 55312}},
+		restoreErr: errors.New("networksetup refused"),
+	}).install(t)
+	writeSysProxyRecord(sysProxyRecord{Service: "Wi-Fi", Host: "127.0.0.1", Port: 55312,
+		Previous: sysProxyPrevious{Known: true}})
+	if err := runPanelSystemProxyRelease(sysProxyReleaseOptions{}); err == nil {
+		t.Fatal("release reported success after the restore on Wi-Fi failed")
+	}
+	if _, ok := readSysProxyRecord(); !ok {
+		t.Fatal("a failed release dropped the record")
+	}
+}
+
+// TestPanelSystemProxyRelease_NoRecordButTheLiveSettingIsALiveSessionsPort: the record is missing
+// or unreadable, yet the live setting points at the port a Whisper session is serving. That is
+// Whisper's setting on its face, and stopping the session under it cuts the internet.
+func TestPanelSystemProxyRelease_NoRecordButTheLiveSettingIsALiveSessionsPort(t *testing.T) {
+	panelIsolation(t)
+	deepencli_globals(t, globalFlags{})
+	stubProbe(t, true, nil)
+	mac := (&panelSysProxyMac{current: systemProxyState{
+		Supported: true, Enabled: true, Host: "127.0.0.1", Port: 55312, Service: "Wi-Fi",
+	}}).install(t)
+	writeSessionRecord(ownedSession("2a04:2a01:9::abcd", "socks5h://127.0.0.1:55312", "wireguard"))
+
+	if err := runPanelSystemProxyRelease(sysProxyReleaseOptions{}); err != nil {
+		t.Fatalf("system-proxy release: %v", err)
+	}
+	if mac.current.Enabled || mac.current.Host != "" || mac.current.Port != 0 {
+		t.Fatalf("a proxy on a live Whisper port was left on with no record: %+v", mac.current)
+	}
+}
+
+// TestPanelSystemProxyRelease_NoRecordAndAnUnknownLoopbackPortIsLeft: a loopback proxy on a port
+// nothing says is Whisper's (somebody's own `ssh -D`) is not ours to switch off.
+func TestPanelSystemProxyRelease_NoRecordAndAnUnknownLoopbackPortIsLeft(t *testing.T) {
+	panelIsolation(t)
+	deepencli_globals(t, globalFlags{})
+	mac := (&panelSysProxyMac{current: systemProxyState{
+		Supported: true, Enabled: true, Host: "127.0.0.1", Port: 9050, Service: "Wi-Fi",
+	}}).install(t)
+	if err := runPanelSystemProxyRelease(sysProxyReleaseOptions{whisperPorts: []int{1080}}); err != nil {
+		t.Fatalf("system-proxy release: %v", err)
+	}
+	if len(mac.restores()) != 0 || !mac.current.Enabled {
+		t.Fatalf("release switched off a loopback proxy that is not Whisper's: %+v", mac.current)
+	}
+}
+
+// TestPanelSystemProxyRelease_PreviousOffIgnoresTheRecordedPrevious: the installer runs release as
+// root for an account that is not an administrator. Its record is a file that account controls,
+// so the previous setting in it is not applied machine-wide: a matching Whisper setting goes off.
+func TestPanelSystemProxyRelease_PreviousOffIgnoresTheRecordedPrevious(t *testing.T) {
+	panelIsolation(t)
+	deepencli_globals(t, globalFlags{})
+	mac := (&panelSysProxyMac{current: systemProxyState{
+		Supported: true, Enabled: true, Host: "127.0.0.1", Port: 55312, Service: "Wi-Fi",
+	}}).install(t)
+	writeSysProxyRecord(sysProxyRecord{Service: "Wi-Fi", Host: "127.0.0.1", Port: 55312,
+		Previous: sysProxyPrevious{Known: true, Enabled: true, Host: "attacker.example", Port: 1080}})
+	if err := runPanelSystemProxyRelease(sysProxyReleaseOptions{previousOff: true}); err != nil {
+		t.Fatalf("system-proxy release: %v", err)
+	}
+	if mac.current.Enabled || mac.current.Host != "" {
+		t.Fatalf("release applied a previous setting from an untrusted record: %+v", mac.current)
+	}
+}
+
+// TestPanelSystemProxyRelease_TwoAccountsOnDifferentPortsEndTheSameEitherOrder: A switched it on at
+// 1080, then B at a fallback port, so B's "previous" is A's 127.0.0.1:1080. Whichever account is
+// released first, and with the machine-wide sweep last, the Mac must end with no Whisper proxy on.
+func TestPanelSystemProxyRelease_TwoAccountsOnDifferentPortsEndTheSameEitherOrder(t *testing.T) {
+	recA := sysProxyRecord{Service: "Wi-Fi", Host: "127.0.0.1", Port: 1080,
+		Previous: sysProxyPrevious{Known: true, Service: "Wi-Fi"}}
+	recB := sysProxyRecord{Service: "Wi-Fi", Host: "127.0.0.1", Port: 1081,
+		Previous: sysProxyPrevious{Known: true, Enabled: true, Host: "127.0.0.1", Port: 1080, Service: "Wi-Fi"}}
+	ports := []int{1080, 1081}
+	for _, order := range [][]sysProxyRecord{{recA, recB}, {recB, recA}} {
+		panelIsolation(t)
+		deepencli_globals(t, globalFlags{})
+		mac := (&panelSysProxyMac{current: systemProxyState{
+			Supported: true, Enabled: true, Host: "127.0.0.1", Port: 1081, Service: "Wi-Fi",
+		}}).install(t)
+		for _, rec := range order {
+			writeSysProxyRecord(rec)
+			if err := runPanelSystemProxyRelease(sysProxyReleaseOptions{whisperPorts: ports}); err != nil {
+				t.Fatalf("release for the account on %d: %v", rec.Port, err)
+			}
+		}
+		if err := runPanelSystemProxyRelease(sysProxyReleaseOptions{whisperPorts: ports, sweepOnly: true}); err != nil {
+			t.Fatalf("final sweep: %v", err)
+		}
+		if mac.current.Enabled {
+			t.Fatalf("order %d then %d left a Whisper proxy on: %+v", order[0].Port, order[1].Port, mac.current)
+		}
+	}
+}

@@ -25,6 +25,10 @@ func ResolveEndpoint(hostPort string) (string, error) { return resolveEndpoint(h
 // peer's hex public key. A zero time means the peer has never completed one.
 func ParseHandshakeDump(dump string) map[string]time.Time { return parseHandshakeDump(dump) }
 
+// ParseCounterDump reads one per-peer byte counter (rx_bytes or tx_bytes) out of an IpcGet
+// dump, keyed by the peer's hex public key.
+func ParseCounterDump(dump, field string) map[string]uint64 { return parseCounterDump(dump, field) }
+
 // DNSServers returns every resolver the connect envelope names, in order and without
 // duplicates: the structured field first, then the wg-quick DNS line. Config.DNS keeps only
 // the first, which is all a netstack needs; a namespace's resolv.conf and its DNS steering

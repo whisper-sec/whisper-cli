@@ -485,6 +485,75 @@ func goDirect(t *testing.T, a, b *natNode) {
 	}
 }
 
+// TestDirectData_ARecordWriteThatHangsDoesNotHoldUpThePath is. The record is written with an fsync,
+// and the monitor used to make that write at the end of its own pass: on a busy disk the node with a record
+// made no pass for as long as the write took, so a handshake its device had completed went unread and the
+// pair never went direct, while the node without a record promoted at once. Here a's record write is held
+// for as long as the test likes, after a's row is armed, and the pair must still go direct both ways. Once
+// the write is let go, the record catches up with the path.
+func TestDirectData_ARecordWriteThatHangsDoesNotHoldUpThePath(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping the real-device data-path test in -short")
+	}
+	a, b, dir := dataPair(t, 7092, fastOpts())
+	if err := a.tun.SetDirectPeers([]Peer{directRowTo(t, b)}); err != nil {
+		t.Fatal(err)
+	}
+	// Held from here on: every write of a's record blocks until release, as an fsync on a disk that is
+	// not answering does. Installed after a's arm, whose publish-before-unroute is synchronous by design.
+	release := make(chan struct{})
+	entered := make(chan struct{}, 1)
+	// The seam is read by a's publisher under a's pubMu, and b keeps no record, so it is swapped under that
+	// lock: the race detector holds a test to the same rule as the code.
+	a.tun.pubMu.Lock()
+	saved := writeRecordFile
+	writeRecordFile = func(path string, b []byte) error {
+		select {
+		case entered <- struct{}{}:
+		default:
+		}
+		<-release
+		return saved(path, b)
+	}
+	a.tun.pubMu.Unlock()
+	var once sync.Once
+	let := func() { once.Do(func() { close(release) }) }
+	// Cleanups run last in, first out: the write is let go before the seam is put back (under the lock the
+	// held write is under) and before the tunnels stop, whose retirement takes that lock too.
+	t.Cleanup(func() {
+		a.tun.pubMu.Lock()
+		writeRecordFile = saved
+		a.tun.pubMu.Unlock()
+	})
+	t.Cleanup(let)
+
+	time.Sleep(150 * time.Millisecond)
+	if err := b.tun.SetDirectPeers([]Peer{directRowTo(t, a)}); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-entered:
+	case <-time.After(liveness):
+		t.Fatal("a never tried to write its record, so nothing was held and this test proves nothing")
+	}
+	if !awaitDirect(t, func() bool {
+		return a.tun.PathTo(b.addr) == pathDirectLocal && b.tun.PathTo(a.addr) == pathDirectLocal
+	}, a, b) {
+		t.Fatalf("a held record write kept the pair from going direct: %+v / %+v", a.tun.DirectPeers(), b.tun.DirectPeers())
+	}
+	if rec, ok := recordOf(t, dir, a.addr, b.addr); ok && rec.Promoted {
+		t.Fatalf("the record claims a promotion whose write is still held: %+v", rec)
+	}
+	let()
+	if !waitFor(liveness, func() bool {
+		rec, ok := recordOf(t, dir, a.addr, b.addr)
+		return ok && rec.Promoted && rec.Path == pathDirectLocal
+	}) {
+		rec, _ := recordOf(t, dir, a.addr, b.addr)
+		t.Fatalf("the record never caught up with the direct path once the write was let go: %+v", rec)
+	}
+}
+
 // TestDirectData_TheDirectPeerCarriesTheBytesAfterPromoteRefreshRearmAndRenewal is the headline. After
 // promotion, after a refresh of every shape the plane sends, after the row is removed and restored, and
 // after the far node comes back as a new session with a new key and port, the data crosses the direct

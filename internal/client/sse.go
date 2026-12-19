@@ -17,6 +17,10 @@ const (
 	KindConn  = "conn"
 	KindAlloc = "alloc"
 	KindHB    = "hb" // a heartbeat comment; surfaced so the TUI can show "connected" while idle
+	// KindGap is the server saying a run of events can no longer be replayed after a
+	// reconnect: its Extra JSON names the origin node, its epoch and the
+	// inclusive from/to sequence numbers. Loss is announced, never silent.
+	KindGap = "gap"
 
 	// KindInterim is an open egress tunnel's progress row: the conn fields, with the
 	// bytes and relay events moved since the previous interim row and duration_us the
@@ -135,6 +139,14 @@ func ParseEvent(eventName string, data []byte) (MonitorEvent, bool) {
 // It returns when r hits EOF, ctx is cancelled, or a read error occurs. The caller
 // owns r's lifecycle (typically an *http.Response.Body closed on ctx-cancel).
 func ReadSSE(ctx context.Context, r io.Reader, emit func(MonitorEvent)) error {
+	return ReadSSEWithID(ctx, r, emit, nil)
+}
+
+// ReadSSEWithID is ReadSSE that also reports each `id:` field to onID. The id is
+// the stream's resume cursor; sending it back as Last-Event-ID on the next connect, to
+// either node, replays what was missed. Per the SSE spec an id containing NUL is
+// ignored, and an id-only block (no data) still moves the cursor. onID may be nil.
+func ReadSSEWithID(ctx context.Context, r io.Reader, emit func(MonitorEvent), onID func(string)) error {
 	sc := bufio.NewScanner(r)
 	// Allow long event lines (an answer summary or a fat conn row); 1 MiB is ample.
 	sc.Buffer(make([]byte, 0, 64*1024), 1024*1024)
@@ -178,8 +190,13 @@ func ReadSSE(ctx context.Context, r io.Reader, emit func(MonitorEvent)) error {
 			d := strings.TrimPrefix(line, "data:")
 			d = strings.TrimPrefix(d, " ")
 			dataLines = append(dataLines, d)
+		case strings.HasPrefix(line, "id:"):
+			id := strings.TrimPrefix(strings.TrimPrefix(line, "id:"), " ")
+			if onID != nil && !strings.ContainsRune(id, 0) {
+				onID(id)
+			}
 		default:
-			// id:/retry:/unknown fields - ignore (liberal-in).
+			// retry:/unknown fields - ignore (liberal-in).
 		}
 	}
 	// A trailing event with no terminating blank line still counts (the stream closed).

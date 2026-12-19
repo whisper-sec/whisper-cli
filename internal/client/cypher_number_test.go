@@ -64,7 +64,7 @@ func TestLitJSONNumberThatIsNotANumberIsQuotedAndCannotInject(t *testing.T) {
 	}
 }
 
-// The end-to-end shape the issue is about: a row decoded exactly, then handed back.
+// The end-to-end shape that matters: a row decoded exactly, then handed back.
 func TestLitOfAnExactlyDecodedRowKeepsItsNumbers(t *testing.T) {
 	var row map[string]any
 	dec := json.NewDecoder(bytes.NewReader([]byte(`{"id":18446744073709551617,"n":[1,2.5],"s":"x"}`)))

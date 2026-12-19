@@ -1052,8 +1052,7 @@ func registeredAgentIn(live []liveAgent, name string) (*client.Envelope, bool) {
 	var best *liveAgent
 	for i := range live {
 		m := &live[i]
-		if !strings.EqualFold(m.label, name) && !strings.EqualFold(m.agent, name) &&
-			!strings.EqualFold(firstLabel(m.fqdn), name) {
+		if !registeredUnder(*m, name) {
 			continue
 		}
 		if best == nil || m.created > best.created {
@@ -1064,6 +1063,15 @@ func registeredAgentIn(live []liveAgent, name string) (*client.Envelope, bool) {
 		return nil, false
 	}
 	return reuseEnvelope(*best, firstNonBlank(best.label, name))
+}
+
+// registeredUnder is whether the bind would take m as the agent registered under name: its
+// label, its agent handle or its fqdn's first label, case-insensitively. The listing keeps the
+// fqdn a renamed identity was born with, so the old name still names it here. identity new uses
+// the same predicate to refuse a name the bind would reuse.
+func registeredUnder(m liveAgent, name string) bool {
+	return name != "" && (strings.EqualFold(m.label, name) || strings.EqualFold(m.agent, name) ||
+		strings.EqualFold(firstLabel(m.fqdn), name))
 }
 
 // markedAgentIn finds the identity a bind marker recorded, by its /128 (unique) or its agent

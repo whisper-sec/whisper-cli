@@ -106,6 +106,13 @@ func verifyTransparency(ctx context.Context, f Fetcher, rdapBase, addr string, j
 	if status != http.StatusOK {
 		return transparencyResult{status: StatusSkip, detail: fmt.Sprintf("transparency feed HTTP %d", status)}
 	}
+	return verifyTransparencyBody(ctx, f, base, addr, body, jwksURLs, pinRootKid, pinLedgerKeyID, dnsKeys)
+}
+
+// verifyTransparencyBody is verifyTransparency over a feed already fetched from base, so a
+// caller that also reads the events (the public record) verifies the very bytes it shows.
+func verifyTransparencyBody(ctx context.Context, f Fetcher, base, addr string, body []byte, jwksURLs []string,
+	pinRootKid, pinLedgerKeyID string, dnsKeys *DNSAnchoredKeys) transparencyResult {
 	var obj transparencyObject
 	if err := json.Unmarshal(body, &obj); err != nil {
 		return transparencyResult{status: StatusFail, detail: "transparency feed was not JSON: " + err.Error()}

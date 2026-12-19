@@ -21,6 +21,7 @@ import (
 	"github.com/whisper-sec/whisper-cli/internal/client"
 	"github.com/whisper-sec/whisper-cli/internal/idkey"
 	"github.com/whisper-sec/whisper-cli/internal/privilege"
+	"github.com/whisper-sec/whisper-cli/internal/procalive"
 	"github.com/whisper-sec/whisper-cli/internal/projcfg"
 	"github.com/whisper-sec/whisper-cli/internal/secfile"
 	"github.com/whisper-sec/whisper-cli/internal/wgtun"
@@ -667,7 +668,7 @@ func publishHolderRecord(addr string, port int, state, reason string, since, nex
 	}
 	rec := sessionRecord{
 		Addr: addr, Endpoint: "socks5h://127.0.0.1:" + strconv.Itoa(port), Tier: "socks5", Port: port,
-		PID: os.Getpid(), TunnelState: state, TunnelSince: since.UTC(), TunnelReason: reason,
+		PID: os.Getpid(), Started: procalive.Self(), TunnelState: state, TunnelSince: since.UTC(), TunnelReason: reason,
 		NoProxy: true, ReconnectingAt: next.UTC(), Service: true,
 	}
 	b, err := json.Marshal(rec)

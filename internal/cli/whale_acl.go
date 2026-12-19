@@ -6,6 +6,7 @@ package cli
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"math"
@@ -122,6 +123,18 @@ func readWhaleACL(cx context.Context, c *client.Client) (whale.ACLSummary, *clie
 		return whale.ACLSummary{}, nil, err
 	}
 	if err := envelopeError(env); err != nil {
+		return whale.ACLSummary{}, env, err
+	}
+	// A reply that claims success but carries no listing is a read that did not happen. Summarised,
+	// it would say "none published", and every caller acts on that: show prints it, the --base
+	// resolver sends an unbased write, a migration diffs against nothing. So it fails here, once,
+	// for all of them.
+	if _, err := env.Listing(); err != nil {
+		if errors.Is(err, client.ErrNoListing) {
+			err = &client.ProblemError{Status: 502, Detail: "the control plane answered op:policy " +
+				"without a listing, so the WhaleACL in force could not be read. Nothing was assumed; " +
+				"try again in a moment"}
+		}
 		return whale.ACLSummary{}, env, err
 	}
 	return whale.ACLSummaryFrom(policyPairs(env)), env, nil
@@ -484,6 +497,24 @@ func writeWhaleACL(cx context.Context, c *client.Client, doc, base string) error
 	env, err := publishWhaleACL(cx, c, doc, base)
 	if err != nil {
 		return err
+	}
+	// The write's reply is the compiler's account of what is now in force. One that claims
+	// success with no listing says nothing at all, and summarised it would print "none
+	// published" and "governed by tenancy alone" over a document that may well be live. The
+	// write was accepted, so refusing outright would be wrong too: read the policy back and
+	// render that, and only when the read-back fails as well say plainly that the outcome
+	// could not be seen.
+	if envelopeError(env) == nil {
+		if _, lerr := env.Listing(); errors.Is(lerr, client.ErrNoListing) {
+			_, back, rerr := readWhaleACL(cx, c)
+			if rerr != nil {
+				return &client.ProblemError{Status: 502, Detail: "the control plane accepted the write but " +
+					"answered without a listing, and reading the WhaleACL back failed too (" + rerr.Error() +
+					"), so what is in force now is unknown. Check it with `whisper whale acl show` before " +
+					"writing again"}
+			}
+			env = back
+		}
 	}
 	handled, perr := renderEnvelope(env)
 	if perr != nil {

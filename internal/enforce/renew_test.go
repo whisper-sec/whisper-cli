@@ -6,6 +6,7 @@ package enforce
 import (
 	"errors"
 	"fmt"
+	"strings"
 	"testing"
 	"time"
 
@@ -73,5 +74,48 @@ func TestSamePeerIsOneEndpointAndOneServerKey(t *testing.T) {
 	c.ServerPublicKeyHex = "bb"
 	if samePeer(a, b) || samePeer(a, c) {
 		t.Fatal("another endpoint or another server key is another peer")
+	}
+}
+
+func TestRenewedConfigResolvesEveryNodeAndDropsOnlyBadAlternates(t *testing.T) {
+	cur := wgtun.Config{Address: tSelf, PrivateKeyHex: "aa", Keepalive: 25}
+	resolve := func(s string) (string, error) {
+		if strings.HasPrefix(s, "bad") {
+			return "", errors.New("nxdomain")
+		}
+		return "[2001:db8::" + s[:1] + "]:51826", nil
+	}
+	fresh := wgtun.Config{Address: tSelf, ServerPublicKeyHex: "s1", Endpoint: "1.example:51826",
+		Nodes: []wgtun.Node{{Endpoint: "bad.example:1", ServerPublicKeyHex: "s3"}, {Endpoint: "2.example:51826", ServerPublicKeyHex: "s2"}}}
+	got, err := renewedConfig(cur, fresh, resolve)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []wgtun.Node{{Endpoint: "[2001:db8::1]:51826", ServerPublicKeyHex: "s1"}, {Endpoint: "[2001:db8::2]:51826", ServerPublicKeyHex: "s2"}}
+	if fmt.Sprint(got.Nodes) != fmt.Sprint(want) || got.Endpoint != want[0].Endpoint {
+		t.Fatalf("nodes %v endpoint %s", got.Nodes, got.Endpoint)
+	}
+	fresh.Endpoint = "bad.primary:1"
+	if _, err := renewedConfig(cur, fresh, resolve); err == nil {
+		t.Fatal("a primary that does not resolve is still an error")
+	}
+}
+
+func TestKeepActiveNode(t *testing.T) {
+	a := wgtun.Node{Endpoint: "a:1", ServerPublicKeyHex: "ka"}
+	b := wgtun.Node{Endpoint: "b:1", ServerPublicKeyHex: "kb"}
+	onB := wgtun.Config{Address: tSelf}.WithNode(b)
+	answer := wgtun.Config{Address: tSelf, Nodes: []wgtun.Node{a, b}}.WithNode(a)
+	got, ok := keepActiveNode(onB, answer)
+	if !ok || got.Primary() != b || len(got.Nodes) != 2 {
+		t.Fatalf("the active node is kept when the answer still names it: %v %v", got.Primary(), ok)
+	}
+	if _, ok := keepActiveNode(onB, wgtun.Config{Address: tSelf}.WithNode(a)); ok {
+		t.Fatal("an answer that no longer names the active node is followed")
+	}
+	// Same key, different endpoint is a different node.
+	moved := wgtun.Config{Address: tSelf}.WithNode(wgtun.Node{Endpoint: "b:2", ServerPublicKeyHex: "kb"})
+	if _, ok := keepActiveNode(onB, moved); ok {
+		t.Fatal("a node is its endpoint and its key together")
 	}
 }

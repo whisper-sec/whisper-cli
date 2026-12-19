@@ -40,11 +40,12 @@ func newWhoamiCmd() *cobra.Command {
 		Args: cobraNoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			cred, _ := client.ResolveCredential(client.KeyLadderOptions{
-				FlagKey:    g.key,
-				FlagBearer: g.bearer,
-				KeyFile:    g.keyFile,
-				AllowEnv:   true,
-				AllowFile:  true,
+				FlagKey:       g.key,
+				FlagBearer:    g.bearer,
+				KeyFile:       g.keyFile,
+				AllowEnv:      true,
+				AllowFile:     true,
+				AllowKeychain: true,
 			})
 			view := whoamiView{
 				KeyPresent: !cred.IsZero(),

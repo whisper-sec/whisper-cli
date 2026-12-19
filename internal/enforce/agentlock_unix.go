@@ -404,8 +404,9 @@ func liveHolder(a netip.Addr) int {
 	// The kernel's own lock table CONFIRMS a holder: an exclusive flock on THIS lock file means an enforced
 	// run holds the agent, whatever kill(pid, 0) says from here (another pid namespace answers ESRCH for a
 	// live run). It never rules one out: the table hides locks whose owner is not visible in this /proc's pid
-	// namespace, and on some filesystems stat's device differs from the one it prints, so "not listed" can
-	// be a live run. A run that is really gone is caught below by ESRCH and the start time.
+	// namespace, so "not listed" can be a live run. (The overlayfs case, where stat's device differs from
+	// the one the table prints, is matched in lockTableKey.) A run that is really gone is caught below by
+	// ESRCH and the start time.
 	if held, known := exclusiveFlockHeld(dfd, lockName(a)); known && held {
 		return pid
 	}

@@ -51,6 +51,8 @@ func isProjectNotFound(err error) bool {
 // `--enforce` (run_enforce_linux.go) covers all of it: the agent runs in a network namespace
 // whose only way out is its own /128, so there is nothing to ignore. On Windows
 // (run_enforce_windows.go) the proxy becomes the only door: everything else is refused.
+// On macOS (run_enforce_darwin.go) the Whisper network extension is built to carry the command's audit session
+// to the same proxy, whatever the command dials.
 
 func newRunCmd() *cobra.Command {
 	var agent, agentFile, tier, runAs string
@@ -65,7 +67,8 @@ func newRunCmd() *cobra.Command {
 			"          whisper run git clone https://github.com/you/repo\n" +
 			"          whisper run --tier wireguard curl https://example.com   (TCP via the proxy)\n" +
 			"          sudo whisper run --enforce -- python3 agent.py          (Linux: no way around it)\n" +
-			"          whisper run --enforce -- python agent.py   (Windows, elevated: the proxy is the only door)\n\n" +
+			"          whisper run --enforce -- python agent.py   (Windows, elevated: the proxy is the only door)\n" +
+			"          sudo whisper run --enforce -- python3 agent.py          (macOS: through the network extension)\n\n" +
 			"Without --enforce the proxy carries TCP from curl/git/Node and every tool that\n" +
 			"honours the standard *_PROXY env, on every tier. UDP (a program's own DNS lookups,\n" +
 			"NTP, QUIC) and programs that dial directly leave from this host's own address.\n" +
@@ -74,7 +77,15 @@ func newRunCmd() *cobra.Command {
 			"variables and dials an address directly still leaves from that /128, or is refused.\n" +
 			"On Windows (from an elevated terminal) --enforce runs the command de-elevated in a\n" +
 			"logon session of its own whose only permitted connection is the local proxy: a direct\n" +
-			"dial is refused, and ICMP echo is refused on the host while it runs.\n\n" +
+			"dial is refused, and ICMP echo is refused on the host while it runs.\n" +
+			"On macOS (with sudo) --enforce runs the command as you in an audit session of its own,\n" +
+			"and the Whisper network extension is built to carry every TCP flow of that session to\n" +
+			"its /128, send its DNS to the tunnel's resolvers and close its other UDP (not yet\n" +
+			"measured on a real Mac). ICMP echo is refused on the host while it runs by a pf block,\n" +
+			"claimed only when, before the command starts, pf reads it back and its main ruleset\n" +
+			"reaches it; where the ruleset does not, the run says ping is not refused. Whisper.app\n" +
+			"must have the extension allowed and Use my identity for traffic on; the run names the\n" +
+			"escapes the session cannot see yet.\n\n" +
 			"Which agent: --agent <name|id|/128>, or --create --name <name> for a new one, or\n" +
 			"--name <name> for the agent of that name. Else the project's .whisper/config, then\n" +
 			"this host's saved agent, then a `whisper connect` already running here, then the\n" +
@@ -386,7 +397,7 @@ var enforceSeccomp string
 // addEnforceFlags adds --enforce, --user and --seccomp to run and claude, which share them exactly.
 func addEnforceFlags(cmd *cobra.Command, enforced *bool, runAs *string) {
 	cmd.Flags().BoolVar(enforced, "enforce", false,
-		"Linux, as root: run in a network namespace whose only way out is this agent's /128; Windows, elevated: refuse every connection but the local proxy (fail closed)")
+		"Linux, as root: run in a network namespace whose only way out is this agent's /128; Windows, elevated: refuse every connection but the local proxy; macOS, as root: the network extension is built to carry the command's audit session to this agent's /128 (fail closed)")
 	cmd.Flags().StringVar(runAs, "user", "", "with --enforce: the account the command runs as (default: the account that ran sudo)")
 	cmd.Flags().StringVar(&enforceSeccomp, "seccomp", "",
 		"with --enforce: default (refuse vsock sockets and io_uring), strict (also new user namespaces), or off")

@@ -14,7 +14,6 @@ package cli
 
 import (
 	"crypto"
-	"crypto/sha256"
 	"crypto/x509"
 	"encoding/hex"
 	"encoding/pem"
@@ -276,17 +275,10 @@ func cmsSignDetached(content []byte, cred *smimeCred) ([]byte, error) {
 // --- SMIMEA (RFC 8162) --------------------------------------------------------------------------
 
 // smimeaOwner computes the RFC 8162 §3 SMIMEA owner for a mailbox: the lowercase hex of the
-// leftmost 28 octets of SHA-256(local-part), then `_smimecert`, then the domain.
+// leftmost 28 octets of SHA-256(local-part), then `_smimecert`, then the domain. One derivation
+// serves signing and the public record (trustverify.SMIMEAOwner).
 func smimeaOwner(mailbox string) (string, error) {
-	at := strings.LastIndex(mailbox, "@")
-	if at <= 0 || at == len(mailbox)-1 {
-		return "", fmt.Errorf("not a mailbox addr-spec: %q", mailbox)
-	}
-	local := strings.ToLower(mailbox[:at])
-	domain := strings.TrimSuffix(mailbox[at+1:], ".")
-	sum := sha256.Sum256([]byte(local))
-	label := hex.EncodeToString(sum[:28])
-	return label + "._smimecert." + domain + ".", nil
+	return trustverify.SMIMEAOwner(mailbox)
 }
 
 // validateSmimeaPinsWith DNSSEC-validates the SMIMEA RRset at owner from the IANA root IN-PROCESS and

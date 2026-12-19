@@ -15,7 +15,7 @@ import (
 // named, whether an identity key went out, and what the box answered.
 
 // Every renewal says, in one line, which /128 it named, whether an identity key went out,
-// and what the box answered. That line is what makes the Step 11 check observable.
+// and what the box answered. That line is what makes the check on a live host observable.
 func TestEveryEnforcedRenewalLogsTheHeldAddressTheKeyAndTheOutcome(t *testing.T) {
 	keys := renewKeys(t)
 	srv, _ := renewServer(t, jsonReply(wgConnectReplyWithExclusive("true")))

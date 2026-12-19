@@ -81,6 +81,10 @@ type Tunnel struct {
 	checkInEvery time.Duration
 	jitter       func(time.Duration) time.Duration
 
+	// fo moves a silent tunnel to another node within 15 s (wgtun/failover.go). It is
+	// off with a single node, and it is owned by the watch goroutine like everything above.
+	fo *wgtun.Failover
+
 	stop     chan struct{}
 	stopOnce sync.Once
 	done     chan struct{}
@@ -107,12 +111,14 @@ func startTunnel(cfg wgtun.Config, pol Policy, opts Options, place func(netip.Ad
 	if !cfg.Address.IsValid() || cfg.PrivateKeyHex == "" || cfg.ServerPublicKeyHex == "" || cfg.Endpoint == "" {
 		return nil, errors.New("enforce: the connect returned an incomplete WireGuard configuration")
 	}
-	// Resolved here, on a host thread, before anything exists inside the namespace.
-	ep, err := wgtun.ResolveEndpoint(cfg.Endpoint)
+	// Resolved here, on a host thread, before anything exists inside the namespace: the
+	// primary must resolve, an alternate node that does not is left out.
+	nodes, err := resolveNodes(cfg, wgtun.ResolveEndpoint)
 	if err != nil {
 		return nil, errors.New("enforce: could not resolve the WireGuard endpoint")
 	}
-	cfg.Endpoint = ep
+	cfg.Endpoint = nodes[0].Endpoint
+	cfg.Nodes = nodes
 	cfg.Peers = nil
 	pol.Self = cfg.Address
 
@@ -143,6 +149,7 @@ func startTunnel(cfg wgtun.Config, pol Policy, opts Options, place func(netip.Ad
 	if t.jitter == nil {
 		t.jitter = func(time.Duration) time.Duration { return 0 }
 	}
+	t.fo = t.newFailover()
 	deadline := time.Now().Add(handshakeWait)
 	for {
 		if hs, ok := t.handshake(); ok && !hs.IsZero() {
@@ -174,7 +181,13 @@ func (t *Tunnel) handshake() (time.Time, bool) {
 // or a live one look dead.
 func (t *Tunnel) watch() {
 	defer close(t.done)
-	tick := time.NewTicker(healthEvery)
+	every := healthEvery
+	if t.fo.Enabled() {
+		// A failover has to see a silent box within a second or two; the other windows here are
+		// measured on the clock, not in ticks, so a faster tick changes nothing else.
+		every = wgtun.FailoverEvery
+	}
+	tick := time.NewTicker(every)
 	defer tick.Stop()
 	last, _ := t.handshake()
 	changed := time.Now()
@@ -189,8 +202,13 @@ func (t *Tunnel) watch() {
 			return
 		case <-tick.C:
 		}
-		hs, ok := t.handshake()
 		now := time.Now()
+		if t.Filter.Live() {
+			// Only while carrying: a refusing filter sends nothing to be answered, and the
+			// dead-tunnel path below owns a tunnel that has got that far.
+			t.fo.Step(now, failoverDevice{t})
+		}
+		hs, ok := t.handshake()
 		if !nextCheckIn.IsZero() && !now.Before(nextCheckIn) && t.Filter.Live() {
 			nextCheckIn = t.nextCheckIn(now)
 			if err := t.checkIn(); err != nil {
@@ -254,6 +272,7 @@ func (t *Tunnel) reregister() error {
 		return errors.New("the device refused the new configuration")
 	}
 	t.cfg = next
+	t.fo = t.newFailover()
 	t.nudge()
 	return nil
 }
@@ -277,6 +296,14 @@ func (t *Tunnel) checkIn() error {
 	if err != nil {
 		return err
 	}
+	if kept, ok := keepActiveNode(t.cfg, next); ok {
+		// Still one of the answer's nodes: stay on it, and take the answer's node list.
+		t.cfg.Nodes = kept.Nodes
+		active := t.cfg.Primary()
+		t.fo = t.newFailover()
+		t.fo.Follow(active)
+		return nil
+	}
 	if samePeer(t.cfg, next) {
 		return nil
 	}
@@ -284,8 +311,44 @@ func (t *Tunnel) checkIn() error {
 		return errors.New("the device refused the new configuration")
 	}
 	t.cfg = next
+	t.fo = t.newFailover()
 	t.nudge()
 	t.logf("whisper: the check-in moved the tunnel to another Whisper box; it follows")
+	return nil
+}
+
+// newFailover is the failover over the tunnel's current nodes, starting on the active one.
+func (t *Tunnel) newFailover() *wgtun.Failover {
+	fo := wgtun.NewFailover(t.cfg.AllNodes(), wgtun.FailoverOptions{Logf: t.logf})
+	fo.Follow(t.cfg.Primary())
+	return fo
+}
+
+// failoverDevice is the enforced tunnel's device as the failover sees it.
+type failoverDevice struct{ t *Tunnel }
+
+func (d failoverDevice) Sample(n wgtun.Node) (wgtun.FailoverSample, bool) {
+	dump, err := d.t.dev.IpcGet()
+	if err != nil {
+		return wgtun.FailoverSample{}, false
+	}
+	k := n.ServerPublicKeyHex
+	return wgtun.FailoverSample{
+		Handshake: wgtun.ParseHandshakeDump(dump)[k],
+		Rx:        wgtun.ParseCounterDump(dump, "rx_bytes")[k],
+		Tx:        wgtun.ParseCounterDump(dump, "tx_bytes")[k],
+	}, true
+}
+
+// Handshake installs n as the only box peer, which drops any session, points the tunnel's
+// configuration at it so the dead-tunnel path and the check-in follow, and asks for a handshake.
+func (d failoverDevice) Handshake(n wgtun.Node) error {
+	next := d.t.cfg.WithNode(n)
+	if err := d.t.dev.IpcSet("replace_peers=true\n" + wgtun.UAPIConfig(next)); err != nil {
+		return errors.New("the device refused the new configuration")
+	}
+	d.t.cfg = next
+	d.t.nudge()
 	return nil
 }
 

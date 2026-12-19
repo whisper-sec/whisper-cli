@@ -620,3 +620,35 @@ func TestAnAnswered500StaysPendingAndIsAdoptedNextRun(t *testing.T) {
 		t.Fatalf("the landed write was not adopted with its pre-image (none): %+v, %d writes", r, len(srv.acl.recorded()))
 	}
 }
+
+// A pending receipt is settled by reading what is in force. A read that claims success with no
+// listing is no read at all: rollback must refuse, not conclude that nothing is published and
+// mark the send "never landed", and must revoke nothing.
+func TestRollbackOfAPendingReceiptRefusesAReadWithNoListing(t *testing.T) {
+	srv := migrateControlServer(t, nil)
+	defer srv.Close()
+	migrateGlobals(t, srv.URL)
+	plan := writeTestPlan(t, t.TempDir(), false)
+	srv.acl.dropNext = true
+	if _, _, err := runWhale(t, "whale", "migrate", "apply", "-f", plan); err == nil {
+		t.Fatal("a lost send was reported as published")
+	}
+	if r := aclReceipt(t, plan); r.Result != whale.ResultPending {
+		t.Fatalf("the lost send did not leave a pending receipt: %+v", r)
+	}
+	before := len(srv.fleet())
+
+	srv.acl.mu.Lock()
+	srv.acl.readNoListing = true
+	srv.acl.mu.Unlock()
+	_, _, err := runWhale(t, "whale", "migrate", "rollback", "-f", plan, "--yes")
+	if err == nil || !strings.Contains(err.Error(), "could not be read") {
+		t.Fatalf("rollback settled a pending receipt on a read with no listing: %v", err)
+	}
+	if r := aclReceipt(t, plan); r.RolledBackAt != "" || strings.Contains(r.Detail, "never landed") {
+		t.Fatalf("the receipt was settled on a read that never happened: %+v", r)
+	}
+	if n := len(srv.fleet()); n != before || n == 0 {
+		t.Fatal("identities were revoked while the WhaleACL in force was unknown")
+	}
+}

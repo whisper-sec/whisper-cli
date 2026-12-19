@@ -1173,7 +1173,7 @@ func rowsFor(t *testing.T, shape rowShape, p *sharedPair) (forA, forB Peer) {
 	return forA, forB
 }
 
-// TestOneWay_ADirectPathThatDiesOneWayFallsBackOnBothEnds is the issue. Each case takes a direct pair on
+// TestOneWay_ADirectPathThatDiesOneWayFallsBackOnBothEnds is the failure this file guards against. Each case takes a direct pair on
 // one box, cuts one direction (or both) mid-session, and asserts:
 //
 //   - both ends withdraw the path within the bound, on the device and in the record, and the record never

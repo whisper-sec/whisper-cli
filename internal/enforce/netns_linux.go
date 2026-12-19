@@ -217,6 +217,9 @@ func configure(self netip.Addr) error {
 		{"bring the tunnel interface up", func() error { return r.setUp(idx) }},
 		{"route IPv6 into the tunnel", func() error { return r.addDefaultRoute(idx, true, minMTU) }},
 		{"route IPv4 into the translator", func() error { return r.addDefaultRoute(idx, false, v4MTU) }},
+		// Last: until the kernel's address work has run, a reply to the agent's address would take the
+		// default route just added, back into the tunnel, and be dropped (awaitLocal).
+		{"make the agent address local", func() error { return r.awaitLocal(self) }},
 	}
 	for _, s := range steps {
 		if err := s.do(); err != nil {

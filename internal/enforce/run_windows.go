@@ -13,6 +13,8 @@ import (
 	"unsafe"
 
 	"golang.org/x/sys/windows"
+
+	"github.com/whisper-sec/whisper-cli/internal/procalive"
 )
 
 // run_windows.go is `whisper run --enforce` on Windows: the agent runs under a token
@@ -247,25 +249,12 @@ func processCreated(h windows.Handle) (uint64, error) {
 	return uint64(c.HighDateTime)<<32 | uint64(c.LowDateTime), nil
 }
 
-// runAlive says whether the run that wrote tag is still going. Only a pid that does not exist,
-// or one whose process started at another time, is gone; anything this process cannot read is
-// treated as alive, so a sweep never removes a live run's filters.
-func runAlive(tag RunTag) bool {
-	h, err := windows.OpenProcess(windows.PROCESS_QUERY_LIMITED_INFORMATION, false, tag.PID)
-	if err != nil {
-		return !errors.Is(err, windows.ERROR_INVALID_PARAMETER)
-	}
-	defer windows.CloseHandle(h) //nolint:errcheck
-	var code uint32
-	if windows.GetExitCodeProcess(h, &code) == nil && code != 259 { // STILL_ACTIVE
-		return false
-	}
-	created, err := processCreated(h)
-	if err != nil {
-		return true
-	}
-	return created == tag.Created
-}
+// runAlive says whether the run that wrote tag is still going: its pid is alive and started at
+// the time the tag records. Only a pid that does not exist, has exited, or now belongs to a
+// process that started at another time is gone; anything this process cannot read is treated as
+// alive, so a sweep never removes a live run's filters. procalive holds the one Windows liveness
+// check, which also reads an exited process as gone while another handle keeps it open.
+func runAlive(tag RunTag) bool { return procalive.AliveCreatedAt(tag.PID, tag.Created) }
 
 // sweepStale removes filters under the CLI's provider whose run has ended.
 func sweepStale(e *engine) (int, error) {

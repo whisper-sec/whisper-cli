@@ -182,7 +182,7 @@ func TestIP_RefusesAnAgentAnEnforcedRunHoldsBeforeConnecting(t *testing.T) {
 	}
 }
 
-// Step 11 suspected `connect --agent <id>` skipped the up-front check. Measured, it does not: the id is
+// A live check suspected `connect --agent <id>` skipped the up-front check. Measured, it does not: the id is
 // resolved to its /128 through op:list before any session is asked for. This keeps it that way.
 func TestConnect_AnAgentIDIsResolvedToItsAddressBeforeTheCheck(t *testing.T) {
 	var seen []recordedCall
