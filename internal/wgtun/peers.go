@@ -16,6 +16,8 @@ import (
 	"time"
 
 	"golang.zx2c4.com/wireguard/device"
+
+	"github.com/whisper-sec/whisper-cli/internal/instcfg"
 )
 
 // peers.go is the direct-path half: a second WireGuard peer, so two nodes that can already reach each
@@ -338,11 +340,9 @@ func ListedPeer(allowedIP, publicKeyB64 string) (Peer, bool) {
 	return p, true
 }
 
-// agentBlock is 2a04:2a01::/32, the only prefix a peer's overlay address may sit in.
-func agentBlock() netip.Prefix {
-	p, _ := netip.ParsePrefix("2a04:2a01::/32")
-	return p
-}
+// agentBlock is the only prefix a peer's overlay address may sit in: the agent block of the
+// installation in effect (instcfg), 2a04:2a01::/32 for the public one.
+func agentBlock() netip.Prefix { return instcfg.AgentPrefix() }
 
 // checkUnderlayEndpoint refuses every endpoint we must never aim a tunnel at. It mirrors the
 // server-side sanitiser exactly, and exists separately because trusting the server to have run

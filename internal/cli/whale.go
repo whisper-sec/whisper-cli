@@ -108,7 +108,7 @@ func newWhaleCmd() *cobra.Command {
 // active/active and answer identically, which is exactly why netcheck probes both.
 func whaleBoxHosts() []string {
 	var hosts []string
-	for _, base := range client.DefaultReportFallbackBases {
+	for _, base := range client.DefaultReportFallbackBases() {
 		u, err := url.Parse(base)
 		if err != nil || u.Hostname() == "" {
 			continue

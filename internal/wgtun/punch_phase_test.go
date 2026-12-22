@@ -21,11 +21,11 @@ import (
 func shortLivedRow(t *testing.T, withdrawn time.Time, hold, window time.Duration, opener bool) *punchTrain {
 	t.Helper()
 	w := Rendezvous{At: withdrawn.Add(window), Until: withdrawn.Add(window + 6*time.Second), Period: time.Minute, Slot: 4242}
-	self := netip.MustParseAddr("2a04:2a01:4::c")
+	self := netip.MustParseAddr("2001:db8:4::c")
 	if opener {
-		self = netip.MustParseAddr("2a04:2a01:4::a")
+		self = netip.MustParseAddr("2001:db8:4::a")
 	}
-	p := Peer{Address: netip.MustParseAddr("2a04:2a01:4::b"), Window: w,
+	p := Peer{Address: netip.MustParseAddr("2001:db8:4::b"), Window: w,
 		Candidates: []Candidate{{Endpoint: "198.51.100.7:51820", Source: SourceLocal}}}
 	armed := withdrawn.Add(-50 * time.Second)
 	tr := newPunchTrainFor(p, self, armed, punchCarry{}, directRearmAfter)
@@ -135,8 +135,8 @@ func TestPunchInfo_ATrainWithNoAttemptNeverReadsGaveUp(t *testing.T) {
 // refresh's re-arm), with handshakes, deaths, re-arms and refreshed windows at random, and checks after
 // every step that no train is spent without an attempt behind it, and that none reads gave-up without one.
 func TestPunchTrain_NoReachableStateIsSpentWithoutAnAttempt(t *testing.T) {
-	self := netip.MustParseAddr("2a04:2a01:4::a")
-	far := netip.MustParseAddr("2a04:2a01:4::b")
+	self := netip.MustParseAddr("2001:db8:4::a")
+	far := netip.MustParseAddr("2001:db8:4::b")
 	cands := []Candidate{{Endpoint: "198.51.100.7:51820", Source: SourceLocal},
 		{Endpoint: "198.51.100.4:51820", Source: SourceObserved}}
 	const (

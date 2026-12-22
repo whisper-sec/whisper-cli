@@ -15,13 +15,16 @@ import (
 
 	"github.com/whisper-sec/whisper-cli/internal/client"
 	"github.com/whisper-sec/whisper-cli/internal/enforce"
+	"github.com/whisper-sec/whisper-cli/internal/instcfg"
 )
 
 // whisperPrefix is the Whisper agent address space (2a04:2a01::/32, announced by
 // AS219419). The egress source MUST land inside it AND equal the selected agent's
 // /128 for `whisper ip` to report verified. This is the node-free, third-party-free
 // replacement for any node+ipify launcher.
-var whisperPrefix = netip.MustParsePrefix("2a04:2a01::/32")
+//
+// It is the agent block of the installation in effect (instcfg); the public one's is above.
+func whisperPrefix() netip.Prefix { return instcfg.AgentPrefix() }
 
 // newIPCmd is `whisper ip [--json]`: bring up (or reuse) the local egress
 // proxy, HTTP GET the keyless Whisper echo THROUGH it, and assert the observed source
@@ -199,7 +202,7 @@ func inWhisperRange(addr string) bool {
 	if err != nil {
 		return false
 	}
-	return whisperPrefix.Contains(a)
+	return whisperPrefix().Contains(a)
 }
 
 // sameIP reports whether two IP literals are the SAME address (normalized compare, so

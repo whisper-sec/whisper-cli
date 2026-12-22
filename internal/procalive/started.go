@@ -16,6 +16,12 @@ import (
 // creation FILETIME in nanoseconds, on Linux the starttime field of /proc/<pid>/stat. Both are
 // the forms internal/whale's serve record has carried since its identity fence, so the same
 // process reads the same token through either. Elsewhere there is no token and ok is false.
+//
+// A token says which process a pid names, never whether it still runs. An exited process can
+// keep reading its token: a Linux zombie until it is reaped, and a Windows process for as long
+// as any handle anywhere keeps its object, which Wait in the parent does not end. So the fence
+// is always taken together with a liveness check (Alive on Windows), and that pair, not the
+// token alone, is what turns away the record of a holder that has exited.
 
 // Self is this process's own start token, read once ("" where the platform has none).
 var Self = sync.OnceValue(func() string {

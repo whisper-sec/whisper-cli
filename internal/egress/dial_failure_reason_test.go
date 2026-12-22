@@ -150,7 +150,7 @@ func TestSocks5ReplyIsTheDialersOwnCode(t *testing.T) {
 		if err != nil {
 			t.Fatalf("StartWithDialer: %v", err)
 		}
-		_, derr := socks5Dial(p.Addr(), "[2a04:2a01:4::b]:443")
+		_, derr := socks5Dial(p.Addr(), "[2001:db8:4::b]:443")
 		p.Stop()
 		if derr == nil || !strings.Contains(derr.Error(), tc.want) {
 			t.Fatalf("a dial failing with %v replied %v, want %s", tc.err, derr, tc.want)

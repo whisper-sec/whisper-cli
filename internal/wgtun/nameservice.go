@@ -16,6 +16,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/whisper-sec/whisper-cli/internal/instcfg"
 )
 
 // nameservice.go is the tunnel's answer to two questions it used to guess at, and to the
@@ -132,10 +134,10 @@ func whisperPublicResolver() netip.Addr {
 // tunnel never traverses, and every IPv4-only destination becomes a silent black hole. A name
 // that resolves to an address nothing can reach is worse than a name that does not resolve,
 // because the failure arrives later and looks like the destination's fault.
-var agentPlaneResolvers = []netip.Addr{
-	netip.MustParseAddr("2a04:2a01:0:53::1"),
-	netip.MustParseAddr("2a04:2a01:0:53:8000::1"),
-}
+//
+// They are the service /64's ::1 and its bit-64 twin, derived from the installation in
+// effect (instcfg.AgentPlaneResolvers); the table above is the public installation's.
+func agentPlaneResolvers() []netip.Addr { return instcfg.Current().AgentPlaneResolvers() }
 
 // fallbackResolvers is the ordered candidate list for the ladder's second rung.
 //
@@ -152,9 +154,14 @@ func fallbackResolvers() []netip.Addr {
 			return []netip.Addr{a}
 		}
 	}
-	out := make([]netip.Addr, 0, len(agentPlaneResolvers)+1)
-	out = append(out, agentPlaneResolvers...)
-	return append(out, netip.MustParseAddr("2a04:2a00::53"))
+	inst := instcfg.Current()
+	out := append([]netip.Addr(nil), inst.AgentPlaneResolvers()...)
+	// The office anycast is the infra block's ::53; an installation that states no infra
+	// block has none, and the ladder is the agent plane alone.
+	if office, ok := inst.OfficeResolver(); ok {
+		out = append(out, office)
+	}
+	return out
 }
 
 // DNS record types and the rcodes we name in a verdict. Spelled out rather than imported so

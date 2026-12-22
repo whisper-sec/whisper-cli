@@ -42,6 +42,10 @@ const (
 	connectAttempt = 4 * time.Second
 	// nodeCooldown is how long a failed candidate waits at the back of the list.
 	nodeCooldown = 30 * time.Second
+	// connectionAttemptDelay is how long one TCP connect runs alone before the next candidate is
+	// started beside it (RFC 8305 section 5; 300 ms is what net.Dialer's own fallback used). A
+	// blackholed IPv6 path therefore costs a stream 300 ms, not a whole connect budget.
+	connectionAttemptDelay = 300 * time.Millisecond
 )
 
 // candidate is one address to dial and the TLS name to present to it.
@@ -134,8 +138,11 @@ func (h *nodeHealth) good(addr string) {
 }
 
 // candidates is every address of every egress host, each once, the hosts in the order the
-// connect answer gave them. A host that does not resolve here is kept as a name, so the dial
-// fails or succeeds on its own terms exactly as it did before.
+// connect answer gave them. Within one host the address families alternate, starting with the
+// family the resolver put first (RFC 8305 section 4), so the race in Dial reaches the other
+// family after one attempt delay however many addresses the first family has. A host that does
+// not resolve here is kept as a name, so the dial fails or succeeds on its own terms exactly as
+// it did before.
 func (u *upstream) candidates(ctx context.Context) []candidate {
 	lookup := u.lookup
 	if lookup == nil {
@@ -156,7 +163,7 @@ func (u *upstream) candidates(ctx context.Context) []candidate {
 		if err != nil || len(addrs) == 0 {
 			addrs = []string{host}
 		}
-		for _, a := range addrs {
+		for _, a := range interleaveFamilies(addrs) {
 			c := candidate{addr: net.JoinHostPort(a, port), serverName: name}
 			if !seen[c.addr] {
 				seen[c.addr] = true
@@ -165,6 +172,128 @@ func (u *upstream) candidates(ctx context.Context) []candidate {
 		}
 	}
 	return out
+}
+
+// interleaveFamilies alternates IPv6 and IPv4 addresses, starting with the family of the first,
+// each family keeping the resolver's order. A name or anything else that is not an address
+// counts as the first address's family.
+func interleaveFamilies(addrs []string) []string {
+	if len(addrs) < 2 {
+		return addrs
+	}
+	isV6 := func(a string) bool { return strings.Contains(a, ":") }
+	first := isV6(addrs[0])
+	var same, other []string
+	for _, a := range addrs {
+		if isV6(a) == first {
+			same = append(same, a)
+		} else {
+			other = append(other, a)
+		}
+	}
+	out := make([]string, 0, len(addrs))
+	for i := 0; i < len(same) || i < len(other); i++ {
+		if i < len(same) {
+			out = append(out, same[i])
+		}
+		if i < len(other) {
+			out = append(out, other[i])
+		}
+	}
+	return out
+}
+
+// raceResult is what one Happy Eyeballs race over the candidates left.
+type raceResult struct {
+	conn   net.Conn    // the TCP connection that won; nil when none connected
+	won    candidate   // the candidate it belongs to
+	rest   []candidate // the candidates still to try if the winner fails later, in order
+	failed []candidate // the candidates whose TCP connect failed in this race
+	err    error       // the last connect failure, or the stream's own end
+}
+
+// race connects to cands in order, Happy Eyeballs style (RFC 8305 section 5): the first attempt
+// runs alone for one attempt delay, then the next starts beside it, and so on; an attempt that
+// fails starts the next one at once. The first connection wins and every other attempt is
+// cancelled; one that connects anyway is closed. Attempts that were cancelled say nothing about
+// their node, so they go back into rest, not into failed. Each attempt keeps its own connect
+// budget, so a wedged node still costs no more than that.
+func (u *upstream) race(ctx context.Context, cands []candidate) raceResult {
+	delay := u.attemptDelay
+	if delay <= 0 {
+		delay = connectionAttemptDelay
+	}
+	rctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	type attempt struct {
+		i    int
+		conn net.Conn
+		err  error
+	}
+	results := make(chan attempt, len(cands))
+	started, running := 0, 0
+	done := make([]bool, len(cands))
+	start := func() {
+		i := started
+		started++
+		running++
+		go func() {
+			conn, err := u.tcpConnect(rctx, cands[i])
+			results <- attempt{i, conn, err}
+		}()
+	}
+	var res raceResult
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
+	start()
+	for running > 0 {
+		select {
+		case a := <-results:
+			running--
+			done[a.i] = true
+			if a.err == nil {
+				cancel()
+				// Losers still in flight are closed when they land; the buffered channel lets
+				// every attempt finish without a reader.
+				if running > 0 {
+					go func(n int) {
+						for ; n > 0; n-- {
+							if l := <-results; l.conn != nil {
+								_ = l.conn.Close()
+							}
+						}
+					}(running)
+				}
+				res.conn, res.won = a.conn, cands[a.i]
+				for i, c := range cands {
+					if !done[i] {
+						res.rest = append(res.rest, c)
+					}
+				}
+				return res
+			}
+			if ctx.Err() != nil {
+				// The stream was stopped: that is no verdict on the node.
+				res.err = a.err
+				continue
+			}
+			res.failed = append(res.failed, cands[a.i])
+			res.err = a.err
+			if started < len(cands) {
+				start()
+				timer.Reset(delay)
+			}
+		case <-timer.C:
+			if started < len(cands) && ctx.Err() == nil {
+				start()
+				timer.Reset(delay)
+			}
+		}
+	}
+	if ctx.Err() != nil && res.err == nil {
+		res.err = ctx.Err()
+	}
+	return res
 }
 
 func (u *upstream) hosts() []string {

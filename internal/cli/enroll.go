@@ -15,6 +15,7 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/whisper-sec/whisper-cli/internal/client"
+	"github.com/whisper-sec/whisper-cli/internal/instcfg"
 )
 
 // enroll.go - ONE verb that binds THIS host to a routable Whisper /128.
@@ -67,7 +68,7 @@ type enrollResult struct {
 func newEnrollCmd() *cobra.Command {
 	var name string
 	var force, preview bool
-	var confirm string
+	var confirm, installation string
 	cmd := &cobra.Command{
 		Use:     "enroll",
 		Aliases: []string{"bind"},
@@ -108,9 +109,20 @@ func newEnrollCmd() *cobra.Command {
 			"registered under this host's name, or register a new one) and changes nothing.\n" +
 			"--confirm with the token it printed does exactly that plan, and does nothing if\n" +
 			"anything it would act on has changed since. Unlike a bare --force, a confirm never\n" +
-			"falls back to this key's own address. Pass - to read the token from stdin.",
+			"falls back to this key's own address. Pass - to read the token from stdin.\n\n" +
+			"--installation <file> enrols this client in another installation first: it checks\n" +
+			"the document (the installation.yaml its operators keep, or the same keys as JSON)\n" +
+			"and saves it to ~/.config/whisper/installation.yaml, and from then on the client\n" +
+			"reports to that installation's backend hosts and treats its address blocks as\n" +
+			"agents and infrastructure. `whisper status` names the backend. Pass - to read the\n" +
+			"document from stdin, or public to go back to the public installation.",
 		Args: cobraNoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
+			if cmd.Flags().Changed("installation") {
+				if err := enrollInstallation(installation); err != nil {
+					return err
+				}
+			}
 			confirmSet := cmd.Flags().Changed("confirm")
 			if err := enrollFixFlagsError(preview, confirm, confirmSet); err != nil {
 				return err
@@ -167,6 +179,7 @@ func newEnrollCmd() *cobra.Command {
 	cmd.Flags().StringVar(&name, "name", "", "the agent name to bind under (default: this host's hostname)")
 	cmd.Flags().BoolVar(&force, "force", false, "re-bind even when a marker already records an identity")
 	cmd.Flags().BoolVar(&preview, "preview", false, "with --force: print what it would do and change nothing")
+	cmd.Flags().StringVar(&installation, "installation", "", "enrol in the installation this document describes first (- reads stdin, public resets)")
 	cmd.Flags().StringVar(&confirm, "confirm", "", "with --force: do the plan --preview printed, given its token (- reads stdin)")
 	return cmd
 }
@@ -650,6 +663,43 @@ func enrollHostNames() []string {
 		names = append(names, raw)
 	}
 	return names
+}
+
+// enrollInstallation saves the installation document named by arg (a path, - for stdin,
+// or public) as this client's own, and says what changed. A document that does not parse
+// is refused before anything is written, so a typo never leaves the client half-moved.
+func enrollInstallation(arg string) error {
+	arg = strings.TrimSpace(arg)
+	var doc []byte
+	switch {
+	case arg == "":
+		return &client.ProblemError{Status: 400, Detail: "--installation needs a document: a path, - for stdin, or public"}
+	case strings.EqualFold(arg, instcfg.PublicName):
+		doc = []byte(instcfg.PublicName)
+	case arg == "-":
+		b, err := io.ReadAll(io.LimitReader(os.Stdin, 1<<20+1))
+		if err != nil {
+			return fmt.Errorf("reading the installation document from stdin: %w", err)
+		}
+		doc = b
+	default:
+		b, err := instcfg.ReadDocument(arg)
+		if err != nil {
+			return &client.ProblemError{Status: 400, Detail: "--installation: " + err.Error()}
+		}
+		doc = b
+	}
+	inst, err := instcfg.Save(doc)
+	if err != nil {
+		return &client.ProblemError{Status: 400, Detail: "--installation " + arg + ": " + err.Error() + "; nothing was changed"}
+	}
+	if inst.IsPublic() {
+		fmt.Fprintf(os.Stderr, "whisper: this client is back on the public installation (backend %s)\n", inst.Backend())
+		return nil
+	}
+	fmt.Fprintf(os.Stderr, "whisper: this client now belongs to installation %s (backend %s, agents in %s)\n",
+		inst.Name, inst.Backend(), inst.AgentPrefix)
+	return nil
 }
 
 // hostKeyPath is the key file the host sensor reads, when this bind writes into its profile:

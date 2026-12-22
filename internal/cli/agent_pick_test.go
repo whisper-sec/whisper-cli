@@ -143,6 +143,7 @@ func (p *pickPlane) bodies(op string) []string {
 // store, the host name, the egress tail, and the globals the root's flags write.
 func pickHarness(t *testing.T) {
 	t.Helper()
+	freshProcess(t)
 	stubSessionsDir(t) // HermeticHome too
 	savedM := machineSessionsDirFn
 	machineSessionsDirFn = func() string { return "" }

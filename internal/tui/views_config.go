@@ -48,14 +48,14 @@ func (v *configView) view(w, h int) string {
 		b.WriteString(art + "\n\n")
 	}
 
-	monitorURL := client.DefaultMonitorURL
+	monitorURL := client.DefaultMonitorURLs()[0]
 	if v.app.client != nil {
 		monitorURL = v.app.client.MonitorURL()
 	}
 	b.WriteString(th.Accent.Render("endpoints") + "\n")
 	row("control", client.DefaultControlURL)
 	row("monitor", monitorURL)
-	row("rdap", client.DefaultRDAPURL)
+	row("rdap", client.DefaultRDAPBase())
 	b.WriteString("\n")
 
 	b.WriteString(th.Accent.Render("credential") + "\n")

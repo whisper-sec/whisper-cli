@@ -65,7 +65,7 @@ func fakeTunnelProxy(t *testing.T, code byte, greetDelay, delay time.Duration, s
 	return ln.Addr().(*net.TCPAddr).Port
 }
 
-var probePeer = netip.MustParseAddr("2a04:2a01:4::b")
+var probePeer = netip.MustParseAddr("2001:db8:4::b")
 
 func outcomeOf(err error) (whale.Outcome, bool) {
 	var oe *whale.OutcomeError
@@ -154,7 +154,7 @@ func writeHolderRecord(t *testing.T, rec wgtun.PathStateRecord) {
 // through is not that tunnel's word, so it reads as nothing.
 func TestTunnelEvidence_IsTheMeasuredTunnelsWordAndNoOneElses(t *testing.T) {
 	testenv.HermeticHome(t)
-	const self = "2a04:2a01:4::a"
+	const self = "2001:db8:4::a"
 	rec := wgtun.PathStateRecord{
 		Address: self, PID: os.Getppid(), Instance: "someone-else", Updated: time.Now(),
 		Peers: []wgtun.PathPeerRecord{{Address: probePeer.String(), Path: "direct-local", Promoted: true,
@@ -177,7 +177,7 @@ func TestTunnelEvidence_IsTheMeasuredTunnelsWordAndNoOneElses(t *testing.T) {
 		t.Fatalf("the measured tunnel's own record read as %+v", ev)
 	}
 	// Its record without this peer is published, and says nothing about the peer.
-	if ev := tunnelEvidence(self, os.Getpid(), 18345, netip.MustParseAddr("2a04:2a01:4::ee")); ev.Found || !ev.Published {
+	if ev := tunnelEvidence(self, os.Getpid(), 18345, netip.MustParseAddr("2001:db8:4::ee")); ev.Found || !ev.Published {
 		t.Fatalf("a peer the tunnel holds nothing for read as %+v", ev)
 	}
 }
@@ -189,20 +189,20 @@ func TestWhaleProbeVantage_GoesThroughTheTunnelAndPinsTheNode(t *testing.T) {
 	saved := whaleProbeVia
 	t.Cleanup(func() { whaleProbeVia = saved })
 	whaleProbeVia = func(self string) (sessionRecord, bool) {
-		if self != "" && self != "2a04:2a01:4::a" {
+		if self != "" && self != "2001:db8:4::a" {
 			return sessionRecord{}, false
 		}
-		return sessionRecord{Addr: "2a04:2a01:4::a", Port: 18345, PID: os.Getpid(), Tier: "wireguard"}, true
+		return sessionRecord{Addr: "2001:db8:4::a", Port: 18345, PID: os.Getpid(), Tier: "wireguard"}, true
 	}
 	probe, tun, _ := whaleProbeVantage(time.Second, probePeer, "")
-	if _, ok := probe.(tunnelProber); !ok || tun == nil || tun.From != "2a04:2a01:4::a" || tun.Read == nil {
+	if _, ok := probe.(tunnelProber); !ok || tun == nil || tun.From != "2001:db8:4::a" || tun.Read == nil {
 		t.Fatalf("a host with a routed session probed from %T, tunnel %+v", probe, tun)
 	}
-	probe, tun, _ = whaleProbeVantage(time.Second, probePeer, "2a04:2a01:4::a")
+	probe, tun, _ = whaleProbeVantage(time.Second, probePeer, "2001:db8:4::a")
 	if _, ok := probe.(tunnelProber); !ok || tun == nil {
 		t.Fatal("the node's own session was not used for its status")
 	}
-	probe, tun, _ = whaleProbeVantage(time.Second, probePeer, "2a04:2a01:4::c")
+	probe, tun, _ = whaleProbeVantage(time.Second, probePeer, "2001:db8:4::c")
 	if _, ok := probe.(*whale.NetProber); !ok || tun != nil {
 		t.Fatalf("another node's session measured this node's paths: %T %+v", probe, tun)
 	}
@@ -224,7 +224,7 @@ func TestWhalePing_ThroughTheTunnelARefusalOnTheRoutedPeriodIsDirect(t *testing.
 	read := func() whale.PunchEvidence { n++; return routed }
 	sum := whale.Ping(context.Background(), probePeer, whale.PingOptions{
 		Address: probePeer.String(), Count: 3, Interval: time.Millisecond,
-		Tunnel: &whale.PingTunnel{From: "2a04:2a01:4::a", Read: read},
+		Tunnel: &whale.PingTunnel{From: "2001:db8:4::a", Read: read},
 	}, tunnelProber{port: port, timeout: time.Second}, nil)
 	if sum.Path != whale.PathDirectLocal || sum.Answered != 3 || n != 4 {
 		t.Fatalf("path %q answered %d reads %d, want direct-local, 3, 4", sum.Path, sum.Answered, n)
@@ -232,7 +232,7 @@ func TestWhalePing_ThroughTheTunnelARefusalOnTheRoutedPeriodIsDirect(t *testing.
 	gone := 0
 	sum = whale.Ping(context.Background(), probePeer, whale.PingOptions{
 		Address: probePeer.String(), Count: 2, Interval: time.Millisecond,
-		Tunnel: &whale.PingTunnel{From: "2a04:2a01:4::a", Read: func() whale.PunchEvidence {
+		Tunnel: &whale.PingTunnel{From: "2001:db8:4::a", Read: func() whale.PunchEvidence {
 			gone++
 			if gone > 1 {
 				return whale.PunchEvidence{}
@@ -247,7 +247,7 @@ func TestWhalePing_ThroughTheTunnelARefusalOnTheRoutedPeriodIsDirect(t *testing.
 	unreach := fakeTunnelProxy(t, 0x04, 0, time.Millisecond, false)
 	sum = whale.Ping(context.Background(), probePeer, whale.PingOptions{
 		Address: probePeer.String(), Count: 2, Interval: time.Millisecond,
-		Tunnel: &whale.PingTunnel{From: "2a04:2a01:4::a", Read: func() whale.PunchEvidence { return routed }},
+		Tunnel: &whale.PingTunnel{From: "2001:db8:4::a", Read: func() whale.PunchEvidence { return routed }},
 	}, tunnelProber{port: unreach, timeout: time.Second}, nil)
 	if sum.Answered != 0 || sum.Path != whale.PathNoPath {
 		t.Fatalf("an unreachable reply counted as an answer: %+v", sum)
@@ -261,17 +261,17 @@ func TestPickProbeSession_StatusPicksAmongItsOwnNodesSessions(t *testing.T) {
 	t.Cleanup(func() { holderAlive = savedAlive })
 	holderAlive = func(int) bool { return true }
 	recs := []sessionRecord{
-		{Addr: "2a04:2a01:4::a", Tier: "wireguard", Port: 1, PID: 11, TunnelState: tunnelUp},
-		{Addr: "2a04:2a01:4::c", Tier: "wireguard", Port: 2, PID: 12},
+		{Addr: "2001:db8:4::a", Tier: "wireguard", Port: 1, PID: 11, TunnelState: tunnelUp},
+		{Addr: "2001:db8:4::c", Tier: "wireguard", Port: 2, PID: 12},
 	}
 	alive := func(int) bool { return true }
 	if s, ok := pickProbeSession(recs, alive, ""); !ok || s.Port != 1 {
 		t.Fatalf("the host-wide pick was %+v, want the up session", s)
 	}
-	if s, ok := pickProbeSession(recs, alive, "2a04:2a01:4::c"); !ok || s.Port != 2 {
+	if s, ok := pickProbeSession(recs, alive, "2001:db8:4::c"); !ok || s.Port != 2 {
 		t.Fatalf("node c's status picked %+v, want its own session", s)
 	}
-	if _, ok := pickProbeSession(recs, alive, "2a04:2a01:4::d"); ok {
+	if _, ok := pickProbeSession(recs, alive, "2001:db8:4::d"); ok {
 		t.Fatal("a node with no session on this host was handed another node's")
 	}
 	if len(recs) != 2 {
@@ -286,7 +286,7 @@ func TestWhalePing_ThroughATunnelWithNoRecordSaysThePathIsNotKnown(t *testing.T)
 	port := fakeTunnelProxy(t, 0x05, 0, time.Millisecond, false)
 	sum := whale.Ping(context.Background(), probePeer, whale.PingOptions{
 		Address: probePeer.String(), Count: 2, Interval: time.Millisecond,
-		Tunnel: &whale.PingTunnel{From: "2a04:2a01:4::a", Read: func() whale.PunchEvidence { return whale.PunchEvidence{} }},
+		Tunnel: &whale.PingTunnel{From: "2001:db8:4::a", Read: func() whale.PunchEvidence { return whale.PunchEvidence{} }},
 	}, tunnelProber{port: port, timeout: time.Second}, nil)
 	if sum.Path != whale.PathUnknown || sum.Attempts[0].Path != whale.PathUnknown ||
 		strings.Contains(sum.Note, "relayed by a Whisper box") || !strings.Contains(sum.Note, "not known") ||

@@ -8,6 +8,8 @@ import (
 	"net/netip"
 	"sort"
 	"strings"
+
+	"github.com/whisper-sec/whisper-cli/internal/instcfg"
 )
 
 // serveheaders.go is the identity-header contract behind `whisper whale serve` and
@@ -89,10 +91,11 @@ const (
 // the strip is case-insensitive anyway.
 var untrustedHeaderPrefixes = []string{"Whisper-", "Tailscale-"}
 
-// WhisperRange is the agent address space our boxes deliver: 2a04:2a01::/32, announced by
-// AS219419. A source address inside it arrived over a tunnel whose peer is pinned to that
-// exact /128, which is what makes the address a proof rather than a claim.
-var WhisperRange = netip.MustParsePrefix("2a04:2a01::/32")
+// WhisperRange is the agent address space the installation's boxes deliver (instcfg):
+// 2a04:2a01::/32, announced by AS219419, for the public one. A source address inside it
+// arrived over a tunnel whose peer is pinned to that exact /128, which is what makes the
+// address a proof rather than a claim.
+func WhisperRange() netip.Prefix { return instcfg.AgentPrefix() }
 
 // PeerIdentity is everything we managed to establish about one caller, plus the reason for
 // each thing we could not. The zero value is a complete, honest answer: an unknown caller.

@@ -9,6 +9,7 @@ import (
 	"net/netip"
 	"strings"
 
+	"github.com/whisper-sec/whisper-cli/internal/instcfg"
 	"github.com/whisper-sec/whisper-cli/internal/wgtun"
 )
 
@@ -81,12 +82,33 @@ func (r Route) String() string { return r.CIDR.String() }
 // a route inside the /48 collides with the tailnet's own: on a single-routing-table host it is
 // the more specific one and takes the traffic, and on Linux tailscaled's policy rule shadows it
 // and it is dead. A covering route is less specific and does neither.
-var reservedPrefixes = []struct {
+//
+// The two Whisper blocks come first: the installation's own agent and infra blocks
+// (instcfg), and the public installation's whenever this is another one, since no node of
+// any installation may claim the public pair's space either.
+func reservedPrefixes() []reservedPrefix {
+	inst := instcfg.Current()
+	var out []reservedPrefix
+	seen := map[netip.Prefix]bool{}
+	add := func(p netip.Prefix, why string) {
+		if p.IsValid() && !seen[p] {
+			seen[p] = true
+			out = append(out, reservedPrefix{p.String(), why})
+		}
+	}
+	for _, in := range []instcfg.Installation{inst, instcfg.Public()} {
+		add(in.AgentPrefix, "Whisper agent identity space: advertising it would let this node claim other agents' addresses")
+		add(in.InfraPrefix, "Whisper infrastructure space")
+	}
+	return append(out, staticReservedPrefixes...)
+}
+
+type reservedPrefix struct {
 	cidr string
 	why  string
-}{
-	{"2a04:2a01::/32", "Whisper agent identity space: advertising it would let this node claim other agents' addresses"},
-	{"2a04:2a00::/32", "Whisper infrastructure space"},
+}
+
+var staticReservedPrefixes = []reservedPrefix{
 	{wgtun.TailnetV4().String(), "RFC 6598 shared address space - a carrier NAT and a Tailscale tailnet both live here, so it names a different machine on every network"},
 	{"127.0.0.0/8", "loopback"},
 	{"::1/128", "loopback"},
@@ -130,7 +152,7 @@ func ParseRoute(raw string) (Route, error) {
 	if p.Addr().Is4In6() {
 		return Route{}, fmt.Errorf("%s is an IPv4-mapped IPv6 prefix. Advertise the IPv4 prefix itself", s)
 	}
-	for _, res := range reservedPrefixes {
+	for _, res := range reservedPrefixes() {
 		rp := netip.MustParsePrefix(res.cidr)
 		if rp.Addr().Is4() != masked.Addr().Is4() {
 			continue

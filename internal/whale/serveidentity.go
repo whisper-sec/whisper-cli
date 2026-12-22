@@ -107,7 +107,7 @@ func NewIdentityCache(lookup IdentityLookup, opt IdentityCacheOptions) *Identity
 func Base(addr netip.Addr) PeerIdentity {
 	id := PeerIdentity{Address: addr}
 	if addr.IsValid() {
-		id.OnWhisperNet = WhisperRange.Contains(addr.Unmap())
+		id.OnWhisperNet = WhisperRange().Contains(addr.Unmap())
 	}
 	if !id.OnWhisperNet {
 		const off = "off Whisper net"

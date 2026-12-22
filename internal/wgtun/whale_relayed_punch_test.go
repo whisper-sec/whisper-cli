@@ -374,7 +374,7 @@ func TestRelayedPunch_TwoNatsMeetInTheSharedWindowAndGoDirect(t *testing.T) {
 		t.Skip("skipping the real-handshake NAT punch test in -short")
 	}
 	const echoPort = 7040
-	a := startNatNode(t, "2a04:2a01:4::a", newNatBind(2*time.Second), nil, 7041, fastOpts())
+	a := startNatNode(t, "2001:db8:4::a", newNatBind(2*time.Second), nil, 7041, fastOpts())
 	b := startNatNode(t, "2a04:2a01:4::b", newNatBind(2*time.Second), nil, 7042, fastOpts())
 	b.echoOn(t, echoPort)
 
@@ -504,8 +504,8 @@ func TestRelayedPunch_TheOrderInTheWindowLandsTheFirstHandshakeOverASlowPath(t *
 	natA.delay, natB.delay = 250*time.Millisecond, 250*time.Millisecond
 	idle := fastOpts()
 	idle.HealthInterval = time.Hour // idle monitors: every pass is driven here
-	a := startNatNode(t, "2a04:2a01:4::a", natA, nil, 7048, idle)
-	b := startNatNode(t, "2a04:2a01:4::b", natB, nil, 7049, idle)
+	a := startNatNode(t, "2001:db8:4::a", natA, nil, 7048, idle)
+	b := startNatNode(t, "2001:db8:4::b", natB, nil, 7049, idle)
 	pass := func(n *natNode, now time.Time) {
 		read, ok := n.tun.readPeers()
 		if !ok {
@@ -588,8 +588,8 @@ func TestRelayedPunch_TwoNatsMissedWindowsNeverMeet(t *testing.T) {
 	const life = 500 * time.Millisecond
 	idle := fastOpts()
 	idle.HealthInterval = time.Hour // idle monitors: every pass is driven here
-	a := startNatNode(t, "2a04:2a01:4::a", newNatBind(life), nil, 7043, idle)
-	b := startNatNode(t, "2a04:2a01:4::b", newNatBind(life), nil, 7044, idle)
+	a := startNatNode(t, "2001:db8:4::a", newNatBind(life), nil, 7043, idle)
+	b := startNatNode(t, "2001:db8:4::b", newNatBind(life), nil, 7044, idle)
 	pass := func(n *natNode, now time.Time) {
 		read, ok := n.tun.readPeers()
 		if !ok {
@@ -682,7 +682,7 @@ func TestRelayedPunch_ATimedOutPunchStaysRelayedSilentAndLeaksNothing(t *testing
 	const echoPort = 7045
 	farIP := mustAddr(t, "2a04:2a01:4::b")
 	// The box carries the far /128, so the relay is a real path to it.
-	a := startNatNode(t, "2a04:2a01:4::a", newNatBind(time.Second), []netip.Addr{farIP}, echoPort, fastOpts())
+	a := startNatNode(t, "2001:db8:4::a", newNatBind(time.Second), []netip.Addr{farIP}, echoPort, fastOpts())
 
 	dead := netip.AddrPortFrom(mustAddr(t, "::1"), uint16(deadUDPPort(t))).String()
 	base := time.Now()
@@ -756,8 +756,8 @@ func TestRelayedPunch_APublicHostAnswersANattedPeerFromTheAdvice(t *testing.T) {
 	if testing.Short() {
 		t.Skip("skipping the real-handshake NAT punch test in -short")
 	}
-	natted := startNatNode(t, "2a04:2a01:4::a", newNatBind(2*time.Second), nil, 7046, fastOpts())
-	public := startNatNode(t, "2a04:2a01:4::b", nil, nil, 7047, fastOpts())
+	natted := startNatNode(t, "2001:db8:4::a", newNatBind(2*time.Second), nil, 7046, fastOpts())
+	public := startNatNode(t, "2001:db8:4::b", nil, nil, 7047, fastOpts())
 
 	// The NATed node's direct-public row: the public host's declared endpoint, untimed.
 	if err := natted.tun.SetDirectPeers([]Peer{{
@@ -808,7 +808,7 @@ func TestRelayedPunch_ReadsAlternatingBetweenBoxesKeepTheTrainAndItsBackoff(t *t
 	if testing.Short() {
 		t.Skip("skipping the direct-path device test in -short")
 	}
-	a := startNatNode(t, "2a04:2a01:4::a", nil, nil, 7050, fastOpts())
+	a := startNatNode(t, "2001:db8:4::a", nil, nil, 7050, fastOpts())
 	farIP := mustAddr(t, "2a04:2a01:4::b")
 	dead := netip.AddrPortFrom(mustAddr(t, "::1"), uint16(deadUDPPort(t))).String()
 	key := strings.Repeat("6b", 32)
@@ -894,8 +894,8 @@ func TestRelayedPunch_APunchedPathThatDiesIsWithdrawnSilencedAndRescheduled(t *t
 	}
 	opts := fastOpts()
 	opts.DirectDeadAfter = 3 * peerSideKeepalive * time.Second
-	a := startNatNode(t, "2a04:2a01:4::9", nil, nil, 7051, opts)
-	other := startPeerSide(t, a.pubHex, a.addr) // the far agent, at 2a04:2a01:4::7
+	a := startNatNode(t, "2001:db8:4::9", nil, nil, 7051, opts)
+	other := startPeerSide(t, a.pubHex, a.addr) // the far agent, at 2a04:2a01:4::7, which startPeerSide hard-codes
 
 	live := netip.AddrPortFrom(mustAddr(t, "::1"), uint16(other.udpPort)).String()
 	base := time.Now()
@@ -935,7 +935,7 @@ func TestSetDirectPeers_CapsTimedPeersAndRefusesOurOwnKey(t *testing.T) {
 	if testing.Short() {
 		t.Skip("skipping the direct-path device test in -short")
 	}
-	a := startNatNode(t, "2a04:2a01:4::a", nil, nil, 7052, fastOpts())
+	a := startNatNode(t, "2001:db8:4::a", nil, nil, 7052, fastOpts())
 	dead := netip.AddrPortFrom(mustAddr(t, "::1"), uint16(deadUDPPort(t))).String()
 	var peers []Peer
 	for i := maxTimedPeers + 10; i > 0; i-- { // highest address first: the order of the read must not matter
@@ -944,7 +944,7 @@ func TestSetDirectPeers_CapsTimedPeersAndRefusesOurOwnKey(t *testing.T) {
 		peers = append(peers, Peer{Address: addr, PublicKeyHex: key, Endpoint: dead, Path: pathDirectPunch,
 			Candidates: []Candidate{{Endpoint: dead, Source: SourceObserved}}, Rendezvous: farWindow()})
 	}
-	self := Peer{Address: mustAddr(t, "2a04:2a01:4::c"), PublicKeyHex: a.pubHex, Endpoint: dead, Path: pathDirectPunch,
+	self := Peer{Address: mustAddr(t, "2001:db8:4::c"), PublicKeyHex: a.pubHex, Endpoint: dead, Path: pathDirectPunch,
 		Candidates: []Candidate{{Endpoint: dead, Source: SourceObserved}}, Rendezvous: farWindow()}
 	ownAddr := Peer{Address: a.addr, PublicKeyHex: strings.Repeat("7c", 32), Endpoint: dead, Path: pathDirectPunch,
 		Candidates: []Candidate{{Endpoint: dead, Source: SourceObserved}}, Rendezvous: farWindow()}

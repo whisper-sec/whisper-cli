@@ -253,8 +253,8 @@ func startSharedPairDelayed(t *testing.T, opts func(dir string) Options, delay t
 	var wg sync.WaitGroup
 	var errA, errB error
 	wg.Add(2)
-	go func() { defer wg.Done(); p.a, errA = startSharedNode(box, "2a04:2a01:4::a", oa, delay) }()
-	go func() { defer wg.Done(); p.b, errB = startSharedNode(box, "2a04:2a01:4::b", ob, delay) }()
+	go func() { defer wg.Done(); p.a, errA = startSharedNode(box, "2001:db8:4::a", oa, delay) }()
+	go func() { defer wg.Done(); p.b, errB = startSharedNode(box, "2001:db8:4::b", ob, delay) }()
 	wg.Wait()
 	for _, n := range []*natNode{p.a, p.b} {
 		if n != nil {
@@ -2645,7 +2645,7 @@ func TestOneWay_ALoudReArmIsNotPromotedOnTheOldSessionsHandshake(t *testing.T) {
 	}
 	a, b, _, pump := idlePair(t, 7119, nil)
 	moved := directRowTo(t, b)
-	moved.Address = mustAddr(t, "2a04:2a01:4::bb")
+	moved.Address = mustAddr(t, "2001:db8:4::bb")
 	if err := a.tun.SetDirectPeers([]Peer{moved}); err != nil {
 		t.Fatal(err)
 	}
@@ -2689,7 +2689,7 @@ func TestUnreadWindow_ClearsOnlyAWithdrawalNobodyRead(t *testing.T) {
 	}
 	// The residual: a device that had lost a /128 routed to the far end is what a resetting write of ours leaves,
 	// so the clause still speaks (nobody read the window) but does not clear it.
-	far := netip.MustParseAddr("2a04:2a01:4::b")
+	far := netip.MustParseAddr("2001:db8:4::b")
 	if note, judged := stalledFallback(n, far, before, passes, stalled); !judged || !note.cleared {
 		t.Errorf("the clause did not clear an unread withdrawal with the route intact: judged=%v %+v", judged, note)
 	}

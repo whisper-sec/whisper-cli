@@ -101,9 +101,22 @@ const (
 	// lookupMax caps concurrent socket-table lookups. On macOS and Windows a lookup copies a
 	// whole table that any local user can inflate with their own connections, so 256 at once
 	// could allocate gigabytes; a lookup that cannot get a slot within lookupWait is UNKNOWN,
-	// which is the credential path, never an admission.
+	// which is the credential path, never an admission. The wait used to be 250 ms, and under
+	// CPU load a burst of the holder's own connections queued past it and was refused (05 FF)
+	// although nothing was wrong. A second still bounds the wait well inside the pre-auth
+	// deadline, and lookupMax still bounds the memory, which is what the cap is for.
 	lookupMax  = 8
-	lookupWait = 250 * time.Millisecond
+	lookupWait = time.Second
+	// lookupRetryAfter is the pause before the one retry of a lookup that found no socket. An
+	// accepted connection's client socket exists; a lookup that misses it under load (a netlink
+	// reply past its timeout, then a table read that raced a busy kernel) is asked once more
+	// inside the same slot rather than refusing the holder's own client. A stranger the kernel
+	// truly cannot name costs one extra lookup.
+	lookupRetryAfter = 20 * time.Millisecond
+	// selfTestTries is how many times the startup self-test may run before the forwarder
+	// decides it cannot name users. A self-test that found no socket says nothing about the
+	// reader, only about the moment; one that named the WRONG user is not retried.
+	selfTestTries = 3
 	// preAuthMax caps every connection that has not yet been admitted, owner or not. A
 	// connection over it is closed before the peer lookup and before any read, so a flood of
 	// connections costs the holder one accept and one close each, never a table walk. Admission
@@ -118,30 +131,80 @@ type peerClass int
 
 const (
 	peerOther   peerClass = iota // known, not the holder, not listed
-	peerUnknown                  // the kernel could not name it
+	peerUnknown                  // the kernel could not name it: no socket for the exact tuple
 	peerOwner                    // the holder's own user
 	peerListed                   // on the share list
+	// The two other reasons a client reads as unknown, kept apart so a refusal says which
+	// one it was. Both are UNKNOWN to admission: the credential admits, identity does not.
+	peerUnknownBusy      // every lookup slot stayed taken for lookupWait
+	peerUnknownUntrusted // the reader failed its self-test, so no lookup is believed
 )
 
 func (c peerClass) trusted() bool { return c == peerOwner || c == peerListed }
 
+// unknown reports whether admission knows nothing about the client, for whatever reason.
+func (c peerClass) unknown() bool {
+	return c == peerUnknown || c == peerUnknownBusy || c == peerUnknownUntrusted
+}
+
+// unknownWhy is the refusal line's account of an unidentified client, so a holder whose own
+// traffic was refused can tell load from a sandbox from a stranger.
+func (c peerClass) unknownWhy() string {
+	switch c {
+	case peerUnknownBusy:
+		return "a client this host could not identify in time (every socket lookup stayed busy for " +
+			lookupWait.String() + ", which is load, not a stranger)"
+	case peerUnknownUntrusted:
+		return "a client this host cannot identify (this forwarder's identity self-test failed, so only the" +
+			" session credential admits)"
+	}
+	return "a client this host could not identify (the kernel named no socket for its connection)"
+}
+
 // gate is the per-proxy admission state.
 type gate struct {
-	mu       sync.Mutex
-	pending  map[peerid.ID]int       // concurrent unauthenticated handshakes per principal
-	lastLog  map[peerid.ID]time.Time // last refusal line per principal
-	refused  uint64
-	preAuth  int // connections accepted and not yet admitted
-	holder   peerid.ID
-	lookupFn func(client, server netip.AddrPort) (peerid.Peer, bool)
+	mu      sync.Mutex
+	pending map[peerid.ID]int       // concurrent unauthenticated handshakes per principal
+	lastLog map[peerid.ID]time.Time // last refusal line per principal
+	refused uint64
+	// unidentified counts lookups that ended UNKNOWN, by reason: [busy, miss, untrusted].
+	unidentified [3]uint64
+	preAuth      int // connections accepted and not yet admitted
+	holder       peerid.ID
+	lookupFn     func(client, server netip.AddrPort) (peerid.Peer, bool)
 	// identityOK is the startup self-test: the forwarder could name its own user's client (and,
 	// for a privileged holder, tell its own process). When it could not (netlink denied in a
 	// sandbox, no /proc, a socket-table layout this build misreads), no lookup is trusted: every
 	// client reads as UNKNOWN and is admitted only with the credential, which the holder's own
 	// clients then carry.
 	identityOK bool
-	lookups    chan struct{} // lookupMax slots; nil until the first lookup
-	lookupOnce sync.Once
+	// selfTesting is true from the first accept until the self-test has decided, and selfConns
+	// holds the client ends of the self-test's own dials. The accept loop serves those dials like
+	// any client; they close at once, so their lookups would read as misses and their unknown
+	// counts as a load signal that is only the forwarder looking at itself. An entry is honoured
+	// for selfConnTTL: the self-test closes first, so its tuple sits in TIME_WAIT far longer and
+	// no other socket can be that client meanwhile.
+	selfTesting bool
+	selfConns   map[netip.AddrPort]time.Time
+	lookups     chan struct{} // lookupMax slots; nil until the first lookup
+	lookupOnce  sync.Once
+}
+
+const selfConnTTL = 30 * time.Second
+
+// selfConnLocked reports whether client is one of the self-test's own dials, pruning stale entries.
+// Called with g.mu held.
+func (g *gate) selfConnLocked(client netip.AddrPort, now time.Time) bool {
+	hit := false
+	for c, at := range g.selfConns {
+		switch {
+		case now.Sub(at) >= selfConnTTL:
+			delete(g.selfConns, c)
+		case c == client:
+			hit = true
+		}
+	}
+	return hit
 }
 
 // acquireLookup takes a lookup slot, waiting at most lookupWait.
@@ -191,21 +254,70 @@ func (p *Proxy) selfTest() {
 		lookup = peerid.Lookup
 	}
 	ok := false
-	if c, err := net.DialTimeout("tcp", p.addr, 2*time.Second); err == nil {
-		la, ok1 := c.LocalAddr().(*net.TCPAddr)
-		ra, ok2 := c.RemoteAddr().(*net.TCPAddr)
-		if ok1 && ok2 {
-			peer, known := lookup(la.AddrPort(), ra.AddrPort())
-			// The self-test dials from this very process, so for a privileged holder Mine must be
-			// true as well: that proves the pid half of the reader, not only the uid half.
-			ok = known && peer.ID == p.gate.holder && peer.ID != peerid.Unknown &&
-				(!peerid.Privileged(peer.ID) || peer.Mine)
+	for try := 1; try <= selfTestTries && !ok; try++ {
+		if try > 1 {
+			time.Sleep(time.Duration(try-1) * 50 * time.Millisecond)
 		}
-		_ = c.Close()
+		var transient bool
+		ok, transient = p.selfTestOnce(lookup)
+		if !transient {
+			break // the reader answered, and named someone else: retrying would only repeat it
+		}
 	}
 	p.gate.mu.Lock()
 	p.gate.identityOK = ok
+	p.gate.selfTesting = false
 	p.gate.mu.Unlock()
+}
+
+// selfTestOnce is one self-test dial and lookup. transient is true when it learned nothing about
+// the reader (the dial failed, or the kernel named no socket), which is worth one more try.
+func (p *Proxy) selfTestOnce(lookup func(client, server netip.AddrPort) (peerid.Peer, bool)) (ok, transient bool) {
+	c, err := net.DialTimeout("tcp", p.addr, 2*time.Second)
+	if err != nil {
+		return false, true
+	}
+	defer c.Close()
+	la, ok1 := c.LocalAddr().(*net.TCPAddr)
+	ra, ok2 := c.RemoteAddr().(*net.TCPAddr)
+	if !ok1 || !ok2 {
+		return false, false
+	}
+	p.gate.mu.Lock()
+	if p.gate.selfConns == nil {
+		p.gate.selfConns = map[netip.AddrPort]time.Time{}
+	}
+	p.gate.selfConns[la.AddrPort()] = time.Now()
+	p.gate.mu.Unlock()
+	peer, known := lookup(la.AddrPort(), ra.AddrPort())
+	if !known {
+		return false, true
+	}
+	// The self-test dials from this very process, so for a privileged holder Mine must be
+	// true as well: that proves the pid half of the reader, not only the uid half.
+	return peer.ID == p.gate.holder && peer.ID != peerid.Unknown &&
+		(!peerid.Privileged(peer.ID) || peer.Mine), false
+}
+
+// UnidentifiedPeers is how many client lookups ended unknown since the forwarder started, by
+// reason: every slot busy, no socket found, and an untrusted reader.
+func (p *Proxy) UnidentifiedPeers() (busy, miss, untrusted uint64) {
+	p.gate.mu.Lock()
+	defer p.gate.mu.Unlock()
+	return p.gate.unidentified[0], p.gate.unidentified[1], p.gate.unidentified[2]
+}
+
+func (g *gate) countUnidentified(c peerClass) {
+	i := 1
+	switch c {
+	case peerUnknownBusy:
+		i = 0
+	case peerUnknownUntrusted:
+		i = 2
+	}
+	g.mu.Lock()
+	g.unidentified[i]++
+	g.mu.Unlock()
 }
 
 // SetAccess arms (or re-arms) the forwarder's admission rule. Safe while serving; a connection
@@ -243,23 +355,43 @@ func (p *Proxy) classify(conn net.Conn, a Access) (peerClass, peerid.ID) {
 		return peerUnknown, peerid.Unknown
 	}
 	p.gate.mu.Lock()
-	trusted := p.gate.identityOK
+	trusted, testing := p.gate.identityOK, p.gate.selfTesting
+	self := p.gate.selfConnLocked(ra.AddrPort(), time.Now())
 	p.gate.mu.Unlock()
+	if self {
+		return peerUnknown, peerid.Unknown // the self-test's own dial: never looked up, never counted
+	}
 	if !trusted {
-		return peerUnknown, peerid.Unknown // the reader failed its own self-test: trust none of it
+		if !testing {
+			p.gate.countUnidentified(peerUnknownUntrusted)
+		}
+		return peerUnknownUntrusted, peerid.Unknown // the reader failed its own self-test: trust none of it
 	}
 	lookup := p.gate.lookupFn
 	if lookup == nil {
 		lookup = peerid.Lookup
 	}
 	if !p.gate.acquireLookup() {
-		return peerUnknown, peerid.Unknown
+		p.gate.countUnidentified(peerUnknownBusy)
+		return peerUnknownBusy, peerid.Unknown
 	}
 	peer, known := lookup(ra.AddrPort(), la.AddrPort())
+	if !known || peer.ID == peerid.Unknown {
+		// Look once more, inside the same slot: the client socket of an accepted connection
+		// exists, so a miss under load is worth a second look before the holder is refused
+		time.Sleep(lookupRetryAfter)
+		peer, known = lookup(ra.AddrPort(), la.AddrPort())
+	}
 	p.gate.releaseLookup()
 	id := peer.ID
 	switch {
 	case !known || id == peerid.Unknown:
+		p.gate.mu.Lock()
+		self = p.gate.selfConnLocked(ra.AddrPort(), time.Now())
+		p.gate.mu.Unlock()
+		if !self {
+			p.gate.countUnidentified(peerUnknown)
+		}
 		return peerUnknown, peerid.Unknown
 	case id == p.gate.holder && (!peerid.Privileged(id) || peer.Mine):
 		return peerOwner, id
@@ -302,8 +434,8 @@ func (p *Proxy) refuse(a Access, id peerid.ID, cls peerClass, why string) {
 	p.gate.refused++
 	p.gate.mu.Unlock()
 	who := "a process of another local user"
-	if cls == peerUnknown {
-		who = "a client this host could not identify"
+	if cls.unknown() {
+		who = cls.unknownWhy()
 	}
 	line := fmt.Sprintf("whisper: refused %s on %s (%s); this session is not shared with it", who, p.addr, why)
 	if h := strings.TrimSpace(a.Hint); h != "" {

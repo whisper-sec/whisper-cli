@@ -9,6 +9,7 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"errors"
+	"fmt"
 	"net/netip"
 	"os"
 	"path/filepath"
@@ -457,21 +458,27 @@ func TestARefusedBirthIsStrippedAndTheConnectGoesOn(t *testing.T) {
 	}
 }
 
+// Each round is a new process on a new host settling the same address, as a second -count run or
+// a test order that settles kelAddr first would be; each must commit once.
 func TestASealedAnswerTriggersExactlyOneCommit(t *testing.T) {
-	f, cur, _ := heldIdentity(t, kelAddr, true)
-	keys := &connectKeys{identity: cur}
-	res := f.row("", nil).Result
-	settleChain(context.Background(), nil, res, keys)
-	settleChain(context.Background(), nil, res, keys)
-	if strings.Join(f.calls, ",") != "commit" {
-		t.Fatalf("one commit per sealed answer per process: %v", f.calls)
-	}
-	if f.head().Kind != kel.RIC || f.head().Sealed() {
-		t.Fatal("the chain is committed")
-	}
-	next, err := idkey.NextKey(cur)
-	if err != nil || f.head().Next != next.Commitment() {
-		t.Fatal("the commitment is to a next key this host keeps")
+	for round := 1; round <= 2; round++ {
+		t.Run(fmt.Sprintf("process %d", round), func(t *testing.T) {
+			f, cur, _ := heldIdentity(t, kelAddr, true)
+			keys := &connectKeys{identity: cur}
+			res := f.row("", nil).Result
+			settleChain(context.Background(), nil, res, keys)
+			settleChain(context.Background(), nil, res, keys)
+			if strings.Join(f.calls, ",") != "commit" {
+				t.Fatalf("one commit per sealed answer per process: %v", f.calls)
+			}
+			if f.head().Kind != kel.RIC || f.head().Sealed() {
+				t.Fatal("the chain is committed")
+			}
+			next, err := idkey.NextKey(cur)
+			if err != nil || f.head().Next != next.Commitment() {
+				t.Fatal("the commitment is to a next key this host keeps")
+			}
+		})
 	}
 }
 

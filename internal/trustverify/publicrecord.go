@@ -16,7 +16,6 @@ import (
 	"net/url"
 	"sort"
 	"strings"
-	"sync/atomic"
 	"time"
 
 	"github.com/miekg/dns"
@@ -179,21 +178,16 @@ func ReadPublicRecord(ctx context.Context, target string, opts Options) (*Public
 		Records:   []PublishedRecord{},
 	}
 
-	before := res.failures.Load()
 	addr, fqdn, err := v.proveIdentity(ctx, target)
 	if addr.IsValid() {
 		rec.Address = addr.String()
 	}
 	rec.FQDN = trimDot(fqdn)
 	if err != nil {
-		// proveIdentity words its errors with %v, so the typed transport error does not survive
-		// in the chain; a lookup that brought nothing back during the proof is what made it
-		// unchecked.
-		state := stateOf(err)
-		if state == RecordFailed && res.failures.Load() != before {
-			state = RecordUnchecked
-		}
-		rec.Name = NameProof{State: state, Detail: err.Error()}
+		// The state is the error's own: proveIdentity wraps with %w, so a lookup that brought
+		// nothing back reaches stateOf as a fetchError. A lookup that failed elsewhere during the
+		// proof says nothing about why this one did.
+		rec.Name = NameProof{State: stateOf(err), Detail: err.Error()}
 	} else {
 		rec.Name = NameProof{State: RecordValidated, Detail: fmt.Sprintf(
 			"the PTR of %s names %s and its AAAA holds the address again, both validated from the root",
@@ -231,33 +225,38 @@ func resolverName(opts Options) string {
 }
 
 // fetchError is a lookup that brought back nothing to validate: the resolver could not be
-// reached, timed out, or answered SERVFAIL or REFUSED. The queries go out with CD=1, so a
-// validating upstream hands over even the records it holds bogus and the validator here judges
-// them; only an upstream that ignores CD turns a bogus answer into a SERVFAIL, and then there
-// is nothing here to judge.
+// reached, timed out, or answered SERVFAIL, REFUSED, FORMERR or NOTIMP. The queries go out with
+// CD=1, so a validating upstream hands over even the records it holds bogus and the validator
+// here judges them; only an upstream that ignores CD turns a bogus answer into a SERVFAIL, and
+// then there is nothing here to judge. FORMERR and NOTIMP say the resolver could not take or
+// serve the query: a statement about the resolver, not about the name, which a different
+// resolver could still prove, so they are unchecked and never failed.
+//
+// An NXDOMAIN is not one: it is an answer about the name. Where a record must be present
+// (ValidateRRSet, the name proof's PTR and AAAA) it reads as no record and the proof fails; the
+// NSEC or NSEC3 that would prove the absence is not checked there, so that failure says the
+// record was not proven, not that its absence was. Where an absence is a valid outcome
+// (validateOrDeny, the published records) it counts only once a signed denial proves it.
 type fetchError struct{ err error }
 
 func (e *fetchError) Error() string { return e.err.Error() }
 func (e *fetchError) Unwrap() error { return e.err }
 
 // transportResolver marks every lookup that brought nothing back as a fetchError, so a state is
-// decided by the error's type and not by its wording, and counts them.
+// decided by the error's type and not by its wording or by how many lookups failed.
 type transportResolver struct {
-	inner    Resolver
-	failures atomic.Int64
+	inner Resolver
 }
 
 func (r *transportResolver) Query(ctx context.Context, name string, qtype uint16) (*dns.Msg, error) {
 	msg, err := r.inner.Query(ctx, name, qtype)
 	switch {
 	case err != nil:
-		r.failures.Add(1)
 		return nil, &fetchError{err: err}
 	case msg == nil:
-		r.failures.Add(1)
 		return nil, &fetchError{err: fmt.Errorf("no response")}
-	case msg.Rcode == dns.RcodeServerFailure || msg.Rcode == dns.RcodeRefused:
-		r.failures.Add(1)
+	case msg.Rcode == dns.RcodeServerFailure || msg.Rcode == dns.RcodeRefused ||
+		msg.Rcode == dns.RcodeFormatError || msg.Rcode == dns.RcodeNotImplemented:
 		return nil, &fetchError{err: fmt.Errorf("the resolver answered %s, with nothing to validate",
 			dns.RcodeToString[msg.Rcode])}
 	}

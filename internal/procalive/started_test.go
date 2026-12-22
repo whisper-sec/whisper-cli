@@ -65,7 +65,9 @@ func TestSameStart_AnUnreadableStartLeavesThePidVerdict(t *testing.T) {
 }
 
 // Round trip through a real second process: its token is its own, matches while it lives, and
-// is gone once it has exited and been reaped.
+// once it has exited and been reaped the pid no longer passes as that holder. What "gone" means
+// is the platform's own (exitedHolderIsGone): Linux drops /proc/<pid> at the reap, while Windows
+// keeps an exited process's object, start time and all, for as long as anyone holds a handle.
 func TestStarted_AChildsTokenRoundTripsUntilItExits(t *testing.T) {
 	exe, err := os.Executable()
 	if err != nil {
@@ -97,7 +99,5 @@ func TestStarted_AChildsTokenRoundTripsUntilItExits(t *testing.T) {
 	if err := cmd.Wait(); err != nil {
 		t.Fatalf("child: %v", err)
 	}
-	if again, ok := Started(pid); ok && again == tok {
-		t.Fatalf("an exited, reaped child still reads its start token %q", again)
-	}
+	exitedHolderIsGone(t, pid, tok)
 }

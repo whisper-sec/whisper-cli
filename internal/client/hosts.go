@@ -3,10 +3,14 @@
 
 package client
 
-// DefaultReportFallbackBases are the public Whisper hosts a client falls back to, in order.
-// They are the active/active pair the monitor stream rides: both answer identically, so the
-// first reachable one wins and there is nothing to choose between them.
-var DefaultReportFallbackBases = []string{
-	"https://ns1.whisper.online",
-	"https://ns2.whisper.online",
+import "github.com/whisper-sec/whisper-cli/internal/instcfg"
+
+// DefaultReportFallbackBases are the hosts a client falls back to, in order: the
+// installation's nameserver pair (instcfg). For the public installation that is
+// https://ns1.whisper.online then https://ns2.whisper.online, the active/active pair the
+// monitor stream rides: both answer identically, so the first reachable one wins and there
+// is nothing to choose between them. An enrolled or managed client gets its own
+// installation's pair instead.
+func DefaultReportFallbackBases() []string {
+	return instcfg.Current().Backends()
 }

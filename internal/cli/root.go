@@ -139,8 +139,8 @@ func NewRootCommand() *cobra.Command {
 	pf.StringVar(&g.agent, "agent", "", "select an existing agent by id or /128 (global selector)")
 	pf.StringVar(&g.controlURL, "control-url", "", "override the control endpoint (default "+client.DefaultControlURL+")")
 	pf.StringVar(&g.monitorURL, "monitor-url", "", "override the monitor SSE endpoint")
-	pf.StringVar(&g.rdapURL, "rdap-url", "", "override the RDAP endpoint (default "+client.DefaultRDAPURL+")")
-	pf.StringVar(&g.verifyURL, "verify-url", "", "override the verify-identity endpoint (default "+client.DefaultVerifyURL+")")
+	pf.StringVar(&g.rdapURL, "rdap-url", "", "override the RDAP endpoint (default: the installation's, "+client.DefaultRDAPURL+" for the public one)")
+	pf.StringVar(&g.verifyURL, "verify-url", "", "override the verify-identity endpoint (default: the installation's RDAP host, "+client.DefaultVerifyURL+" for the public one)")
 	pf.StringVar(&g.echoURL, "echo-url", "", "override the egress source-IP echo endpoint (default "+client.DefaultEchoURL+")")
 	pf.StringVar(&g.consoleURL, "console-url", "", "override the console endpoint for device login (default "+client.DefaultConsoleURL+")")
 	pf.StringVar(&g.keyFile, "key-file", "", "override the key file (default ~/.config/whisper/key); set "+client.NoKeyFileEnv+"=1 to never read a key file or the keychain")
@@ -190,6 +190,7 @@ func NewRootCommand() *cobra.Command {
 		newConfigCmd(),
 		newWhaleCmd(),
 		newAlertsCmd(),
+		newRulePackCmd(),
 		newPanelCmd(),
 	)
 	// The endpoint half of the surface registers itself through this hook rather than

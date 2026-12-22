@@ -22,6 +22,7 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/whisper-sec/whisper-cli/internal/client"
+	"github.com/whisper-sec/whisper-cli/internal/instcfg"
 	"github.com/whisper-sec/whisper-cli/internal/sysexec"
 )
 
@@ -67,7 +68,7 @@ type sysPolicySpec struct {
 	Applies string
 }
 
-// sysPolicySpecs is the whole surface. Short on purpose: three keys that each do
+// sysPolicySpecs is the whole surface. Short on purpose: four keys that each do
 // something, rather than twenty that read well in a table.
 func sysPolicySpecs() []sysPolicySpec {
 	return []sysPolicySpec{
@@ -86,6 +87,16 @@ func sysPolicySpecs() []sysPolicySpec {
 			Help: "the file the API key is read from, and the file `whisper login <key>` writes. It " +
 				"fills --key-file when the command line did not pass one, so a key your MDM already " +
 				"dropped on the machine is the key every command uses.",
+		},
+		{
+			Name:    "InstallationDocument",
+			Kind:    "string",
+			Applies: "the installation `whisper status` names, the backend hosts and the agent block",
+			Help: "the installation document (the installation.yaml your operators keep) this machine " +
+				"belongs to, as an absolute path, or public for the public installation. It sets the " +
+				"backend hosts the client reports to and the address blocks it treats as agents and " +
+				"infrastructure. A document a person enrols with (`whisper enroll --installation`) or " +
+				"names in " + instcfg.EnvVar + " still wins.",
 		},
 		{
 			Name:    "AllowInteractiveLogin",
@@ -109,6 +120,8 @@ func sysPolicyTemplateValue(spec sysPolicySpec, goos string) string {
 		return client.DefaultControlURL
 	case "KeyFile":
 		return managedKeyFileExample(goos)
+	case "InstallationDocument":
+		return instcfg.PublicName
 	case "AllowInteractiveLogin":
 		return "true"
 	}
@@ -261,10 +274,11 @@ func readSysPolicyFile(goos, path string) (map[string]any, error) {
 // with no policy at all. A struct that is copied, reset or constructed by a path that
 // forgets a field must never lock a person out of their own CLI.
 type sysPolicy struct {
-	ControlURL         string
-	KeyFile            string
-	NoInteractiveLogin bool
-	Origin             string // where the values came from; "" when no store was found
+	ControlURL           string
+	KeyFile              string
+	InstallationDocument string // an absolute path; "" for the public installation
+	NoInteractiveLogin   bool
+	Origin               string // where the values came from; "" when no store was found
 }
 
 // sysPolicySetting is one row of `syspolicy list`.
@@ -318,6 +332,8 @@ func resolveSysPolicy(store sysPolicyStore) (sysPolicy, sysPolicyView) {
 			set.Value = client.DefaultControlURL
 		case "KeyFile":
 			set.Value = client.DefaultKeyFile()
+		case "InstallationDocument":
+			set.Value = instcfg.PublicName
 		case "AllowInteractiveLogin":
 			set.Value = "true"
 		}
@@ -424,6 +440,14 @@ func applySysPolicySetting(p *sysPolicy, spec sysPolicySpec, raw any) (string, s
 					"(a relative path would resolve against whatever directory the command was run from)", s)
 			}
 			p.KeyFile = s
+		case "InstallationDocument":
+			if strings.EqualFold(s, instcfg.PublicName) {
+				return instcfg.PublicName, ""
+			}
+			if !filepath.IsAbs(s) {
+				return "", fmt.Sprintf("InstallationDocument must be an absolute path or public, and the policy set %q; ignored", s)
+			}
+			p.InstallationDocument = s
 		}
 		return s, ""
 	}
@@ -489,6 +513,9 @@ func applySysPolicy(p sysPolicy) {
 	if g.keyFile == "" && p.KeyFile != "" {
 		g.keyFile = p.KeyFile
 	}
+	// The installation's own precedence (instcfg) puts the environment and an enrolled
+	// document ahead of this, the same ordering as a flag ahead of the policy above.
+	instcfg.SetManagedPath(p.InstallationDocument)
 }
 
 // interactiveLoginAllowed is the single question the login paths ask.

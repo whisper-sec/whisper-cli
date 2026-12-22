@@ -24,6 +24,7 @@ require (
 
 require (
 	golang.org/x/net v0.64.0
+	gopkg.in/yaml.v3 v3.0.1
 	gvisor.dev/gvisor v0.0.0-20250503011706-39ed1f5ac29c
 )
 

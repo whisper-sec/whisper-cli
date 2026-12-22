@@ -118,9 +118,7 @@ func (v *Validator) validateAnswer(ctx context.Context, answer, ns []dns.RR, nam
 		if err != nil {
 			// One signature with a broken chain must not shadow a good one beside it: keep
 			// the reason and try the next signature.
-			if chainErr == nil {
-				chainErr = err
-			}
+			chainErr = keepChainErr(chainErr, err)
 			continue
 		}
 		err = v.verifyWithKeys(sig, rrset, zoneKeys, budget)
@@ -151,6 +149,11 @@ func (v *Validator) validateAnswer(ctx context.Context, answer, ns []dns.RR, nam
 		if isCapError(err) {
 			return nil, nil, err
 		}
+	}
+	// A signature whose chain could not be fetched might still have proved the RRset, so that
+	// outranks every judged failure: the answer is undecided, not disproved.
+	if isFetchError(chainErr) {
+		return nil, nil, chainErr
 	}
 	if proofErr != nil {
 		return nil, nil, proofErr
@@ -311,9 +314,7 @@ func (v *Validator) validateDS(ctx context.Context, zone string) ([]*dns.DS, err
 		}
 		parentKeys, err := v.keyForZone(ctx, sig.SignerName)
 		if err != nil {
-			if chainErr == nil {
-				chainErr = err // a broken signature must not shadow a good one beside it
-			}
+			chainErr = keepChainErr(chainErr, err) // a broken signature must not shadow a good one beside it
 			continue
 		}
 		err = v.verifyWithKeys(sig, dsRRset, parentKeys, budget)
@@ -378,6 +379,24 @@ const (
 type capError struct{ msg string }
 
 func (e *capError) Error() string { return e.msg }
+
+// keepChainErr picks which of two broken chains' reasons to report once no signature has
+// verified. A lookup that brought nothing back (a fetchError) wins over a judged failure,
+// whichever signature came first: that chain might still have proved the RRset, so the
+// outcome is undecided, and the signatures' order must not turn it into a failure.
+// Otherwise the first reason is kept.
+func keepChainErr(kept, err error) error {
+	if kept == nil || (!isFetchError(kept) && isFetchError(err)) {
+		return err
+	}
+	return kept
+}
+
+// isFetchError reports whether err is, or wraps, a lookup that brought nothing back.
+func isFetchError(err error) bool {
+	var fe *fetchError
+	return errors.As(err, &fe)
+}
 
 func isCapError(err error) bool {
 	var c *capError

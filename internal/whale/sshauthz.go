@@ -21,6 +21,7 @@ import (
 	xssh "golang.org/x/crypto/ssh"
 	"golang.org/x/net/publicsuffix"
 
+	"github.com/whisper-sec/whisper-cli/internal/instcfg"
 	"github.com/whisper-sec/whisper-cli/internal/trustverify"
 )
 
@@ -98,11 +99,12 @@ type AuthzPolicy struct {
 	AllowTLSA bool
 }
 
-// AgentsPrefix is the address block hosted agents are allocated from. A hosted fleet's
-// members are always inside it, so a caller outside it is refused before any lookup: an
+// AgentsPrefix is the address block hosted agents are allocated from: the installation's
+// agent block (instcfg), 2a04:2a01::/32 for the public one. A hosted fleet's members are
+// always inside it, so a caller outside it is refused before any lookup: an
 // unauthenticated stranger must not be able to make this host walk a DNSSEC chain through
 // a reverse zone the stranger controls.
-var AgentsPrefix = netip.MustParsePrefix("2a04:2a01::/32")
+func AgentsPrefix() netip.Prefix { return instcfg.AgentPrefix() }
 
 // UID0 reports whether a local account has uid 0, and whether that could be told. A seam,
 // so a test can stand in for the account database.
@@ -304,8 +306,8 @@ func Authorize(ctx context.Context, lk AuthzLookup, pol AuthzPolicy, req AuthzRe
 	if src.IsLoopback() || src.IsUnspecified() {
 		return deny("the connection came from %s on this host, not from a fleet member's address", src)
 	}
-	if allHosted(pol.Fleets) && !AgentsPrefix.Contains(src) {
-		return deny("%s is outside %s, where every hosted agent lives, so it is not a fleet member", src, AgentsPrefix)
+	if allHosted(pol.Fleets) && !AgentsPrefix().Contains(src) {
+		return deny("%s is outside %s, where every hosted agent lives, so it is not a fleet member", src, AgentsPrefix())
 	}
 
 	// 1. The address names itself, from the signed reverse tree.
@@ -347,9 +349,9 @@ func Authorize(ctx context.Context, lk AuthzLookup, pol AuthzPolicy, req AuthzRe
 		// A hosted tenant's agents all live in the agent block. In a set that also holds a
 		// fleet in its own domain the prefilter above could not run, so it is applied here,
 		// per fleet, before anything else is asked about the name.
-		if fl.Tenant != "" && !AgentsPrefix.Contains(src) {
+		if fl.Tenant != "" && !AgentsPrefix().Contains(src) {
 			reasons = append(reasons, fmt.Sprintf("%s is outside %s, where every agent of %s lives",
-				src, AgentsPrefix, strings.TrimSuffix(fl.Zone, ".")))
+				src, AgentsPrefix(), strings.TrimSuffix(fl.Zone, ".")))
 			continue
 		}
 		via, why, ok := proveName(ctx, lk, pol, fl, src, n, req.KeyType, blob, pub)

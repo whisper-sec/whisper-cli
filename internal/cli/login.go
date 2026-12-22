@@ -480,8 +480,8 @@ func newConfigCmd() *cobra.Command {
 			}
 			cfg := map[string]any{
 				"control_url": orVal(g.controlURL, client.DefaultControlURL),
-				"monitor_url": orVal(g.monitorURL, client.DefaultMonitorURL),
-				"rdap_url":    orVal(g.rdapURL, client.DefaultRDAPURL),
+				"monitor_url": orVal(g.monitorURL, client.DefaultMonitorURLs()[0]),
+				"rdap_url":    orVal(g.rdapURL, client.DefaultRDAPBase()),
 				"console_url": orVal(g.consoleURL, client.DefaultConsoleURL),
 				"key_file":    keyFile,
 				"key_source":  string(cred.Source),
