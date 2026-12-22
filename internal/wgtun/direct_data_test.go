@@ -457,7 +457,8 @@ func awaitDirect(t *testing.T, cond func() bool, a, b *natNode) bool {
 // are a's options; its PathStateDir is set here.
 func dataPair(t *testing.T, port int, optsA Options) (a, b *natNode, dir string) {
 	t.Helper()
-	aIP, bIP := mustAddr(t, "2a04:2a01:4::a"), mustAddr(t, "2a04:2a01:4::b")
+	// b stays in the agent block: vouchedListed (below) goes through ListedPeer, which refuses any other prefix.
+	aIP, bIP := mustAddr(t, "2001:db8:4::a"), mustAddr(t, "2a04:2a01:4::b")
 	dir = t.TempDir()
 	optsA.PathStateDir = dir
 	a = startNatNode(t, aIP.String(), newNatBind(30*time.Second), []netip.Addr{bIP}, port, optsA)
@@ -947,8 +948,8 @@ func TestDirectData_TheTunnelsProxySaysRefusedOnlyForARefusal(t *testing.T) {
 	if got1 == got0 {
 		t.Fatal("the refusal did not come back from b over the direct peer, so this proves nothing about it")
 	}
-	// An agent address that no peer holds and a's box does not answer for: nothing comes back.
-	if code, took := reply("[2a04:2a01:4::dead]:443"); code != 0x06 || took < opts.DialTimeout {
+	// An address that no peer holds and a's box does not answer for: nothing comes back.
+	if code, took := reply("[2001:db8:4::dead]:443"); code != 0x06 || took < opts.DialTimeout {
 		t.Fatalf("a dial nothing answered replied 0x%02x after %v, want 0x06 (timed out) after the %v dial timeout, never 0x05", code, took, opts.DialTimeout)
 	}
 }
@@ -995,7 +996,7 @@ func TestDirectData_AnOrphanOnTheDeviceIsRemoved(t *testing.T) {
 	}
 	a, _, _ := dataPair(t, 7101, fastOpts())
 	orphan := strings.Repeat("4d", 32)
-	if err := a.tun.dev.IpcSet("public_key=" + orphan + "\nendpoint=[::1]:9\nallowed_ip=2a04:2a01:4::e/128\n"); err != nil {
+	if err := a.tun.dev.IpcSet("public_key=" + orphan + "\nendpoint=[::1]:9\nallowed_ip=2001:db8:4::e/128\n"); err != nil {
 		t.Fatal(err)
 	}
 	if !waitFor(liveness, func() bool { present, _, _ := peerSection(t, a.tun, orphan); return !present }) {
@@ -1110,7 +1111,7 @@ func TestDirectData_APromotionDecidedBeforeAReArmIsNotWritten(t *testing.T) {
 	old := decided.peer
 	a.tun.mu.Unlock()
 	moved := directRowTo(t, b)
-	moved.Address = mustAddr(t, "2a04:2a01:4::bb")
+	moved.Address = mustAddr(t, "2001:db8:4::bb")
 	if err := a.tun.SetDirectPeers([]Peer{moved}); err != nil {
 		t.Fatal(err)
 	}
@@ -1139,9 +1140,9 @@ func TestDirectData_AQuietDecidedBeforeAReArmIsNotWritten(t *testing.T) {
 		old := decided.peer
 		a.tun.mu.Unlock()
 		moved := directRowTo(t, b)
-		moved.Address = mustAddr(t, "2a04:2a01:4::bb")
+		moved.Address = mustAddr(t, "2001:db8:4::bb")
 		if demoting {
-			moved.Address = mustAddr(t, "2a04:2a01:4::bc")
+			moved.Address = mustAddr(t, "2001:db8:4::bc")
 		}
 		if err := a.tun.SetDirectPeers([]Peer{moved}); err != nil {
 			t.Fatal(err)
@@ -1205,7 +1206,7 @@ func TestDirectData_TheDeviceIsBroughtBackInLineWithoutDroppingTheRoute(t *testi
 	}
 	a, b, _, pump := idlePair(t, 7105, nil)
 	st, _ := stateOf(a.tun, b.addr)
-	foreign := "2a04:2a01:4::ff/128"
+	foreign := "2001:db8:4::ff/128"
 	if err := a.tun.dev.IpcSet("public_key=" + b.pubHex + "\nupdate_only=true\nallowed_ip=" + foreign + "\n"); err != nil {
 		t.Fatal(err)
 	}

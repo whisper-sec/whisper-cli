@@ -28,7 +28,7 @@ func runTrustless(target, resolver string) error {
 
 	rdapBase := strings.TrimSpace(g.rdapURL)
 	if rdapBase == "" {
-		rdapBase = client.DefaultRDAPURL
+		rdapBase = client.DefaultRDAPBase()
 	}
 	rep, err := trustverify.Verify(cx, target, trustverify.Options{
 		RDAPBase:     rdapBase,

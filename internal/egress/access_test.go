@@ -19,7 +19,9 @@ import (
 	"github.com/whisper-sec/whisper-cli/internal/peerid"
 )
 
-const testSecret = "6f1d2c9a0b7e4d3f8a5c6b1e9d0f2a3b4c5d6e7f8091a2b3c4d5e6f708192a3b"
+// testSecret is a fake test value, authenticates nothing: the real session secret is random
+// per session. It keeps the 64-hex shape of the real one without looking like a credential.
+var testSecret = strings.Repeat("0123456789abcdef", 4)
 
 // gateFixture is a proxy over a recording dialer whose backend is an echo server, with the
 // kernel lookup replaced so a test can play the holder's own user, another user, root, or a

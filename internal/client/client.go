@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/whisper-sec/whisper-cli/internal/enforce"
+	"github.com/whisper-sec/whisper-cli/internal/instcfg"
 )
 
 // Canonical endpoints. graph.whisper.online is the ONE control endpoint - the own-infra front
@@ -25,10 +26,11 @@ import (
 // to it. The live monitor SSE is served directly by the active/active ns nodes (the gateway does not
 // proxy /monitor/stream); rdap.whisper.online is the public RDAP service. Each is overridable
 // with its --*-url flag for a self-hosted or pre-prod endpoint (Postel: liberal in, sane zero-config
-// default - the common case needs no flag).
+// default - the common case needs no flag). The monitor streams and the RDAP base follow the
+// installation in effect (DefaultMonitorURLs, DefaultRDAPBase); the constants below are the
+// public installation's.
 const (
 	DefaultControlURL = "https://graph.whisper.online/api/query"
-	DefaultMonitorURL = "https://ns1.whisper.online/monitor/stream"
 	DefaultRDAPURL    = "https://rdap.whisper.online"
 	// DefaultConsoleURL is the user-facing console that hosts the device-authorization
 	// (RFC 8628) login flow: POST /api/device/authorize and POST /api/device/token. It
@@ -58,12 +60,15 @@ const (
 )
 
 // DefaultMonitorURLs are the monitor SSE endpoints tried in rotation when no explicit
-// --monitor-url override is given: both ns nodes are active/active and answer
-// identically, so a reconnect after a node failure lands on the healthy one.
-var DefaultMonitorURLs = []string{
-	"https://ns1.whisper.online/monitor/stream",
-	"https://ns2.whisper.online/monitor/stream",
-}
+// --monitor-url override is given, one per backend of the installation in effect
+// (instcfg): both nodes are active/active and answer identically, so a reconnect after a
+// node failure lands on the healthy one. For the public installation they are
+// https://ns1.whisper.online/monitor/stream and https://ns2.whisper.online/monitor/stream.
+func DefaultMonitorURLs() []string { return instcfg.Current().MonitorURLs() }
+
+// DefaultRDAPBase is the RDAP base of the installation in effect, which also serves the
+// keyless identity check: DefaultRDAPURL for the public installation.
+func DefaultRDAPBase() string { return instcfg.Current().RDAPURL() }
 
 // Config configures a Client. Zero values fall back to the canonical defaults.
 type Config struct {
@@ -106,12 +111,12 @@ type Client struct {
 // TLS into a fresh transport when no HTTPClient was supplied.
 func New(cfg Config) *Client {
 	control := orDefault(cfg.ControlURL, DefaultControlURL)
-	monitors := DefaultMonitorURLs
+	monitors := DefaultMonitorURLs()
 	if cfg.MonitorURL != "" {
 		monitors = []string{cfg.MonitorURL}
 	}
-	rdap := orDefault(cfg.RDAPURL, DefaultRDAPURL)
-	verify := orDefault(cfg.VerifyURL, DefaultVerifyURL)
+	rdap := orDefault(cfg.RDAPURL, DefaultRDAPBase())
+	verify := orDefault(cfg.VerifyURL, DefaultRDAPBase())
 	echo := orDefault(cfg.EchoURL, DefaultEchoURL)
 	timeout := cfg.Timeout
 	if timeout == 0 {
@@ -139,6 +144,13 @@ func New(cfg Config) *Client {
 	} else {
 		transport = httpClient.Transport
 	}
+	// Every control call goes out through the replay guard, so the HTTP/2 transport never resends a
+	// request the server may already have processed.
+	httpClient = guardReplays(httpClient)
+	// The SSE client has no Timeout, since its streams are long-lived, and it is guarded too: its GETs
+	// pass straight through, and a flow run is a POST that starts work on the server, so a reset after
+	// the server read it must not run the flow a second time.
+	sse := guardReplays(&http.Client{Transport: transport})
 
 	return &Client{
 		controlURL:  control,
@@ -148,7 +160,7 @@ func New(cfg Config) *Client {
 		echoURL:     echo,
 		cred:        cfg.Cred,
 		http:        httpClient,
-		sse:         &http.Client{Transport: transport}, // no Timeout: the SSE stream is long-lived
+		sse:         sse,
 	}
 }
 
@@ -169,12 +181,50 @@ func (c *Client) Agents(ctx context.Context, op string, args map[string]any) (*E
 			return nil, err
 		}
 	}
-	env, err := c.Query(ctx, BuildAgentsQuery(op, args))
+	if readOnlyOp(op) {
+		// A read changes nothing on the server, so the transport may resend it after any reset.
+		ctx = withReplayOK(ctx)
+	}
+	env, err := c.agentsOnce(ctx, op, args, writeIdempotencyKey(op, args))
 	if err == nil && env.wantsHostedProof(op, args) {
-		// the tenant requires node-key enrolment and the signer added the proof: send it once more
-		return c.Query(ctx, BuildAgentsQuery(op, args))
+		// The tenant requires node-key enrolment and the signer added the proof: send it once more. The
+		// refused call changed nothing and this one carries different arguments, so it is a new write and
+		// gets a fresh key, since reusing the first would replay the stored refusal. A key the caller chose
+		// cannot follow it there: the node reads a header and an argument that differ as a conflict, and
+		// the caller's key on both would replay the refusal, so that combination is refused here.
+		if callerIdempotencyKey(args) != "" {
+			return nil, &ProblemError{Type: LocalActionableType, Status: 400, Title: "idempotency key and signed resend",
+				Detail: "this call needs a signed resend, which is a new write, so it cannot reuse the idempotency key" +
+					" you gave: run it again without the key"}
+		}
+		return c.agentsOnce(ctx, op, args, newIdempotencyKey())
 	}
 	return env, err
+}
+
+// agentsOnce sends one whisper.agents call under key (none for a read) and, for a write, resends it
+// when the node answers 503 with the op key of a write whose outcome it could not resolve: the same
+// key, sent back as the node asked, so the write applies at most once however many times it is sent.
+// A 503 that names no op key is not resent: a node that does not dedupe on the key would apply the
+// write again.
+func (c *Client) agentsOnce(ctx context.Context, op string, args map[string]any, key string) (*Envelope, error) {
+	query := BuildAgentsQuery(op, args)
+	for attempt := 0; ; attempt++ {
+		env, status, hdr, err := c.query(ctx, query, key)
+		if err != nil || key == "" || status != http.StatusServiceUnavailable || attempt >= maxWriteRetries {
+			return env, err
+		}
+		opKey := hdr.Get(OpKeyHeader)
+		if !validIdempotencyKey(opKey) {
+			return env, err
+		}
+		key = opKey
+		select {
+		case <-ctx.Done():
+			return env, nil
+		case <-time.After(retryWait(hdr)):
+		}
+	}
 }
 
 // EnforcedHolder and EnforcedHolders are the enforce package's local, non-blocking lookups, as vars so a
@@ -222,30 +272,46 @@ func RefuseIfEnforced(args map[string]any) error {
 // verb) and returns the normalised envelope. The query is sent in the POST body the
 // service documents: {"query": "..."}.
 func (c *Client) Query(ctx context.Context, query string) (*Envelope, error) {
+	env, _, _, err := c.query(ctx, query, "")
+	return env, err
+}
+
+// query is Query with an optional Idempotency-Key, returning the reply's HTTP status and headers too.
+func (c *Client) query(ctx context.Context, query, idemKey string) (*Envelope, int, http.Header, error) {
 	if c.cred.IsZero() {
-		return nil, &ProblemError{Status: 401, Title: "no key",
+		return nil, 0, nil, &ProblemError{Status: 401, Title: "no key",
 			Detail: "no API key - run 'whisper login', set WHISPER_API_KEY, or pass --key"}
 	}
 	body, _ := json.Marshal(map[string]string{"query": query})
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.controlURL, strings.NewReader(string(body)))
 	if err != nil {
-		return nil, err
+		return nil, 0, nil, err
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "application/json")
 	req.Header.Set("User-Agent", userAgent)
+	if idemKey != "" {
+		// Set under its lower-case spelling, which the wire reads the same (header names are
+		// case-insensitive) but net/http's isReplayable does not: it looks up the canonical
+		// "Idempotency-Key" and, finding it, treats the POST as safe to resend on its own when a reused
+		// connection dies before the reply. That resend would follow none of agentsOnce's rules, and a
+		// node that does not yet dedupe on the key would apply the write twice. A request that never left
+		// is still resent (net/http's nothing-written rule, which does not read the header).
+		req.Header[idempotencyKeyWire] = []string{idemKey}
+	}
 	c.applyAuth(req)
 
 	resp, err := c.http.Do(req)
 	if err != nil {
-		return nil, fmt.Errorf("control plane unreachable at %s: %w", c.controlURL, err)
+		return nil, 0, nil, fmt.Errorf("control plane unreachable at %s: %w", c.controlURL, err)
 	}
 	defer resp.Body.Close()
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, 16<<20)) // 16 MiB cap - generous, never unbounded
 	if err != nil {
-		return nil, fmt.Errorf("reading control-plane reply: %w", err)
+		return nil, resp.StatusCode, resp.Header, fmt.Errorf("reading control-plane reply: %w", err)
 	}
-	return DecodeEnvelope(raw, resp.StatusCode)
+	env, err := DecodeEnvelope(raw, resp.StatusCode)
+	return env, resp.StatusCode, resp.Header, err
 }
 
 // StreamMonitor opens the live SSE monitor stream and emits each decoded event on

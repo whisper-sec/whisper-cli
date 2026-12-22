@@ -1058,7 +1058,11 @@ func parseConnectEnvelope(res *client.Result) (connectEnvelope, error) {
 			Detail: "the control plane returned an egress without a usable endpoint"}
 	}
 	out.upstreamHostPort = host
-	out.upstreamAlternates = egress.ParseUpstreams(firstPresent(rec, "egress_endpoints", "egress_hosts", "upstreams"))
+	// Only the egress names. "upstreams" is not read: elsewhere in the platform it is the list of
+	// real-DNS resolvers as host:port (network.upstreams in an installation file), and those parse
+	// cleanly as egress endpoints, so an answer that carried it in that sense would have sent the
+	// bearer's TLS attempt to a DNS resolver.
+	out.upstreamAlternates = egress.ParseUpstreams(firstPresent(rec, "egress_endpoints", "egress_hosts"))
 	out.bearer = bearer
 	out.tlsToProxy = isTLS
 	return out, nil

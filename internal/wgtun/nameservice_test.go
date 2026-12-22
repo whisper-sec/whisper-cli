@@ -318,9 +318,9 @@ func TestARefusingResolverIsNamedAndTheTunnelStillComesUp(t *testing.T) {
 	}
 	// It refused, so it is known not to serve names: they stay in the tunnel on the other
 	// agent-plane resolver, never on this host.
-	if ns.onHost || !ns.resolverOK || ns.resolver != agentPlaneResolvers[1] {
+	if ns.onHost || !ns.resolverOK || ns.resolver != agentPlaneResolvers()[1] {
 		t.Fatalf("onHost=%v resolver=%v ok=%v, want names kept in the tunnel on %v",
-			ns.onHost, ns.resolver, ns.resolverOK, agentPlaneResolvers[1])
+			ns.onHost, ns.resolver, ns.resolverOK, agentPlaneResolvers()[1])
 	}
 	for _, want := range []string{"2a04:2a01:0:53::1", "treated as a resolver that does not serve names", "stay inside the tunnel"} {
 		if !strings.Contains(ns.verdict, want) {
@@ -338,7 +338,7 @@ func TestABrokenNamedResolverFallsBackToOneInsideTheTunnel(t *testing.T) {
 	// the control plane hands an agent the SHARED resolver rather than a per-tenant one. The
 	// ladder must skip the address it has already rejected and move to the next one on the same
 	// plane, so the expected fallback is the SECOND agent-plane resolver and not the first.
-	fallback := agentPlaneResolvers[1]
+	fallback := agentPlaneResolvers()[1]
 	s := &dnsStack{
 		perResolver: map[string]*dnsStack{
 			fallback.String(): {answers: map[string][]netip.Addr{
@@ -833,7 +833,7 @@ func TestBuildQueryCarriesAnOPTRecordSoTheResolverCanExplainItself(t *testing.T)
 func TestABlackHoledNamedResolverStillLetsTheFallbacksBeAsked(t *testing.T) {
 	t.Setenv(ResolveOnHostEnv, "")
 	named := netip.MustParseAddr("2a04:2a01:9:53:dead::1") // per-tenant, not on the fallback list
-	fallback := agentPlaneResolvers[0]
+	fallback := agentPlaneResolvers()[0]
 	// A resolver's slice a sixth of the budget: the black hole spends one, and the fallbacks are only asked at
 	// all if the rest of the budget is still there for them.
 	s := &dnsStack{
@@ -943,7 +943,7 @@ func TestAPolicyRefusalIsNotRoutedAroundThroughAFallback(t *testing.T) {
 // resolver, not the names, so falling back is right.
 func TestAProhibitedRefusalStillFallsBack(t *testing.T) {
 	named := netip.MustParseAddr("2a04:2a01:9:53:dead::1")
-	fallback := agentPlaneResolvers[0]
+	fallback := agentPlaneResolvers()[0]
 	s := &dnsStack{
 		rcodes: map[string]uint8{key(recursionProbeName, dnsTypeA): 5},
 		edes:   map[string]ede{key(recursionProbeName, dnsTypeA): {code: 18}},
@@ -964,8 +964,8 @@ func TestAnUnconfirmedTunnelStaysOnTheBestResolver(t *testing.T) {
 	t.Setenv(ResolveOnHostEnv, "")
 	named := netip.MustParseAddr("2a04:2a01:9:53:dead::1")
 	refused := &dnsStack{rcodes: map[string]uint8{key(recursionProbeName, dnsTypeA): 2}} // SERVFAIL everywhere
-	if ns := newNameService(context.Background(), refused, named, netip.Prefix{}); ns.resolver != agentPlaneResolvers[0] {
-		t.Fatalf("refused: resolver = %v, want %v", ns.resolver, agentPlaneResolvers[0])
+	if ns := newNameService(context.Background(), refused, named, netip.Prefix{}); ns.resolver != agentPlaneResolvers()[0] {
+		t.Fatalf("refused: resolver = %v, want %v", ns.resolver, agentPlaneResolvers()[0])
 	}
 	silent := &dnsStack{refuseConnect: true}
 	if ns := newNameService(context.Background(), silent, named, netip.Prefix{}); ns.resolver != named {
@@ -1019,7 +1019,7 @@ func TestALookupOnABlackHoledResolverIsBounded(t *testing.T) {
 // whose deadline ends first gets the first answer, never a half-built one.
 func TestADialWaitsForTheSettledNamesWithinItsDeadline(t *testing.T) {
 	first := &nameService{prefix: netip.MustParsePrefix(nsp), resolver: resolverAddr(), resolverOK: true}
-	final := &nameService{prefix: netip.MustParsePrefix(nsp), resolver: agentPlaneResolvers[1], resolverOK: true, confirmed: true}
+	final := &nameService{prefix: netip.MustParsePrefix(nsp), resolver: agentPlaneResolvers()[1], resolverOK: true, confirmed: true}
 	h := newSettledNames(first)
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
 	if got := h.get(ctx); got != first {

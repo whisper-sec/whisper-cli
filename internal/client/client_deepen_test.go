@@ -73,8 +73,8 @@ func TestDeepenClientNewAppliesCanonicalDefaults(t *testing.T) {
 	if c.controlURL != DefaultControlURL {
 		t.Fatalf("controlURL = %q, want the canonical default", c.controlURL)
 	}
-	if got := c.MonitorURL(); got != DefaultMonitorURLs[0] {
-		t.Fatalf("first monitor attempt = %q, want %q", got, DefaultMonitorURLs[0])
+	if got := c.MonitorURL(); got != DefaultMonitorURLs()[0] {
+		t.Fatalf("first monitor attempt = %q, want %q", got, DefaultMonitorURLs()[0])
 	}
 	if c.rdapURL != DefaultRDAPURL || c.verifyURL != DefaultVerifyURL || c.echoURL != DefaultEchoURL {
 		t.Fatalf("rdap/verify/echo defaults not applied: %q %q %q", c.rdapURL, c.verifyURL, c.echoURL)

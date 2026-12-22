@@ -67,7 +67,7 @@ func TestCandidatesFromRow_ReadsTheObservedEndpointThatMakesAPunchPossible(t *te
 }
 
 func TestCandidatesFromRow_ARelayedRowOffersNothing(t *testing.T) {
-	if got := candidatesFromRow(map[string]any{"address": "2a04:2a01:4::7"}, "relayed"); len(got) != 0 {
+	if got := candidatesFromRow(map[string]any{"address": "2001:db8:4::7"}, "relayed"); len(got) != 0 {
 		t.Fatalf("a relayed row produced candidates to dial: %+v", got)
 	}
 }
@@ -231,10 +231,10 @@ func directRecord(self, peer, endpoint string) wgtun.PathStateRecord {
 
 func TestReadPathEvidence_FindsThePeerAndAnswersHonestlyForAnUnknownOne(t *testing.T) {
 	dir := pathStateHome(t)
-	writePathRecord(t, dir, directRecord("2a04:2a01:4::9", "2a04:2a01:4::7", "203.0.113.7:41234"))
+	writePathRecord(t, dir, directRecord("2001:db8:4::9", "2001:db8:4::7", "203.0.113.7:41234"))
 
-	ev := readPathEvidence("2a04:2a01:4::9")
-	got := ev.For("2a04:2a01:4::7")
+	ev := readPathEvidence("2001:db8:4::9")
+	got := ev.For("2001:db8:4::7")
 	if !got.Found || !got.Direct {
 		t.Fatalf("the published direct path was not read back: %+v", got)
 	}
@@ -242,20 +242,20 @@ func TestReadPathEvidence_FindsThePeerAndAnswersHonestlyForAnUnknownOne(t *testi
 		t.Fatalf("endpoint = %q", got.Endpoint)
 	}
 	// A peer nothing published about is not a failure and must not be reported as one.
-	if unknown := ev.For("2a04:2a01:4::ff"); unknown.Found || unknown.Direct {
+	if unknown := ev.For("2001:db8:4::ff"); unknown.Found || unknown.Direct {
 		t.Fatalf("an unpublished peer produced a claim: %+v", unknown)
 	}
 }
 
 func TestReadPathEvidence_ARecordFromAnotherNodeIsNotReadAsOurs(t *testing.T) {
 	dir := pathStateHome(t)
-	writePathRecord(t, dir, directRecord("2a04:2a01:4::b", "2a04:2a01:4::7", "203.0.113.7:41234"))
-	if got := readPathEvidence("2a04:2a01:4::9").For("2a04:2a01:4::7"); got.Found {
+	writePathRecord(t, dir, directRecord("2001:db8:4::b", "2001:db8:4::7", "203.0.113.7:41234"))
+	if got := readPathEvidence("2001:db8:4::9").For("2001:db8:4::7"); got.Found {
 		t.Fatalf("this node read another node's path record as its own: %+v", got)
 	}
 	// With no self address we merge every tunnel on the host, which is the right answer for a
 	// command that just wants to know whether ANY tunnel here has that path.
-	if got := readPathEvidence("").For("2a04:2a01:4::7"); !got.Found {
+	if got := readPathEvidence("").For("2001:db8:4::7"); !got.Found {
 		t.Fatal("a host-wide read missed a record that is right there")
 	}
 }
@@ -267,8 +267,8 @@ func TestReadPathEvidence_ARecordFromAnotherNodeIsNotReadAsOurs(t *testing.T) {
 func TestWhaleStatus_PathColumnComesFromThePublishedRecord(t *testing.T) {
 	whaleTestIsolation(t)
 	dir := pathStateHome(t)
-	const self = "2a04:2a01:4::9"
-	const peer = "2a04:2a01:4::7"
+	const self = "2001:db8:4::9"
+	const peer = "2001:db8:4::7"
 	writePathRecord(t, dir, directRecord(self, peer, "203.0.113.7:41234"))
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -320,8 +320,8 @@ func TestWhaleStatus_PathColumnComesFromThePublishedRecord(t *testing.T) {
 func TestWhaleStatus_AFailedPunchIsRenderedAsAFinding(t *testing.T) {
 	whaleTestIsolation(t)
 	dir := pathStateHome(t)
-	const self = "2a04:2a01:4::9"
-	const peer = "2a04:2a01:4::7"
+	const self = "2001:db8:4::9"
+	const peer = "2001:db8:4::7"
 	rec := directRecord(self, peer, "203.0.113.7:41234")
 	rec.Peers[0].Promoted = false
 	rec.Peers[0].Path = "relayed"

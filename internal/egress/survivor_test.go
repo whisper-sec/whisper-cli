@@ -505,3 +505,283 @@ func TestSurvivorCancelMidDialDoesNotCoolTheNode(t *testing.T) {
 		t.Fatalf("a cancelled stream put a healthy node in the cooldown: %v", u.health.failedAt)
 	}
 }
+
+// blackholed is a dialer for tests: an address in drop drops the SYN (the dial hangs until its
+// context ends), every other address is dialled for real. Nothing touches the host's network.
+func blackholed(drop ...string) func(ctx context.Context, network, addr string) (net.Conn, error) {
+	return func(ctx context.Context, network, addr string) (net.Conn, error) {
+		for _, d := range drop {
+			if addr == d {
+				<-ctx.Done()
+				return nil, ctx.Err()
+			}
+		}
+		return (&net.Dialer{}).DialContext(ctx, network, addr)
+	}
+}
+
+// dualStack resolves egress.test to a v6 address the test blackholes and to the loopback v4
+// address a live node listens on.
+func dualStack(t *testing.T, live string) (*upstream, string) {
+	t.Helper()
+	_, port, err := net.SplitHostPort(live)
+	if err != nil {
+		t.Fatal(err)
+	}
+	v6 := net.JoinHostPort("2001:db8::1", port)
+	u := &upstream{host: net.JoinHostPort("egress.test", port), auth: "Bearer et_survivor",
+		tlsConf: &tls.Config{InsecureSkipVerify: true},
+		lookup: func(context.Context, string) ([]string, error) {
+			return []string{"2001:db8::1", "127.0.0.1"}, nil
+		},
+		dialTCP: blackholed(v6)}
+	return u, v6
+}
+
+func echoOver(t *testing.T, c net.Conn) {
+	t.Helper()
+	defer c.Close()
+	_ = c.SetDeadline(time.Now().Add(3 * time.Second))
+	if _, err := c.Write([]byte("ping")); err != nil {
+		t.Fatal(err)
+	}
+	buf := make([]byte, 4)
+	if _, err := io.ReadFull(c, buf); err != nil || string(buf) != "ping" {
+		t.Fatalf("echo: %q %v", buf, err)
+	}
+}
+
+// A host whose IPv6 is blackholed still connects over IPv4 after one attempt delay, not after a
+// whole connect budget (the regression this guards: each candidate dialled alone for 4 s).
+//
+// The attempt delay is 1 s here rather than the 300 ms default, so every bound below keeps a wide
+// margin under -race on a loaded runner: the v6 path costs one delay (about 1 s) against the 4 s
+// connect budget it cost before, and the sticky second dial has a whole second for TCP, TLS and
+// the CONNECT on loopback.
+func TestSurvivorHappyEyeballsBlackholedV6LosesToLiveV4(t *testing.T) {
+	const delay = time.Second
+	live := newFakeEgress(t, echoBackend(t), nil)
+	u, v6 := dualStack(t, live.addr())
+	u.attemptDelay = delay
+	start := time.Now()
+	conn, err := u.Dial(context.Background(), "example.com:80")
+	took := time.Since(start)
+	if err != nil {
+		t.Fatalf("Dial: %v", err)
+	}
+	echoOver(t, conn)
+	// Walking the candidates one at a time costs at least the whole connect budget.
+	if took >= connectAttempt-time.Second {
+		t.Fatalf("a blackholed v6 in front of a live v4 cost %s; want about one attempt delay (%s), "+
+			"well under the %s connect budget", took, delay, connectAttempt)
+	}
+	if took < delay/2 {
+		t.Fatalf("the v4 attempt started before the attempt delay: %s", took)
+	}
+	u.health.mu.Lock()
+	_, cooled := u.health.failedAt[v6]
+	lastGood := u.health.lastGood
+	u.health.mu.Unlock()
+	if cooled {
+		t.Fatal("an attempt cancelled because another won says nothing about its node")
+	}
+	if lastGood == v6 || lastGood == "" {
+		t.Fatalf("the v4 that carried the stream is the sticky one: %q", lastGood)
+	}
+	if u.Redials() != 0 {
+		t.Fatalf("no node failed, so no redial: %d", u.Redials())
+	}
+	// The next stream goes straight to the v4 that worked.
+	start = time.Now()
+	conn, err = u.Dial(context.Background(), "example.com:80")
+	if err != nil {
+		t.Fatal(err)
+	}
+	echoOver(t, conn)
+	if took := time.Since(start); took >= delay {
+		t.Fatalf("the sticky v4 waited for an attempt delay: %s", took)
+	}
+}
+
+// A candidate that fails starts the next one at once, without waiting for the attempt delay.
+func TestSurvivorRaceFailureStartsTheNextAtOnce(t *testing.T) {
+	live := newFakeEgress(t, echoBackend(t), nil)
+	u := &upstream{host: deadAddr(t), alternates: []string{live.addr()}, auth: "Bearer et_survivor",
+		tlsConf: &tls.Config{InsecureSkipVerify: true}, attemptDelay: 10 * time.Second}
+	start := time.Now()
+	conn, err := u.Dial(context.Background(), "example.com:80")
+	if err != nil {
+		t.Fatal(err)
+	}
+	echoOver(t, conn)
+	if took := time.Since(start); took > 3*time.Second {
+		t.Fatalf("a refused candidate held the next one for the attempt delay: %s", took)
+	}
+	if u.Redials() != 1 {
+		t.Fatalf("the refused node failed, so this is a redial: %d", u.Redials())
+	}
+}
+
+// Every attempt keeps its own connect budget: two dead paths cost about one budget plus one
+// attempt delay together (2.1 s here), and both go to the back of the list. Run one after the
+// other they cost two whole budgets (4 s) however fast the runner is, so the 3.5 s bound tells the
+// two apart while leaving 1.4 s of slack for -race on a loaded runner.
+func TestSurvivorRaceBudgetsOverlap(t *testing.T) {
+	const budget = 2 * time.Second
+	u := &upstream{host: "egress.test:443", tlsConf: &tls.Config{InsecureSkipVerify: true},
+		connectTO: budget, attemptDelay: 100 * time.Millisecond,
+		lookup: func(context.Context, string) ([]string, error) {
+			return []string{"2001:db8::1", "192.0.2.1"}, nil
+		},
+		dialTCP: blackholed("[2001:db8::1]:443", "192.0.2.1:443")}
+	start := time.Now()
+	if conn, err := u.Dial(context.Background(), "example.com:80"); conn != nil || err == nil {
+		t.Fatalf("Dial = (%v, %v), want (nil, an error)", conn, err)
+	}
+	if took := time.Since(start); took > 2*budget-500*time.Millisecond {
+		t.Fatalf("two blackholed paths cost %s; the budgets should overlap (serial is %s)", took, 2*budget)
+	}
+	u.health.mu.Lock()
+	defer u.health.mu.Unlock()
+	if len(u.health.failedAt) != 2 {
+		t.Fatalf("both timed-out paths cool down: %v", u.health.failedAt)
+	}
+}
+
+// closeCount wraps a conn and counts Close.
+type closeCount struct {
+	net.Conn
+	closed *atomic.Int32
+}
+
+func (c closeCount) Close() error {
+	c.closed.Add(1)
+	return c.Conn.Close()
+}
+
+// An attempt that connects after another has already won is closed, never leaked.
+func TestSurvivorRaceClosesALateLoser(t *testing.T) {
+	live := newFakeEgress(t, echoBackend(t), nil)
+	slow := newScriptedNode(t, false, func(c net.Conn) { _, _ = io.Copy(io.Discard, c) })
+	var closed atomic.Int32
+	landed := make(chan struct{})
+	u := &upstream{host: slow.addr(), alternates: []string{live.addr()}, auth: "Bearer et_survivor",
+		tlsConf: &tls.Config{InsecureSkipVerify: true}, attemptDelay: 50 * time.Millisecond,
+		dialTCP: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			if addr != slow.addr() {
+				return (&net.Dialer{}).DialContext(ctx, network, addr)
+			}
+			// The slow node's connect completes only after the live one has won, and ignores
+			// the cancellation, as a connect already in the kernel can.
+			time.Sleep(400 * time.Millisecond)
+			defer close(landed)
+			c, err := net.Dial(network, addr)
+			if err != nil {
+				return nil, err
+			}
+			return closeCount{c, &closed}, nil
+		}}
+	conn, err := u.Dial(context.Background(), "example.com:80")
+	if err != nil {
+		t.Fatal(err)
+	}
+	echoOver(t, conn)
+	<-landed
+	deadline := time.Now().Add(2 * time.Second)
+	for closed.Load() == 0 && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if closed.Load() != 1 {
+		t.Fatal("the late connection was not closed")
+	}
+}
+
+// A race winner whose TLS or CONNECT fails hands the stream to a candidate the race cancelled
+// when it won: that loser goes back into the next race, is dialled again and carries the stream.
+// The order is forced, not timed: the first candidate's TCP connect lands only once the second's
+// has started, so the second is always a cancelled loser, whatever the runner's load.
+func TestSurvivorWinnerHandshakeFailureRetriesACancelledLoser(t *testing.T) {
+	// TCP up, then a hang-up before any TLS: the node is going away, so the failure is retryable.
+	broken := newScriptedNode(t, false, func(c net.Conn) { _ = c.Close() })
+	live := newFakeEgress(t, echoBackend(t), nil)
+	liveStarted := make(chan struct{})
+	var liveDials atomic.Int32
+	var liveFirstErr atomic.Value
+	liveFirstDone := make(chan struct{})
+	u := &upstream{host: broken.addr(), alternates: []string{live.addr()}, auth: "Bearer et_survivor",
+		tlsConf: &tls.Config{InsecureSkipVerify: true}, dialTO: 2 * time.Second,
+		attemptDelay: 10 * time.Millisecond,
+		dialTCP: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			switch addr {
+			case broken.addr():
+				// Win the race only after the live node's attempt is in flight.
+				select {
+				case <-liveStarted:
+				case <-ctx.Done():
+					return nil, ctx.Err()
+				}
+			case live.addr():
+				if liveDials.Add(1) == 1 {
+					// First race: the connect hangs until the winner cancels it.
+					close(liveStarted)
+					<-ctx.Done()
+					liveFirstErr.Store(ctx.Err())
+					close(liveFirstDone)
+					return nil, ctx.Err()
+				}
+			}
+			return (&net.Dialer{}).DialContext(ctx, network, addr)
+		}}
+	conn, err := u.Dial(context.Background(), "example.com:80")
+	if err != nil {
+		t.Fatalf("Dial: %v", err)
+	}
+	echoOver(t, conn)
+	if got := liveDials.Load(); got != 2 {
+		t.Fatalf("the cancelled loser is dialled again after the winner failed: %d dial(s)", got)
+	}
+	select {
+	case <-liveFirstDone:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the live node's first attempt never ended")
+	}
+	if e, _ := liveFirstErr.Load().(error); !errors.Is(e, context.Canceled) {
+		t.Fatalf("the live node's first attempt ended with %v, want a cancellation by the winner", e)
+	}
+	if got := broken.accepted.Load(); got != 1 {
+		t.Fatalf("the winner's node was asked %d time(s), want once", got)
+	}
+	u.health.mu.Lock()
+	_, brokenCooled := u.health.failedAt[broken.addr()]
+	_, liveCooled := u.health.failedAt[live.addr()]
+	lastGood := u.health.lastGood
+	u.health.mu.Unlock()
+	if !brokenCooled {
+		t.Fatal("the winner whose handshake failed goes to the back of the list")
+	}
+	if liveCooled {
+		t.Fatal("a loser cancelled by the winner says nothing about its node")
+	}
+	if lastGood != live.addr() {
+		t.Fatalf("the node that carried the stream is the sticky one: %q", lastGood)
+	}
+	if u.Redials() != 1 {
+		t.Fatalf("the winner failed and another node carried the stream, so one redial: %d", u.Redials())
+	}
+}
+
+func TestInterleaveFamilies(t *testing.T) {
+	for _, c := range []struct{ in, want []string }{
+		{nil, nil},
+		{[]string{"2001:db8::1"}, []string{"2001:db8::1"}},
+		{[]string{"2001:db8::1", "2001:db8::2", "192.0.2.1"}, []string{"2001:db8::1", "192.0.2.1", "2001:db8::2"}},
+		{[]string{"192.0.2.1", "192.0.2.2", "2001:db8::1", "2001:db8::2"},
+			[]string{"192.0.2.1", "2001:db8::1", "192.0.2.2", "2001:db8::2"}},
+		{[]string{"2001:db8::1", "2001:db8::2"}, []string{"2001:db8::1", "2001:db8::2"}},
+		{[]string{"egress.example"}, []string{"egress.example"}},
+	} {
+		if got := interleaveFamilies(c.in); !reflect.DeepEqual(got, c.want) {
+			t.Errorf("interleaveFamilies(%v) = %v, want %v", c.in, got, c.want)
+		}
+	}
+}

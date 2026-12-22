@@ -235,7 +235,9 @@ func resolveAndValidate(ctx context.Context, v *Validator, target string) (netip
 // proveIdentity proves the (address, name) pair of target, an address or a name, by DNSSEC:
 // for an address, its PTR names it and the name's AAAA holds it again; for a name, its AAAA
 // gives the address and that address's PTR names it again. On failure it returns what it had
-// learnt, so a caller can still say which address or name failed.
+// learnt, so a caller can still say which address or name failed. Every lookup error is
+// wrapped with %w, so a caller can tell by its type a lookup that brought nothing back from an
+// answer that arrived and did not prove out.
 func (v *Validator) proveIdentity(ctx context.Context, target string) (netip.Addr, string, error) {
 	var addr netip.Addr
 	if a, err := netip.ParseAddr(target); err == nil {
@@ -247,7 +249,7 @@ func (v *Validator) proveIdentity(ctx context.Context, target string) (netip.Add
 	fqdn := dns.Fqdn(target)
 	aaaaRRs, err := v.ValidateRRSet(ctx, fqdn, dns.TypeAAAA)
 	if err != nil {
-		return addr, fqdn, fmt.Errorf("AAAA: %v", err)
+		return addr, fqdn, fmt.Errorf("AAAA: %w", err)
 	}
 	addrs := aaaaAddrs(aaaaRRs)
 	if len(addrs) == 0 {
@@ -256,11 +258,11 @@ func (v *Validator) proveIdentity(ctx context.Context, target string) (netip.Add
 	addr = addrs[0].Unmap()
 	rev, rerr := dns.ReverseAddr(addr.String())
 	if rerr != nil {
-		return addr, fqdn, fmt.Errorf("cannot form reverse name: %v", rerr)
+		return addr, fqdn, fmt.Errorf("cannot form reverse name: %w", rerr)
 	}
 	ptrRRs, err := v.ValidateRRSet(ctx, rev, dns.TypePTR)
 	if err != nil {
-		return addr, fqdn, fmt.Errorf("PTR: %v", err)
+		return addr, fqdn, fmt.Errorf("PTR: %w", err)
 	}
 	if !strings.EqualFold(trimDot(ptrTarget(ptrRRs)), trimDot(fqdn)) {
 		return addr, fqdn, fmt.Errorf("PTR(%s)=%q does not match %q", addr, trimDot(ptrTarget(ptrRRs)), trimDot(fqdn))
@@ -284,11 +286,11 @@ func (v *Validator) proveName(ctx context.Context, addr netip.Addr) (string, err
 	}
 	rev, rerr := dns.ReverseAddr(addr.String())
 	if rerr != nil {
-		return "", fmt.Errorf("cannot form reverse name for %s: %v", addr, rerr)
+		return "", fmt.Errorf("cannot form reverse name for %s: %w", addr, rerr)
 	}
 	ptrRRs, err := v.ValidateRRSet(ctx, rev, dns.TypePTR)
 	if err != nil {
-		return "", fmt.Errorf("PTR: %v", err)
+		return "", fmt.Errorf("PTR: %w", err)
 	}
 	fqdn := ptrTarget(ptrRRs)
 	if fqdn == "" {
@@ -296,7 +298,7 @@ func (v *Validator) proveName(ctx context.Context, addr netip.Addr) (string, err
 	}
 	aaaaRRs, err := v.ValidateRRSet(ctx, fqdn, dns.TypeAAAA)
 	if err != nil {
-		return fqdn, fmt.Errorf("AAAA: %v", err)
+		return fqdn, fmt.Errorf("AAAA: %w", err)
 	}
 	if !containsAddr(aaaaAddrs(aaaaRRs), addr) {
 		return fqdn, fmt.Errorf("forward-confirm failed: AAAA(%s) does not contain %s", trimDot(fqdn), addr)

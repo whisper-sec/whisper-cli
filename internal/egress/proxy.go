@@ -212,7 +212,12 @@ type upstream struct {
 	lookup func(ctx context.Context, host string) ([]string, error)
 	// connectTO bounds the TCP connect to one candidate; 0 is connectAttempt.
 	connectTO time.Duration
-	health    nodeHealth
+	// dialTCP opens the TCP leg to one candidate; nil is a net.Dialer. A seam for tests that
+	// need a path that drops SYNs (a blackholed IPv6) without touching the host's network.
+	dialTCP func(ctx context.Context, network, addr string) (net.Conn, error)
+	// attemptDelay is the Happy Eyeballs connection attempt delay; 0 is connectionAttemptDelay.
+	attemptDelay time.Duration
+	health       nodeHealth
 }
 
 // Options tunes a local proxy. The zero value is sensible (TLS verify on, 30s dials).
@@ -356,6 +361,7 @@ func startWithDialer(d Dialer, onStop func(), wantPort int) (*Proxy, error) {
 	}
 	p.gate.holder = peerid.Self()
 	p.gate.lookupFn = startLookup
+	p.gate.selfTesting = true // until selfTest decides: its own dials are not a load signal
 
 	p.wg.Add(1)
 	go p.serve()
@@ -746,14 +752,26 @@ func (p *Proxy) handleHTTP(ctx context.Context, conn net.Conn, br *bufio.Reader,
 // before it answers, passes the stream on to the next one; the egress's own verdict is final.
 func (u *upstream) Dial(ctx context.Context, target string) (net.Conn, error) {
 	var lastErr, certErr error
-	for i, c := range u.health.order(u.candidates(ctx)) {
-		if ctx.Err() != nil {
+	pending := u.health.order(u.candidates(ctx))
+	failedOne := false
+	for len(pending) > 0 && ctx.Err() == nil {
+		// The TCP connects race (Happy Eyeballs, survivor.go): the first candidate to connect
+		// carries the stream, and only a candidate that actually failed is put in the cooldown.
+		r := u.race(ctx, pending)
+		for _, f := range r.failed {
+			u.health.failed(f.addr)
+			failedOne = true
+		}
+		if r.err != nil {
+			lastErr = r.err
+		}
+		if r.conn == nil {
 			break
 		}
-		conn, err := u.dialOne(ctx, c, target)
+		conn, err := u.handshake(ctx, r.conn, r.won, target)
 		if err == nil {
-			u.health.good(c.addr)
-			if i > 0 {
+			u.health.good(r.won.addr)
+			if failedOne {
 				u.health.redials.Add(1)
 			}
 			return conn, nil
@@ -767,11 +785,13 @@ func (u *upstream) Dial(ctx context.Context, target string) (net.Conn, error) {
 		if !isRetryable(err) {
 			return nil, err
 		}
-		u.health.failed(c.addr)
+		u.health.failed(r.won.addr)
+		failedOne = true
 		if isCertificateFailure(err) && certErr == nil {
 			certErr = err
 		}
 		lastErr = err
+		pending = r.rest
 	}
 	if certErr != nil {
 		// Every node failed and one of them on its certificate: that is the reason worth
@@ -791,9 +811,8 @@ func (u *upstream) Dial(ctx context.Context, target string) (net.Conn, error) {
 	return nil, lastErr
 }
 
-// dialOne is one CONNECT through one egress node. A failure that is the node's, not the
-// egress's verdict, comes back marked retryable.
-func (u *upstream) dialOne(ctx context.Context, c candidate, target string) (net.Conn, error) {
+// connectBudget bounds the TCP connect to one candidate.
+func (u *upstream) connectBudget() time.Duration {
 	cto := u.connectTO
 	if cto <= 0 {
 		cto = connectAttempt
@@ -801,11 +820,34 @@ func (u *upstream) dialOne(ctx context.Context, c candidate, target string) (net
 	if u.dialTO > 0 && u.dialTO < cto {
 		cto = u.dialTO
 	}
-	d := &net.Dialer{Timeout: cto}
-	raw, err := d.DialContext(ctx, "tcp", c.addr)
+	return cto
+}
+
+// tcpConnect is the TCP leg to one candidate, inside its own connect budget. A failure is the
+// node's, so it comes back marked retryable.
+func (u *upstream) tcpConnect(ctx context.Context, c candidate) (net.Conn, error) {
+	cctx, cancel := context.WithTimeout(ctx, u.connectBudget())
+	defer cancel()
+	dial := u.dialTCP
+	if dial == nil {
+		dial = (&net.Dialer{}).DialContext
+	}
+	raw, err := dial(cctx, "tcp", c.addr)
 	if err != nil {
 		return nil, retryable(fmt.Errorf("cannot reach the Whisper egress"))
 	}
+	if raw == nil {
+		// A dialer that reports success with no connection is a failure, never a nil conn
+		// handed on to the TLS leg.
+		return nil, retryable(fmt.Errorf("cannot reach the Whisper egress"))
+	}
+	return raw, nil
+}
+
+// handshake is TLS and the CONNECT over a TCP connection one candidate accepted. A failure that
+// is the node's, not the egress's verdict, comes back marked retryable. raw is closed on every
+// failure.
+func (u *upstream) handshake(ctx context.Context, raw net.Conn, c candidate, target string) (net.Conn, error) {
 	tlsConn := tls.Client(raw, u.tlsFor(c))
 	hsCtx := ctx
 	if u.dialTO > 0 {

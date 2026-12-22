@@ -8,10 +8,8 @@
 // written by hand at two dozen sites, each of them a `t.Setenv("HOME", tmp)`, and
 // on Windows that line isolates NOTHING: os.UserHomeDir reads USERPROFILE,
 // os.UserConfigDir reads APPDATA, os.UserCacheDir reads LOCALAPPDATA, and none of
-// the three looks at HOME. The first native Windows run of the CLI suite found
-// the real user's config, picked up a real API key, and a unit test asserting a
-// clean 401 instead reached the LIVE control plane and listed 358 production
-// agents. The suite took 1438 seconds, all of it network.
+// the three looks at HOME, so a test that sets only HOME still reads the real
+// user's config and credentials.
 //
 // That is a correctness bug and a safety bug at once, so the answer is not to fix
 // the sites one at a time. It is one helper, used everywhere, with a gate that

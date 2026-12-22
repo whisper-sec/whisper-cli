@@ -12,6 +12,7 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/whisper-sec/whisper-cli/internal/client"
+	"github.com/whisper-sec/whisper-cli/internal/instcfg"
 )
 
 // status.go gives the chosen identity visibility: `whisper use <agent>` pins the
@@ -111,6 +112,13 @@ func newStatusCmd() *cobra.Command {
 			if hostSensorStatus != nil {
 				st.Sensor, sensorRow = hostSensorStatus()
 			}
+			inst := instcfg.Current()
+			if !inst.IsPublic() || inst.Warning != "" {
+				st.Installation = &inst
+			}
+			if !inst.IsPublic() {
+				st.Backend = inst.Backend()
+			}
 
 			if g.jsonOut {
 				emitJSONValue(st)
@@ -124,6 +132,7 @@ func newStatusCmd() *cobra.Command {
 				{"key", keyCell},
 				{"agent", orVal(selected, "none - run: whisper use {agent}")},
 			}
+			rows = append(rows, installationRows(inst)...)
 			if len(live) == 0 {
 				rows = append(rows, []string{"connection", "not connected - run: whisper connect"})
 			}
@@ -157,6 +166,26 @@ type statusView struct {
 	// that installs no reporter has nothing to report, so the field is then absent
 	// rather than zero. hostSensorStatus is the seam.
 	Sensor any `json:"sensor,omitempty"`
+	// Installation is the installation this client belongs to (instcfg), present when it
+	// is not the public one, or when a configured document was refused and the public one
+	// is in effect instead. A public client's output is exactly what it always was.
+	Installation *instcfg.Installation `json:"installation,omitempty"`
+	// Backend is the host this client reports to first, set with Installation.
+	Backend string `json:"backend,omitempty"`
+}
+
+// installationRows are the status lines for the installation in effect: none for the
+// public installation, the backend and where it came from for any other, and the reason
+// when a configured document was refused.
+func installationRows(inst instcfg.Installation) [][]string {
+	var rows [][]string
+	if !inst.IsPublic() {
+		rows = append(rows, []string{"backend", inst.Backend() + " (installation " + inst.Name + ", " + inst.Source + ")"})
+	}
+	if inst.Warning != "" {
+		rows = append(rows, []string{"installation", inst.Warning})
+	}
+	return rows
 }
 
 // hostSensorStatus is an optional host-status reporter for `whisper status`: the value

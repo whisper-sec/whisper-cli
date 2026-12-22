@@ -65,7 +65,7 @@ func TestAGarbledOverrideFallsBackToTheDefaultsRatherThanFailing(t *testing.T) {
 
 func TestTheFallbackWalkerTakesTheFirstResolverThatRecurses(t *testing.T) {
 	// The first agent resolver answers, so it must be chosen and the walk must stop there.
-	first := agentPlaneResolvers[0]
+	first := agentPlaneResolvers()[0]
 	s := &dnsStack{answers: map[string][]netip.Addr{
 		key(recursionProbeName, dnsTypeA): {netip.MustParseAddr("198.41.0.4")},
 	}}
@@ -82,7 +82,7 @@ func TestASilentFirstResolverIsSkippedForTheSecondOnTheSamePlane(t *testing.T) {
 	// THE regression this guards. If rung 2's first candidate is dead we must move to the other
 	// AGENT resolver, not skip the plane entirely. A walker that gave up after one would land on
 	// the office anycast and take the unroutable prefix with it.
-	first, second := agentPlaneResolvers[0], agentPlaneResolvers[1]
+	first, second := agentPlaneResolvers()[0], agentPlaneResolvers()[1]
 	working := &dnsStack{answers: map[string][]netip.Addr{
 		key(recursionProbeName, dnsTypeA): {netip.MustParseAddr("198.41.0.4")},
 	}}
@@ -122,7 +122,7 @@ func TestTheWalkerSkipsTheResolverThatAlreadyFailedAsRungOne(t *testing.T) {
 	// in which case rung 1 and the first candidate here are the same address. Probing it twice
 	// costs a timeout for nothing, and if the second probe somehow answered we would hand back a
 	// resolver the ladder had already rejected. So it is skipped by identity, not by luck.
-	first, second := agentPlaneResolvers[0], agentPlaneResolvers[1]
+	first, second := agentPlaneResolvers()[0], agentPlaneResolvers()[1]
 	working := &dnsStack{answers: map[string][]netip.Addr{
 		key(recursionProbeName, dnsTypeA): {netip.MustParseAddr("198.41.0.4")},
 	}}

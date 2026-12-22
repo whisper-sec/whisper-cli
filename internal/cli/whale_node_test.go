@@ -120,12 +120,12 @@ func TestResolveWhaleNode_RefusesIPv4AsAUsageErrorNamingTheReason(t *testing.T) 
 // is a list that drifts. This asserts the derivation, not the values.
 func TestWhaleBoxHosts_DerivesFromTheOneListTheClientKeeps(t *testing.T) {
 	hosts := whaleBoxHosts()
-	if len(hosts) != len(client.DefaultReportFallbackBases) {
+	if len(hosts) != len(client.DefaultReportFallbackBases()) {
 		t.Fatalf("whaleBoxHosts() has %d entries but the client keeps %d",
-			len(hosts), len(client.DefaultReportFallbackBases))
+			len(hosts), len(client.DefaultReportFallbackBases()))
 	}
 	want := map[string]bool{}
-	for _, base := range client.DefaultReportFallbackBases {
+	for _, base := range client.DefaultReportFallbackBases() {
 		u, err := url.Parse(base)
 		if err != nil {
 			t.Fatalf("the client's own base %q does not parse", base)

@@ -177,40 +177,46 @@ func TestBirthPinDoesNotStopTheAutoDowngrade(t *testing.T) {
 // removed and no file names an agent it is not the pin of; an answer from 500 up may come from a
 // proxy in front of a service that did record it, so the key is kept and the note says so.
 func TestBirthPinRefusedConnectsWithoutIt_keyRemovedOnlyWhenNothingWasRecorded(t *testing.T) {
-	for _, tc := range []struct {
-		status int
-		keep   bool
-		said   string
-	}{
-		{400, false, "NOT published"},
-		{503, true, "has not confirmed"},
-	} {
-		pickHarness(t)
-		clearNewborn(t)
-		stubPins(t, nil)
-		p := &pickPlane{agents: pickFleet}
-		p.connectHook = func(body string) (int, string, bool) {
-			if strings.Contains(body, "adopt_identity_key") {
-				return tc.status, fmt.Sprintf(`{"ok":false,"status":%d,"error":{"message":"no","status":%d}}`,
-					tc.status, tc.status), true
-			}
-			return 0, "", false
-		}
-		srv := p.serve(t)
-		stderr, err := runRoot(t, srv.URL, "run", "--agent-file", filepath.Join(t.TempDir(), "agent"), "--tier", "wireguard", "--", "true")
-		if err != nil {
-			t.Fatalf("%d: a refused birth pin must not fail the run: %v\n%s", tc.status, err, stderr)
-		}
-		c := p.bodies("connect")
-		if len(c) != 2 || !strings.Contains(c[0], "adopt_identity_key") || strings.Contains(c[1], "identity_public_key") ||
-			strings.Contains(c[1], "adopt_identity_key") || !strings.Contains(c[1], "'"+pickMinted+"'") {
-			t.Fatalf("%d: one birth attempt, then one plain connect of the same agent: %v", tc.status, c)
-		}
-		if _, err := idkey.Load(pickMinted); (err == nil) != tc.keep {
-			t.Fatalf("%d: key kept = %v, want %v", tc.status, err == nil, tc.keep)
-		}
-		if !strings.Contains(stderr, tc.said) || !strings.Contains(stderr, "whisper connect --adopt-key --agent "+pickMinted) {
-			t.Fatalf("%d: the decline is said on stderr with the fix, never only logged:\n%s", tc.status, stderr)
+	// The table runs twice: the second pass is a new process saying the same decline for the same
+	// agent, as a second -count run would, and it must be said again.
+	for pass := 1; pass <= 2; pass++ {
+		for _, tc := range []struct {
+			status int
+			keep   bool
+			said   string
+		}{
+			{400, false, "NOT published"},
+			{503, true, "has not confirmed"},
+		} {
+			t.Run(fmt.Sprintf("pass %d status %d", pass, tc.status), func(t *testing.T) {
+				pickHarness(t)
+				clearNewborn(t)
+				stubPins(t, nil)
+				p := &pickPlane{agents: pickFleet}
+				p.connectHook = func(body string) (int, string, bool) {
+					if strings.Contains(body, "adopt_identity_key") {
+						return tc.status, fmt.Sprintf(`{"ok":false,"status":%d,"error":{"message":"no","status":%d}}`,
+							tc.status, tc.status), true
+					}
+					return 0, "", false
+				}
+				srv := p.serve(t)
+				stderr, err := runRoot(t, srv.URL, "run", "--agent-file", filepath.Join(t.TempDir(), "agent"), "--tier", "wireguard", "--", "true")
+				if err != nil {
+					t.Fatalf("%d: a refused birth pin must not fail the run: %v\n%s", tc.status, err, stderr)
+				}
+				c := p.bodies("connect")
+				if len(c) != 2 || !strings.Contains(c[0], "adopt_identity_key") || strings.Contains(c[1], "identity_public_key") ||
+					strings.Contains(c[1], "adopt_identity_key") || !strings.Contains(c[1], "'"+pickMinted+"'") {
+					t.Fatalf("%d: one birth attempt, then one plain connect of the same agent: %v", tc.status, c)
+				}
+				if _, err := idkey.Load(pickMinted); (err == nil) != tc.keep {
+					t.Fatalf("%d: key kept = %v, want %v", tc.status, err == nil, tc.keep)
+				}
+				if !strings.Contains(stderr, tc.said) || !strings.Contains(stderr, "whisper connect --adopt-key --agent "+pickMinted) {
+					t.Fatalf("%d: the decline is said on stderr with the fix, never only logged:\n%s", tc.status, stderr)
+				}
+			})
 		}
 	}
 }

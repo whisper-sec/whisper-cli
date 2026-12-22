@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/whisper-sec/whisper-cli/internal/instcfg"
 	"github.com/whisper-sec/whisper-cli/internal/wgtun"
 )
 
@@ -265,7 +266,7 @@ func hostVantageReason(o Observation) string {
 	if src.IsValid() {
 		from += " " + src.String()
 	}
-	if src.IsValid() && agentBlock.Contains(src.Unmap()) {
+	if src.IsValid() && agentBlock().Contains(src.Unmap()) {
 		return fmt.Sprintf("the probe left from %s, an agent address on a tunnel this CLI does not hold "+
 			"(a kernel WireGuard interface, most likely), so this host cannot say what carried it", src)
 	}
@@ -284,8 +285,9 @@ func hostVantageReason(o Observation) string {
 		"between two nodes. Measure that where the node's tunnel runs (`whisper connect` holds it)"
 }
 
-// agentBlock is 2a04:2a01::/32, where every agent /128 sits.
-var agentBlock = netip.MustParsePrefix("2a04:2a01::/32")
+// agentBlock is where every agent /128 sits: the installation's agent block (instcfg),
+// 2a04:2a01::/32 for the public one.
+func agentBlock() netip.Prefix { return instcfg.AgentPrefix() }
 
 // roundAge renders a duration the way a person would say it: seconds under a minute, then
 // minutes, then hours, then days. Never more precision than the thing being timed has, and

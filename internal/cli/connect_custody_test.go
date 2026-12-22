@@ -24,12 +24,32 @@ const custodyAddr = "2a04:2a01:9::abcd"
 
 func custodyStore(t *testing.T) string {
 	t.Helper()
+	freshProcess(t)
 	dir := t.TempDir()
 	t.Cleanup(idkey.SetIdentityDirForTest(dir))
 	saved := identityBorrow
 	identityBorrow = nil
 	t.Cleanup(func() { identityBorrow = saved })
 	return dir
+}
+
+// freshProcess gives the test the once-per-process memory a new whisper process starts with: no
+// chain settled yet (chainSettled) and no identity note said yet (identityNotesSeen). Both are
+// package globals that only grow, so without this a test that settles an address or says a note
+// another test (or an earlier -count run) already did sees a commit skipped or a line missing.
+// It runs wherever a test sets up a new host: custodyStore and pickHarness.
+func freshProcess(t *testing.T) {
+	t.Helper()
+	reset := func() {
+		chainSettledMu.Lock()
+		chainSettled = map[string]bool{}
+		chainSettledMu.Unlock()
+		identityNotesMu.Lock()
+		identityNotesSeen = map[string]bool{}
+		identityNotesMu.Unlock()
+	}
+	reset()
+	t.Cleanup(reset)
 }
 
 func pemFiles(t *testing.T, dir string) []string {

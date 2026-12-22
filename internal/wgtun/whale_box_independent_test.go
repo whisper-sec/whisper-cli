@@ -60,7 +60,7 @@ func TestVouchedKey_APromotedPeerIsHeldForAsLongAsThePlaneVouchesForItsKey(t *te
 	// so whether the test saw the rule or the demotion depended on whether it finished before the first pass.
 	opts := fastOpts()
 	opts.HealthInterval = time.Hour
-	a := startNatNode(t, "2a04:2a01:4::a", nil, nil, 7060, opts)
+	a := startNatNode(t, "2001:db8:4::a", nil, nil, 7060, opts)
 	farIP := mustAddr(t, "2a04:2a01:4::b")
 	dead := netip.AddrPortFrom(mustAddr(t, "::1"), uint16(deadUDPPort(t))).String()
 	key := strings.Repeat("6b", 32)
@@ -158,7 +158,7 @@ func TestVouchedKey_AnUnpromotedTimedPeerKeepsTheBoundedHoldEvenWhenVouched(t *t
 	if testing.Short() {
 		t.Skip("skipping the direct-path device test in -short")
 	}
-	a := startNatNode(t, "2a04:2a01:4::a", nil, nil, 7061, fastOpts())
+	a := startNatNode(t, "2001:db8:4::a", nil, nil, 7061, fastOpts())
 	farIP := mustAddr(t, "2a04:2a01:4::b")
 	dead := netip.AddrPortFrom(mustAddr(t, "::1"), uint16(deadUDPPort(t))).String()
 	key := strings.Repeat("6b", 32)
@@ -195,9 +195,9 @@ func TestWindowedDirectRow_StopsSendingOnceItsFirstTrainIsSpent(t *testing.T) {
 	if testing.Short() {
 		t.Skip("skipping the direct-path device test in -short")
 	}
-	windowed := startNatNode(t, "2a04:2a01:4::a", newNatBind(time.Second), nil, 7062, fastOpts())
-	plain := startNatNode(t, "2a04:2a01:4::c", newNatBind(time.Second), nil, 7063, fastOpts())
-	farIP := mustAddr(t, "2a04:2a01:4::b")
+	windowed := startNatNode(t, "2001:db8:4::a", newNatBind(time.Second), nil, 7062, fastOpts())
+	plain := startNatNode(t, "2001:db8:4::c", newNatBind(time.Second), nil, 7063, fastOpts())
+	farIP := mustAddr(t, "2001:db8:4::b")
 	dead := netip.AddrPortFrom(mustAddr(t, "::1"), uint16(deadUDPPort(t))).String()
 	key := strings.Repeat("6b", 32)
 	far := time.Now().Add(time.Hour)
@@ -285,8 +285,8 @@ func TestWindowedDirectRow_StopsSendingOnceItsFirstTrainIsSpent(t *testing.T) {
 }
 
 func TestWindowedDirectRow_ATrainIsNotBoughtAgainByReArmingOrReinstalling(t *testing.T) {
-	addr := netip.MustParseAddr("2a04:2a01:4::b")
-	self := netip.MustParseAddr("2a04:2a01:4::a")
+	addr := netip.MustParseAddr("2001:db8:4::b")
+	self := netip.MustParseAddr("2001:db8:4::a")
 	now := time.Now()
 	w := Rendezvous{At: now.Add(time.Minute), Until: now.Add(time.Minute + 6*time.Second), Period: time.Minute, Slot: 5}
 	p := Peer{Address: addr, Candidates: []Candidate{{Endpoint: "192.168.1.9:51820", Source: SourceLocal},

@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/whisper-sec/whisper-cli/internal/client"
+	"github.com/whisper-sec/whisper-cli/internal/instcfg"
 )
 
 // whale_syspolicy_test.go proves the managed-settings half, and it is written against
@@ -52,6 +53,7 @@ func withSysPolicy(t *testing.T, vals map[string]any, origin string) {
 		readSysPolicyStore = prevRead
 		activeSysPolicy = prevActive
 		g.controlURL, g.keyFile = prevControl, prevKeyFile
+		instcfg.SetManagedPath("")
 	})
 	readSysPolicyStore = func() sysPolicyStore {
 		return sysPolicyStore{Origin: origin, Searched: []string{origin}, Present: true, Values: vals}
@@ -319,6 +321,7 @@ func TestLinuxStoreIsReadAndResolved(t *testing.T) {
 	body, merr := json.Marshal(map[string]any{
 		"ControlURL":            "https://c.example/api/query",
 		"KeyFile":               wantKeyFile,
+		"InstallationDocument":  wantKeyFile + ".yaml",
 		"AllowInteractiveLogin": false,
 	})
 	if merr != nil {
@@ -338,7 +341,8 @@ func TestLinuxStoreIsReadAndResolved(t *testing.T) {
 	if v.Error != "" {
 		t.Fatalf("the store read reported an error: %s", v.Error)
 	}
-	if p.ControlURL != "https://c.example/api/query" || p.KeyFile != wantKeyFile || !p.NoInteractiveLogin {
+	if p.ControlURL != "https://c.example/api/query" || p.KeyFile != wantKeyFile || !p.NoInteractiveLogin ||
+		p.InstallationDocument != wantKeyFile+".yaml" {
 		t.Fatalf("the policy did not resolve: %+v", p)
 	}
 	for _, s := range v.Settings {

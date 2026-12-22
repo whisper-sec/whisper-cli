@@ -394,8 +394,8 @@ func TestPunchTrain_NothingIsSentInsideTheQuietHold(t *testing.T) {
 	if !timed.holding(now.Add(50 * time.Second)) {
 		t.Fatal("a shorter hold shortened the one running")
 	}
-	carried := newPunchTrainFor(Peer{Address: netip.MustParseAddr("2a04:2a01:4::b"), Candidates: []Candidate{{Endpoint: "a:1"}}},
-		netip.MustParseAddr("2a04:2a01:4::a"), now, punchCarry{holdUntil: now.Add(hold)}, directRearmAfter)
+	carried := newPunchTrainFor(Peer{Address: netip.MustParseAddr("2001:db8:4::b"), Candidates: []Candidate{{Endpoint: "a:1"}}},
+		netip.MustParseAddr("2001:db8:4::a"), now, punchCarry{holdUntil: now.Add(hold)}, directRearmAfter)
 	if _, due := carried.due(now.Add(time.Second), time.Second); due || !carried.holding(now.Add(hold-time.Millisecond)) {
 		t.Fatal("a train started inside a hold did not keep it")
 	}
@@ -424,7 +424,7 @@ func TestQuietHold_OutlastsTheFarEndsDetection(t *testing.T) {
 	// both ends, and each end takes its first attempt on the first tick after its hold, up to a tick late.
 	// The two ends of one pair compute the same jitter; a timed train gets no difference (its window orders
 	// the two ends).
-	lo, hi := netip.MustParseAddr("2a04:2a01:4::a"), netip.MustParseAddr("2a04:2a01:4::b")
+	lo, hi := netip.MustParseAddr("2001:db8:4::a"), netip.MustParseAddr("2001:db8:4::b")
 	for _, tn := range []*Tunnel{
 		{cfg: Config{Address: lo}},
 		{cfg: Config{Address: lo}, directDead: 4 * time.Second, healthEvery: 50 * time.Millisecond, punchEvery: 200 * time.Millisecond},
@@ -459,7 +459,7 @@ func TestQuietHold_OutlastsTheFarEndsDetection(t *testing.T) {
 // pair, the tunnel's own everywhere else.
 func TestPunchTrain_TheKeepaliveAnUntimedTrainPunchesWith(t *testing.T) {
 	now := time.Now()
-	lo, hi := netip.MustParseAddr("2a04:2a01:4::a"), netip.MustParseAddr("2a04:2a01:4::b")
+	lo, hi := netip.MustParseAddr("2001:db8:4::a"), netip.MustParseAddr("2001:db8:4::b")
 	untimed := func(self, peer netip.Addr) *punchTrain {
 		return newPunchTrainFor(Peer{Address: peer, Candidates: []Candidate{{Endpoint: "a:1"}}}, self, now, punchCarry{}, directRearmAfter)
 	}
