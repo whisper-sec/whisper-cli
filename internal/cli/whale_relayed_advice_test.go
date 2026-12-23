@@ -23,6 +23,11 @@ const (
 	adviceServerMs = int64(1_790_000_000_000) // the box's clock when it answered
 	adviceKeyB64   = "YjEtcGVlci1rZXktMzItYnl0ZXMtbG9uZy1wYWQhISE="
 	otherKeyB64    = "c29tZS1vdGhlci1rZXktMzItYnl0ZXMtbG9uZy1wYWQ="
+
+	// A peer row's address stays in the agent block: peersFromRows drops a row with any other address,
+	// so these two are required there. Every other address here is RFC 3849 documentation space.
+	agentRowAddr  = "2a04:2a01:4::7" // agent block: peersFromRows drops any other address
+	agentRowAddr2 = "2a04:2a01:4::8" // agent block: a second row peersFromRows keeps
 )
 
 // adviceAt is a window 20 s after the box's clock, numbered the way the plane numbers it.
@@ -33,7 +38,7 @@ func adviceAt() (at, slot int64) {
 
 func adviceHeader() map[string]any {
 	return map[string]any{"item": map[string]any{
-		"self": true, "address": "2a04:2a01:4::9", "state": "ok",
+		"self": true, "address": "2001:db8:4::9", "state": "ok",
 		"discovery": map[string]any{
 			"server_time_ms": float64(adviceServerMs), "period_ms": float64(60_000),
 			"window_ms": float64(6_000), "skew_tolerance_ms": float64(1_500),
@@ -72,17 +77,17 @@ func TestPeersFromRows_ARelayedRowWithPunchAdviceInstallsThePeerByItsPunchKey(t 
 	sent := time.Now()
 	received := sent.Add(80 * time.Millisecond)
 	peers := installable(peersFromRowsRead([]map[string]any{
-		adviceHeader(), relayedRow("2a04:2a01:4::7", adviceKeyB64, "198.51.100.4:51820"),
+		adviceHeader(), relayedRow(agentRowAddr, adviceKeyB64, "198.51.100.4:51820"),
 	}, sent, received))
 	if len(peers) != 1 {
 		t.Fatalf("installed %d peers for a relayed row carrying punch advice, want 1: %+v", len(peers), peers)
 	}
 	p := peers[0]
-	want, _ := wgtun.ParsePeer(adviceKeyB64, "198.51.100.4:51820", "2a04:2a01:4::7", "", "")
+	want, _ := wgtun.ParsePeer(adviceKeyB64, "198.51.100.4:51820", agentRowAddr, "", "")
 	if p.PublicKeyHex != want.PublicKeyHex {
 		t.Fatalf("the peer is keyed %q, want punch_key's %q", p.PublicKeyHex, want.PublicKeyHex)
 	}
-	if p.Address.String() != "2a04:2a01:4::7" || p.Endpoint != "198.51.100.4:51820" || p.Name != "db-01" {
+	if p.Address.String() != agentRowAddr || p.Endpoint != "198.51.100.4:51820" || p.Name != "db-01" {
 		t.Fatalf("peer = %+v", p)
 	}
 	if len(p.Candidates) != 1 || p.Candidates[0].Source != wgtun.SourceObserved {
@@ -110,7 +115,7 @@ func TestPeersFromRows_TheWindowLandsWhereTheBoxMeantItWhateverOurClockSays(t *t
 	// between the box's clock and its window is used, so the window still opens 20 s from now.
 	header := adviceHeader()
 	now := time.Now()
-	peers := installable(peersFromRowsRead([]map[string]any{header, relayedRow("2a04:2a01:4::7", adviceKeyB64, "198.51.100.4:51820")}, now, now))
+	peers := installable(peersFromRowsRead([]map[string]any{header, relayedRow(agentRowAddr, adviceKeyB64, "198.51.100.4:51820")}, now, now))
 	if len(peers) != 1 {
 		t.Fatalf("got %+v", peers)
 	}
@@ -134,7 +139,7 @@ func TestPeersFromRows_RefusesAdviceTheRowDoesNotVouchFor(t *testing.T) {
 		"a mapped private address":   func(m map[string]any) { m["punch_endpoint"] = "[::ffff:10.0.0.1]:51820" },
 		"a loopback endpoint":        func(m map[string]any) { m["punch_endpoint"] = "127.0.0.1:51820" },
 		"a tailnet endpoint":         func(m map[string]any) { m["punch_endpoint"] = "100.64.0.9:51820" },
-		"the overlay as endpoint":    func(m map[string]any) { m["punch_endpoint"] = "[2a04:2a01:4::5]:51820" },
+		"the overlay as endpoint":    func(m map[string]any) { m["punch_endpoint"] = "[2a04:2a01:4::5]:51820" }, // agent block: the overlay refusal is the case
 		"a hostname":                 func(m map[string]any) { m["punch_endpoint"] = "peer.example.com:51820" },
 		"an endpoint that is a list": func(m map[string]any) { m["punch_endpoint"] = []any{"198.51.100.4:51820"} },
 		"an address not an agent's":  func(m map[string]any) { m["address"] = "2001:db8::7" },
@@ -151,14 +156,14 @@ func TestPeersFromRows_RefusesAdviceTheRowDoesNotVouchFor(t *testing.T) {
 		"an instant that is a string": func(m map[string]any) { m["punch_at_ms"] = "soon" },
 	}
 	for why, mutate := range cases {
-		row := relayedRow("2a04:2a01:4::7", adviceKeyB64, "198.51.100.4:51820")
+		row := relayedRow(agentRowAddr, adviceKeyB64, "198.51.100.4:51820")
 		mutate(item(row))
 		if peers := installable(peersFromRowsRead([]map[string]any{adviceHeader(), row}, now, now)); len(peers) != 0 {
 			t.Fatalf("%s: installed %+v", why, peers)
 		}
 	}
 	// A JSON number the decoder kept exact, and a decimal string, are read like a float64.
-	row := relayedRow("2a04:2a01:4::7", adviceKeyB64, "198.51.100.4:51820")
+	row := relayedRow(agentRowAddr, adviceKeyB64, "198.51.100.4:51820")
 	item(row)["punch_at_ms"] = json.Number("1790000020000")
 	item(row)["punch_until_ms"] = "1790000026000"
 	if peers := installable(peersFromRowsRead([]map[string]any{adviceHeader(), row}, now, now)); len(peers) != 1 {
@@ -168,7 +173,7 @@ func TestPeersFromRows_RefusesAdviceTheRowDoesNotVouchFor(t *testing.T) {
 
 func TestPeersFromRows_AReadTooSlowToPlaceTheWindowInstallsNothingButKeepsWhatIsThere(t *testing.T) {
 	sent := time.Now()
-	all := peersFromRowsRead([]map[string]any{adviceHeader(), relayedRow("2a04:2a01:4::7", adviceKeyB64, "198.51.100.4:51820")},
+	all := peersFromRowsRead([]map[string]any{adviceHeader(), relayedRow(agentRowAddr, adviceKeyB64, "198.51.100.4:51820")},
 		sent, sent.Add(4*time.Second))
 	if len(installable(all)) != 0 {
 		t.Fatalf("a 4s read placed a window with 1.5s of tolerance: %+v", all)
@@ -181,17 +186,17 @@ func TestPeersFromRows_AReadTooSlowToPlaceTheWindowInstallsNothingButKeepsWhatIs
 
 func TestPeersFromRows_AVerdictOfNoEvidenceHoldsAndARefusalDoesNot(t *testing.T) {
 	now := time.Now()
-	unknown := relayedRow("2a04:2a01:4::7", "", "")
+	unknown := relayedRow(agentRowAddr, "", "")
 	item(unknown)["punch"] = "unknown"
 	item(unknown)["punch_at_ms"], item(unknown)["punch_until_ms"], item(unknown)["punch_slot"] = float64(0), float64(0), float64(0)
-	refused := relayedRow("2a04:2a01:4::8", "", "")
+	refused := relayedRow(agentRowAddr2, "", "")
 	item(refused)["punch"] = "unlikely"
 	all := peersFromRowsRead([]map[string]any{adviceHeader(), unknown, refused}, now, now)
 	if len(all) != 2 || len(installable(all)) != 0 {
 		t.Fatalf("got %+v, want two markers and nothing to install", all)
 	}
 	for _, p := range all {
-		want := p.Address.String() == "2a04:2a01:4::7"
+		want := p.Address.String() == agentRowAddr
 		if p.Hold != want {
 			t.Fatalf("%s: hold = %v, want %v (unknown holds, unlikely does not)", p.Address, p.Hold, want)
 		}
@@ -206,20 +211,20 @@ func TestPeersFromRows_KeysAddressesAndEndpointsMustBeOneToOne(t *testing.T) {
 	}
 	cases := map[string][]map[string]any{
 		"one key on two addresses": {
-			relayedRow("2a04:2a01:4::7", adviceKeyB64, "198.51.100.4:51820"),
-			relayedRow("2a04:2a01:4::8", adviceKeyB64, "198.51.100.5:51820"),
+			relayedRow(agentRowAddr, adviceKeyB64, "198.51.100.4:51820"),
+			relayedRow(agentRowAddr2, adviceKeyB64, "198.51.100.5:51820"),
 		},
 		"a direct and a relayed row sharing a key": {
-			direct("2a04:2a01:4::7", adviceKeyB64, "198.51.100.9:51820"),
-			relayedRow("2a04:2a01:4::8", adviceKeyB64, "198.51.100.5:51820"),
+			direct(agentRowAddr, adviceKeyB64, "198.51.100.9:51820"),
+			relayedRow(agentRowAddr2, adviceKeyB64, "198.51.100.5:51820"),
 		},
 		"two keys on one address": {
-			relayedRow("2a04:2a01:4::7", adviceKeyB64, "198.51.100.4:51820"),
-			relayedRow("2a04:2a01:4::7", otherKeyB64, "198.51.100.5:51820"),
+			relayedRow(agentRowAddr, adviceKeyB64, "198.51.100.4:51820"),
+			relayedRow(agentRowAddr, otherKeyB64, "198.51.100.5:51820"),
 		},
 		"one observed endpoint for two keys": {
-			relayedRow("2a04:2a01:4::7", adviceKeyB64, "198.51.100.4:51820"),
-			relayedRow("2a04:2a01:4::8", otherKeyB64, "198.51.100.4:51820"),
+			relayedRow(agentRowAddr, adviceKeyB64, "198.51.100.4:51820"),
+			relayedRow(agentRowAddr2, otherKeyB64, "198.51.100.4:51820"),
 		},
 	}
 	for why, rows := range cases {
@@ -229,8 +234,8 @@ func TestPeersFromRows_KeysAddressesAndEndpointsMustBeOneToOne(t *testing.T) {
 	}
 	// The control: the same two relayed rows with their own keys and endpoints both install.
 	ok := installable(peersFromRowsRead([]map[string]any{adviceHeader(),
-		relayedRow("2a04:2a01:4::7", adviceKeyB64, "198.51.100.4:51820"),
-		relayedRow("2a04:2a01:4::8", otherKeyB64, "198.51.100.5:51820"),
+		relayedRow(agentRowAddr, adviceKeyB64, "198.51.100.4:51820"),
+		relayedRow(agentRowAddr2, otherKeyB64, "198.51.100.5:51820"),
 	}, now, now))
 	if len(ok) != 2 {
 		t.Fatalf("two well-formed relayed rows installed %d peers, want 2", len(ok))
@@ -261,14 +266,14 @@ func TestPeersFromRows_ADirectRowsWindowSurvivesASlowRead(t *testing.T) {
 	at, slot := adviceAt()
 	sent := time.Now()
 	received := sent.Add(8 * time.Second)
-	row := map[string]any{"address": "2a04:2a01:4::7", "path": "direct-public", "public_key": peerKeyB,
+	row := map[string]any{"address": agentRowAddr, "path": "direct-public", "public_key": peerKeyB,
 		"endpoint": "198.51.100.4:51820", "window_at_ms": float64(at), "window_until_ms": float64(at + 6_000),
 		"window_slot": float64(slot)}
 	peers := installable(peersFromRowsRead([]map[string]any{adviceHeader(), {"item": row}}, sent, received))
 	if len(peers) != 1 || peers[0].Window.IsZero() {
 		t.Fatalf("got %+v, want the direct row's window placed from an 8 s read", peers)
 	}
-	relayed := relayedRow("2a04:2a01:4::8", adviceKeyB64, "198.51.100.5:51820")
+	relayed := relayedRow(agentRowAddr2, adviceKeyB64, "198.51.100.5:51820")
 	if got := installable(peersFromRowsRead([]map[string]any{adviceHeader(), relayed}, sent, received)); len(got) != 0 {
 		t.Fatalf("a relayed pair's window was placed from an 8 s read: %+v", got)
 	}
@@ -277,7 +282,7 @@ func TestPeersFromRows_ADirectRowsWindowSurvivesASlowRead(t *testing.T) {
 func TestPeersFromRows_EveryDirectRowCarriesThePairsWindowWhenThePlaneSendsIt(t *testing.T) {
 	at, slot := adviceAt()
 	now := time.Now()
-	public := map[string]any{"address": "2a04:2a01:4::7", "path": "direct-public", "public_key": peerKeyB,
+	public := map[string]any{"address": agentRowAddr, "path": "direct-public", "public_key": peerKeyB,
 		"endpoint": "198.51.100.4:51820", "punch": "not-needed", "punch_key": "", "tunnel_key": peerKeyB,
 		"window_at_ms": float64(at), "window_until_ms": float64(at + 6_000), "window_slot": float64(slot)}
 	peers := installable(peersFromRowsRead([]map[string]any{adviceHeader(), {"item": public}}, now, now))
@@ -295,7 +300,7 @@ func TestPeersFromRows_EveryDirectRowCarriesThePairsWindowWhenThePlaneSendsIt(t 
 		t.Fatalf("got %+v, want the row installed with no window", peers)
 	}
 	// A plane with no window on the row and no advice for its key: none.
-	none := map[string]any{"address": "2a04:2a01:4::7", "path": "direct-public", "public_key": peerKeyB,
+	none := map[string]any{"address": agentRowAddr, "path": "direct-public", "public_key": peerKeyB,
 		"endpoint": "198.51.100.4:51820"}
 	peers = installable(peersFromRowsRead([]map[string]any{adviceHeader(), {"item": none}}, now, now))
 	if len(peers) != 1 || !peers[0].Window.IsZero() {
@@ -309,7 +314,7 @@ func TestPeersFromRows_TheTunnelKeyIsReadAsWhatThePlaneVouchesFor(t *testing.T) 
 	// (a plane from before it) are four different statements, and the client keeps them apart.
 	now := time.Now()
 	row := func(tk any, present bool) map[string]any {
-		r := relayedRow("2a04:2a01:4::7", "", "")
+		r := relayedRow(agentRowAddr, "", "")
 		item(r)["punch"] = "unknown"
 		item(r)["punch_at_ms"], item(r)["punch_until_ms"], item(r)["punch_slot"] = float64(0), float64(0), float64(0)
 		if present {
@@ -358,9 +363,9 @@ func TestWhalePeerSource_InstallsARelayedPairFromTheLiveRead(t *testing.T) {
 		if at < now+1_000 {
 			at += 60_000
 		}
-		header = map[string]any{"self": true, "address": "2a04:2a01:4::9", "state": "ok", "peer_count": 1,
+		header = map[string]any{"self": true, "address": "2001:db8:4::9", "state": "ok", "peer_count": 1,
 			"discovery": map[string]any{"server_time_ms": now, "period_ms": 60_000, "window_ms": 6_000, "skew_tolerance_ms": 1_500}}
-		row := item(relayedRow("2a04:2a01:4::7", adviceKeyB64, "198.51.100.4:51820"))
+		row := item(relayedRow(agentRowAddr, adviceKeyB64, "198.51.100.4:51820"))
 		row["punch_at_ms"], row["punch_until_ms"], row["punch_slot"] = at, at+6_000, at/60_000
 		body, _ := json.Marshal(map[string]any{"ok": true, "status": 200, "result": map[string]any{
 			"columns": []string{"kind", "item"},

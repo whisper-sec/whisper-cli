@@ -23,14 +23,14 @@ import (
 // in another process would have shown a person.
 func hammerPublish(t *testing.T, write func(path string, b []byte) error) error {
 	t.Helper()
-	path := filepath.Join(t.TempDir(), "2a04_2a01_4__9.json")
+	path := filepath.Join(t.TempDir(), "2001_db8_4__9.json")
 
-	small, err := json.Marshal(map[string]any{"address": "2a04:2a01:4::9", "pid": 1})
+	small, err := json.Marshal(map[string]any{"address": "2001:db8:4::9", "pid": 1})
 	if err != nil {
 		t.Fatalf("marshal: %v", err)
 	}
 	large, err := json.Marshal(map[string]any{
-		"address": "2a04:2a01:4::9", "pid": 1, "pad": strings.Repeat("p", 1<<20),
+		"address": "2001:db8:4::9", "pid": 1, "pad": strings.Repeat("p", 1<<20),
 	})
 	if err != nil {
 		t.Fatalf("marshal: %v", err)

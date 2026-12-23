@@ -375,7 +375,7 @@ func TestRelayedPunch_TwoNatsMeetInTheSharedWindowAndGoDirect(t *testing.T) {
 	}
 	const echoPort = 7040
 	a := startNatNode(t, "2001:db8:4::a", newNatBind(2*time.Second), nil, 7041, fastOpts())
-	b := startNatNode(t, "2a04:2a01:4::b", newNatBind(2*time.Second), nil, 7042, fastOpts())
+	b := startNatNode(t, agentFarAddr, newNatBind(2*time.Second), nil, 7042, fastOpts())
 	b.echoOn(t, echoPort)
 
 	// The window opens two seconds on, time for both ends to read their rows first. A host too slow for that,
@@ -680,7 +680,7 @@ func TestRelayedPunch_ATimedOutPunchStaysRelayedSilentAndLeaksNothing(t *testing
 		t.Skip("skipping the real-handshake NAT punch test in -short")
 	}
 	const echoPort = 7045
-	farIP := mustAddr(t, "2a04:2a01:4::b")
+	farIP := mustAddr(t, agentFarAddr)
 	// The box carries the far /128, so the relay is a real path to it.
 	a := startNatNode(t, "2001:db8:4::a", newNatBind(time.Second), []netip.Addr{farIP}, echoPort, fastOpts())
 
@@ -809,7 +809,7 @@ func TestRelayedPunch_ReadsAlternatingBetweenBoxesKeepTheTrainAndItsBackoff(t *t
 		t.Skip("skipping the direct-path device test in -short")
 	}
 	a := startNatNode(t, "2001:db8:4::a", nil, nil, 7050, fastOpts())
-	farIP := mustAddr(t, "2a04:2a01:4::b")
+	farIP := mustAddr(t, agentFarAddr)
 	dead := netip.AddrPortFrom(mustAddr(t, "::1"), uint16(deadUDPPort(t))).String()
 	key := strings.Repeat("6b", 32)
 	advised := Peer{Address: farIP, PublicKeyHex: key, Endpoint: dead, Path: pathDirectPunch,
@@ -895,12 +895,12 @@ func TestRelayedPunch_APunchedPathThatDiesIsWithdrawnSilencedAndRescheduled(t *t
 	opts := fastOpts()
 	opts.DirectDeadAfter = 3 * peerSideKeepalive * time.Second
 	a := startNatNode(t, "2001:db8:4::9", nil, nil, 7051, opts)
-	other := startPeerSide(t, a.pubHex, a.addr) // the far agent, at 2a04:2a01:4::7, which startPeerSide hard-codes
+	other := startPeerSide(t, a.pubHex, a.addr) // the far agent, at 2001:db8:4::7, which startPeerSide hard-codes
 
 	live := netip.AddrPortFrom(mustAddr(t, "::1"), uint16(other.udpPort)).String()
 	base := time.Now()
 	w := Rendezvous{At: base.Add(300 * time.Millisecond), Until: base.Add(800 * time.Millisecond), Period: 10 * time.Second, Slot: 6000}
-	peer := Peer{Address: mustAddr(t, "2a04:2a01:4::7"), PublicKeyHex: other.pubHex, Endpoint: live, Path: pathDirectPunch,
+	peer := Peer{Address: mustAddr(t, "2001:db8:4::7"), PublicKeyHex: other.pubHex, Endpoint: live, Path: pathDirectPunch,
 		Candidates: []Candidate{{Endpoint: live, Source: SourceObserved}}, Rendezvous: w}
 	if err := a.tun.SetDirectPeers([]Peer{peer}); err != nil {
 		t.Fatal(err)

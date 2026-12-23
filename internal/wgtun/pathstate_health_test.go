@@ -44,13 +44,13 @@ func TestHealthAndReconnectsSurviveTheRoundTripToDisk(t *testing.T) {
 	// not survive the JSON round trip is the same as a field that does not exist.
 	dir := t.TempDir()
 	writeRecord(t, dir, PathStateRecord{
-		Address:       "2a04:2a01:4::7",
+		Address:       "2001:db8:4::7",
 		PID:           os.Getpid(),
 		Updated:       time.Now(),
 		TunnelHealthy: boolp(false),
 		Reconnects:    183,
 	})
-	got, ok := ReadPathStateFor(dir, "2a04:2a01:4::7")
+	got, ok := ReadPathStateFor(dir, "2001:db8:4::7")
 	if !ok {
 		t.Fatal("the record did not read back")
 	}
@@ -72,13 +72,13 @@ func TestAFreshRecordCanStillReportAnUnhealthyTunnel(t *testing.T) {
 	// decided, so this combination was unrepresentable and rendered as healthy.
 	dir := t.TempDir()
 	writeRecord(t, dir, PathStateRecord{
-		Address:       "2a04:2a01:4::8",
+		Address:       "2001:db8:4::8",
 		PID:           os.Getpid(),
 		Updated:       time.Now(), // fresh
 		TunnelHealthy: boolp(false),
 		Reconnects:    183,
 	})
-	got, _ := ReadPathStateFor(dir, "2a04:2a01:4::8")
+	got, _ := ReadPathStateFor(dir, "2001:db8:4::8")
 	if got.Stale() {
 		t.Fatal("fixture is not fresh, so it cannot prove the point")
 	}

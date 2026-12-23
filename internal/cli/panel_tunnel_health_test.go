@@ -44,7 +44,7 @@ func writePanelRecord(t *testing.T, home, addr string, body map[string]any) {
 
 func TestThePanelReportsAFlappingTunnelAsUnhealthyEvenWhileTheRecordIsFresh(t *testing.T) {
 	home := testenv.HermeticHome(t)
-	addr := "2a04:2a01:4::11"
+	addr := "2001:db8:4::11"
 	writePanelRecord(t, home, addr, map[string]any{
 		"pid":            os.Getpid(),
 		"updated":        time.Now().Format(time.RFC3339Nano), // FRESH: the monitor is alive
@@ -68,7 +68,7 @@ func TestThePanelStillTrustsAHolderThatSaysHealthy(t *testing.T) {
 	// CONTROL. A fix that simply reported everything unhealthy would pass the test above and be
 	// useless, so the healthy case is pinned in the same breath.
 	home := testenv.HermeticHome(t)
-	addr := "2a04:2a01:4::12"
+	addr := "2001:db8:4::12"
 	writePanelRecord(t, home, addr, map[string]any{
 		"pid":            os.Getpid(),
 		"updated":        time.Now().Format(time.RFC3339Nano),
@@ -87,7 +87,7 @@ func TestAnOlderHolderWithNoOpinionFallsBackToFreshness(t *testing.T) {
 	// Backward compatibility: a record written before this field existed must not be read as a
 	// confident "unhealthy" that nobody published.
 	home := testenv.HermeticHome(t)
-	addr := "2a04:2a01:4::13"
+	addr := "2001:db8:4::13"
 	writePanelRecord(t, home, addr, map[string]any{
 		"pid":     os.Getpid(),
 		"updated": time.Now().Format(time.RFC3339Nano),

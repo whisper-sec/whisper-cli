@@ -63,7 +63,7 @@ func TestFromWgQuick_StructuredFieldsWin(t *testing.T) {
 	srvKey := base64.StdEncoding.EncodeToString(make([]byte, 32)) // all-zero key (valid 32 bytes)
 	priv := strings.Repeat("ab", 32)                              // 64 hex chars
 	cfg, err := FromWgQuick(
-		srvKey, "box.example:51826", "2a04:2a01:4::7", "2a04:2a01:0:53::1", "2a04:2a00:64::/96", "", priv)
+		srvKey, "box.example:51826", "2001:db8:4::7", "2a04:2a01:0:53::1", "2a04:2a00:64::/96", "", priv)
 	if err != nil {
 		t.Fatalf("FromWgQuick: %v", err)
 	}
@@ -73,7 +73,7 @@ func TestFromWgQuick_StructuredFieldsWin(t *testing.T) {
 	if cfg.Endpoint != "box.example:51826" {
 		t.Fatalf("endpoint = %q", cfg.Endpoint)
 	}
-	if cfg.Address.String() != "2a04:2a01:4::7" {
+	if cfg.Address.String() != "2001:db8:4::7" {
 		t.Fatalf("address = %q", cfg.Address)
 	}
 	if cfg.DNS.String() != "2a04:2a01:0:53::1" {
@@ -92,7 +92,7 @@ func TestFromWgQuick_StructuredFieldsWin(t *testing.T) {
 func TestFromWgQuick_BlobFallback(t *testing.T) {
 	srvKey := base64.StdEncoding.EncodeToString(make([]byte, 32))
 	blob := "[Interface]\n" +
-		"Address = 2a04:2a01:4::9/128\n" +
+		"Address = 2001:db8:4::9/128\n" +
 		"DNS = 2a04:2a01:0:53::1, 2a04:2a00::53\n\n" +
 		"[Peer]\n" +
 		"PublicKey = " + srvKey + "\n" +
@@ -110,7 +110,7 @@ func TestFromWgQuick_BlobFallback(t *testing.T) {
 	if cfg.Endpoint != "box.example:51826" {
 		t.Fatalf("endpoint from blob = %q", cfg.Endpoint)
 	}
-	if cfg.Address.String() != "2a04:2a01:4::9" { // /128 stripped
+	if cfg.Address.String() != "2001:db8:4::9" { // /128 stripped
 		t.Fatalf("address from blob = %q (prefix len must be stripped)", cfg.Address)
 	}
 	if cfg.DNS.String() != "2a04:2a01:0:53::1" { // first of the comma list
@@ -127,7 +127,7 @@ func TestConfigValidate_RejectsMissing(t *testing.T) {
 		PrivateKeyHex:      strings.Repeat("ab", 32),
 		ServerPublicKeyHex: strings.Repeat("cd", 32),
 		Endpoint:           "box:51826",
-		Address:            mustAddr(t, "2a04:2a01:4::7"),
+		Address:            mustAddr(t, "2001:db8:4::7"),
 	}
 	if err := full.validate(); err != nil {
 		t.Fatalf("full config must validate: %v", err)
@@ -157,7 +157,7 @@ func TestUapiConfig_ContainsKeysAndKeepalive(t *testing.T) {
 		Endpoint:           "box.example:51826",
 		Keepalive:          0, // ⇒ defaults to 25
 	}
-	cfg.Address = mustAddr(t, "2a04:2a01:4::7")
+	cfg.Address = mustAddr(t, "2001:db8:4::7")
 	doc := uapiConfig(cfg)
 	for _, want := range []string{
 		"private_key=" + cfg.PrivateKeyHex,
@@ -214,7 +214,7 @@ func TestUapiConfig_ClaimsOnlyTheFamilyTheInterfaceCanSource(t *testing.T) {
 	}
 
 	v6 := base
-	v6.Address = mustAddr(t, "2a04:2a01:4::7")
+	v6.Address = mustAddr(t, "2001:db8:4::7")
 	doc := uapiConfig(v6)
 	if !strings.Contains(doc, "allowed_ip=::/0\n") {
 		t.Fatalf("the box peer lost its v6 default route - every destination would black-hole:\n%s", doc)

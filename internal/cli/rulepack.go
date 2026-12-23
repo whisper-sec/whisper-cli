@@ -22,6 +22,7 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/whisper-sec/whisper-cli/internal/rulepack"
+	"github.com/whisper-sec/whisper-cli/internal/secfile"
 )
 
 // rulepack.go is the publisher's half of the central rule channel. The
@@ -75,7 +76,8 @@ func runRulePackKeygen(w io.Writer, out, zone string) error {
 	if err != nil {
 		return err
 	}
-	f, err := os.OpenFile(out, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	// secfile, not os: a mode closes nothing on Windows, and this file is the signing key.
+	f, err := secfile.OpenFile(out, os.O_WRONLY|os.O_CREATE|os.O_EXCL)
 	if errors.Is(err, fs.ErrExist) {
 		return fmt.Errorf("%s already exists; refusing to overwrite a signing key (pick another --out)", out)
 	}

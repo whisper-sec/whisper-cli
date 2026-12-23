@@ -25,7 +25,7 @@ import (
 // routed period the device was read holding it in.
 func punchedRecord(phase string, attempts, cands int, endpoint, source string, promoted bool) wgtun.PathPeerRecord {
 	rec := wgtun.PathPeerRecord{
-		Address:  "2a04:2a01:4::7",
+		Address:  "2001:db8:4::7",
 		Path:     PathDirectPunched,
 		Endpoint: endpoint,
 		Promoted: promoted,
@@ -171,7 +171,7 @@ func TestReasonFor_AnInFlightTraversalSaysTrafficIsUnaffected(t *testing.T) {
 }
 
 func TestReasonFor_NoEndpointOfferedIsNotAFailedPunch(t *testing.T) {
-	rec := wgtun.PathPeerRecord{Address: "2a04:2a01:4::7", Path: PathRelayed,
+	rec := wgtun.PathPeerRecord{Address: "2001:db8:4::7", Path: PathRelayed,
 		Punch: wgtun.PathPunchRecord{Phase: string(wgtun.PunchIdle)}}
 	why := ReasonFor(ObservationFor(rec, time.Second, false))
 	if !strings.Contains(why, "no endpoint was offered") {
@@ -264,13 +264,13 @@ func TestPing_CarriesTheEvidenceIntoThePathAndTheReason(t *testing.T) {
 	ev := EvidenceFor(punchedRecord(string(wgtun.PunchEstablished), 3, 2,
 		"203.0.113.7:41234", string(wgtun.SourceObserved), true), time.Second, false)
 	reads := 0
-	tun := &PingTunnel{From: "2a04:2a01:4::9", Read: func() PunchEvidence { reads++; return ev }}
+	tun := &PingTunnel{From: "2001:db8:4::9", Read: func() PunchEvidence { reads++; return ev }}
 	p := &scriptedProbe{rtt: 2 * time.Millisecond}
 	sum := Ping(context.Background(), pingAddr, PingOptions{
 		Address: pingAddr.String(), Count: 2, Interval: time.Microsecond, Tunnel: tun,
 	}, p, nil)
 
-	if sum.Path != PathDirectPunched || sum.From != "2a04:2a01:4::9" {
+	if sum.Path != PathDirectPunched || sum.From != "2001:db8:4::9" {
 		t.Fatalf("path = %q from %q, want the device's own verdict %q from the tunnel's /128", sum.Path, sum.From, PathDirectPunched)
 	}
 	if reads != 3 {
@@ -362,7 +362,7 @@ func TestPing_ARouteThatMovesMidRunIsRelayed(t *testing.T) {
 	for name, after := range map[string]PunchEvidence{"re-routed": reread, "withdrawn": unrouted, "record gone": {},
 		"another tunnel at the same epoch": renewed} {
 		n := 0
-		tun := &PingTunnel{From: "2a04:2a01:4::9", Read: func() PunchEvidence {
+		tun := &PingTunnel{From: "2001:db8:4::9", Read: func() PunchEvidence {
 			n++
 			if n <= 2 { // before the run, and after the first answer
 				return before
@@ -392,7 +392,7 @@ func TestPing_ATunnelWithoutAnEpochNeverMakesADirectClaim(t *testing.T) {
 	ev := EvidenceFor(rec, time.Second, false)
 	sum := Ping(context.Background(), pingAddr, PingOptions{
 		Address: pingAddr.String(), Count: 2, Interval: time.Microsecond,
-		Tunnel: &PingTunnel{From: "2a04:2a01:4::9", Read: func() PunchEvidence { return ev }},
+		Tunnel: &PingTunnel{From: "2001:db8:4::9", Read: func() PunchEvidence { return ev }},
 	}, &scriptedProbe{rtt: time.Millisecond}, nil)
 	if sum.Path != PathRelayed || !strings.Contains(sum.Why, "older whisper") {
 		t.Fatalf("path %q why %q, want relayed and the older holder named", sum.Path, sum.Why)
@@ -407,7 +407,7 @@ func TestPing_SilenceOverARoutedDirectPathNamesTheCausesThatFit(t *testing.T) {
 	timeout := &net.DNSError{Err: "i/o timeout", IsTimeout: true}
 	sum := Ping(context.Background(), pingAddr, PingOptions{
 		Address: pingAddr.String(), Count: 2, Interval: time.Microsecond,
-		Tunnel: &PingTunnel{From: "2a04:2a01:4::9", Read: func() PunchEvidence { return ev }},
+		Tunnel: &PingTunnel{From: "2001:db8:4::9", Read: func() PunchEvidence { return ev }},
 	}, &scriptedProbe{steps: []error{timeout, timeout}}, nil)
 	if sum.Path != PathNoPath || !strings.Contains(sum.Why, "on one side only") || !strings.Contains(sum.Why, "just died") {
 		t.Fatalf("path %q why %q", sum.Path, sum.Why)

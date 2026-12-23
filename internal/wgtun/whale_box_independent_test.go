@@ -61,7 +61,7 @@ func TestVouchedKey_APromotedPeerIsHeldForAsLongAsThePlaneVouchesForItsKey(t *te
 	opts := fastOpts()
 	opts.HealthInterval = time.Hour
 	a := startNatNode(t, "2001:db8:4::a", nil, nil, 7060, opts)
-	farIP := mustAddr(t, "2a04:2a01:4::b")
+	farIP := mustAddr(t, agentFarAddr)
 	dead := netip.AddrPortFrom(mustAddr(t, "::1"), uint16(deadUDPPort(t))).String()
 	key := strings.Repeat("6b", 32)
 	direct := Peer{Address: farIP, PublicKeyHex: key, Endpoint: dead, Path: "direct-public",
@@ -159,7 +159,7 @@ func TestVouchedKey_AnUnpromotedTimedPeerKeepsTheBoundedHoldEvenWhenVouched(t *t
 		t.Skip("skipping the direct-path device test in -short")
 	}
 	a := startNatNode(t, "2001:db8:4::a", nil, nil, 7061, fastOpts())
-	farIP := mustAddr(t, "2a04:2a01:4::b")
+	farIP := mustAddr(t, agentFarAddr)
 	dead := netip.AddrPortFrom(mustAddr(t, "::1"), uint16(deadUDPPort(t))).String()
 	key := strings.Repeat("6b", 32)
 	advised := Peer{Address: farIP, PublicKeyHex: key, Endpoint: dead, Path: pathDirectPunch,

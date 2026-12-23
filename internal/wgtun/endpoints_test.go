@@ -41,7 +41,7 @@ func TestDeclarable_AcceptsOnlyPrivateUnicastOutsideOurOwnBlocks(t *testing.T) {
 		"169.254.1.2":         "link-local",
 		"239.1.1.1":           "multicast",
 		"ff02::1":             "multicast",
-		"2a04:2a01:4::9":      "our own overlay: would aim a tunnel down a tunnel",
+		agentSelfAddr:         "our own overlay: would aim a tunnel down a tunnel",
 		"100.64.0.1":          "a tailnet's IPv4 range, which is also carrier NAT space",
 		"100.126.0.1":         "a tailnet's IPv4 range, inside it",
 		"fd7a:115c:a1e0::1":   "a tailnet's IPv6 range: a ULA, but another overlay carries it",

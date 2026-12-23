@@ -145,8 +145,8 @@ func TestFailedPunch_CostsLatencyNotReachability(t *testing.T) {
 	}
 	kp, _ := GenerateKeypair()
 	clientPubHex, _ := keyBase64ToHex(kp.PublicKeyBase64)
-	clientIP := mustAddr(t, "2a04:2a01:4::9")
-	peerIP := mustAddr(t, "2a04:2a01:4::7")
+	clientIP := mustAddr(t, "2001:db8:4::9")
+	peerIP := mustAddr(t, "2001:db8:4::7")
 	const echoPort = 7020
 
 	// The box delivers its own address AND the peer's /128, which is what makes the relay a real
@@ -266,8 +266,8 @@ func TestPunch_RotatesToAWorkingCandidateAndPromotesOnTheHandshake(t *testing.T)
 	}
 	kp, _ := GenerateKeypair()
 	clientPubHex, _ := keyBase64ToHex(kp.PublicKeyBase64)
-	clientIP := mustAddr(t, "2a04:2a01:4::9")
-	peerIP := mustAddr(t, "2a04:2a01:4::7")
+	clientIP := mustAddr(t, "2001:db8:4::9")
+	peerIP := mustAddr(t, "2001:db8:4::7")
 
 	box := startRelayBox(t, clientPubHex, clientIP, []netip.Addr{mustAddr(t, "2a04:2a01:0:53::1")}, 7021)
 	other := startPeerSide(t, clientPubHex, clientIP)
@@ -380,8 +380,8 @@ func TestPunch_ADeadDirectPathFallsBackAndIsPunchedAgain(t *testing.T) {
 	}
 	kp, _ := GenerateKeypair()
 	clientPubHex, _ := keyBase64ToHex(kp.PublicKeyBase64)
-	clientIP := mustAddr(t, "2a04:2a01:4::9")
-	peerIP := mustAddr(t, "2a04:2a01:4::7")
+	clientIP := mustAddr(t, "2001:db8:4::9")
+	peerIP := mustAddr(t, "2001:db8:4::7")
 	const echoPort = 7022
 
 	box := startRelayBox(t, clientPubHex, clientIP, []netip.Addr{mustAddr(t, "2a04:2a01:0:53::1"), peerIP}, echoPort)

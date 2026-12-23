@@ -48,7 +48,7 @@ func keyedTestClient(t *testing.T) *client.Client {
 var sshTestPeer = whalePeer{
 	Name:    "agent-0123456789abcdef0",
 	Label:   "db-01",
-	Address: "2a04:2a01:4::db01",
+	Address: "2001:db8:4::db01",
 	FQDN:    "0123456789abcdef0.t0123456789abcdef0123456789abcdef.agents.whisper.online",
 }
 

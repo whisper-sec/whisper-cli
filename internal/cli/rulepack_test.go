@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/whisper-sec/whisper-cli/internal/rulepack"
+	"github.com/whisper-sec/whisper-cli/internal/secfile"
 )
 
 // keygen -> sign -> the sensor's own verify, with the key read back from the
@@ -24,8 +25,9 @@ func TestRulePackKeygenSignVerifyRoundTrip(t *testing.T) {
 	if err := runRulePackKeygen(&out, keyPath, "corp.example."); err != nil {
 		t.Fatal(err)
 	}
-	if fi, err := os.Stat(keyPath); err != nil || fi.Mode().Perm() != 0o600 {
-		t.Fatalf("key file: %v %v", fi, err)
+	// Verify reads the mode bits, or on Windows, which keeps none, the DACL.
+	if err := secfile.Verify(keyPath); err != nil {
+		t.Fatalf("key file: %v", err)
 	}
 	m := regexp.MustCompile(`_whisper-rulepack\.corp\.example\. IN TXT "v=whisper1; k=ed25519; p=([A-Za-z0-9+/=]+)"`).FindStringSubmatch(out.String())
 	if m == nil {

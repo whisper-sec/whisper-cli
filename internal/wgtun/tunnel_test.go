@@ -148,7 +148,7 @@ func TestTunnel_EndToEndEgress(t *testing.T) {
 	if err != nil {
 		t.Fatalf("client pub hex: %v", err)
 	}
-	clientIP := mustAddr(t, "2a04:2a01:4::7")
+	clientIP := mustAddr(t, "2001:db8:4::7")
 	const echoPort = 7000
 
 	srv := startServerSide(t, clientPubHex, clientIP, echoPort)
@@ -225,7 +225,7 @@ func TestTunnel_EndToEndEgress(t *testing.T) {
 func TestTunnel_StopIsCleanAndIdempotent(t *testing.T) {
 	kp, _ := GenerateKeypair()
 	clientPubHex, _ := keyBase64ToHex(kp.PublicKeyBase64)
-	clientIP := mustAddr(t, "2a04:2a01:4::8")
+	clientIP := mustAddr(t, "2001:db8:4::8")
 	srv := startServerSide(t, clientPubHex, clientIP, 7001)
 
 	cfg, err := FromWgQuick(srv.pubB64, net.JoinHostPort("::1", strconv.Itoa(srv.udpPort)),
@@ -259,7 +259,7 @@ func TestTunnel_ReconnectOnDeadHandshake(t *testing.T) {
 	}
 	kp, _ := GenerateKeypair()
 	clientPubHex, _ := keyBase64ToHex(kp.PublicKeyBase64)
-	clientIP := mustAddr(t, "2a04:2a01:4::9")
+	clientIP := mustAddr(t, "2001:db8:4::9")
 	srv := startServerSide(t, clientPubHex, clientIP, 7002)
 
 	cfg, err := FromWgQuick(srv.pubB64, net.JoinHostPort("::1", strconv.Itoa(srv.udpPort)),
@@ -325,7 +325,7 @@ func waitHealthy(tun *Tunnel, within time.Duration) bool {
 func TestNetDialer_HonoursContextCancel(t *testing.T) {
 	// A standalone client device with no peer: any dial has nowhere to go, so a cancelled ctx
 	// must make Dial return quickly instead of hanging.
-	clientIP := mustAddr(t, "2a04:2a01:4::a")
+	clientIP := mustAddr(t, "2001:db8:4::a")
 	tunDev, tnet, err := netstack.CreateNetTUN([]netip.Addr{clientIP}, nil, defaultMTU)
 	if err != nil {
 		t.Fatalf("netstack: %v", err)

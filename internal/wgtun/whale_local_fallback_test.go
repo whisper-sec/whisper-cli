@@ -75,8 +75,8 @@ func startLocalFallbackTunnel(t *testing.T, echoPort int) (*Tunnel, *peerSide, n
 	t.Helper()
 	kp, _ := GenerateKeypair()
 	clientPubHex, _ := keyBase64ToHex(kp.PublicKeyBase64)
-	clientIP := mustAddr(t, "2a04:2a01:4::9")
-	peerIP := mustAddr(t, "2a04:2a01:4::7")
+	clientIP := mustAddr(t, "2001:db8:4::9")
+	peerIP := mustAddr(t, "2001:db8:4::7")
 	box := startRelayBox(t, clientPubHex, clientIP, []netip.Addr{mustAddr(t, "2a04:2a01:0:53::1")}, echoPort)
 	other := startPeerSide(t, clientPubHex, clientIP)
 	cfg, err := FromWgQuick(box.pubB64, netip.AddrPortFrom(mustAddr(t, "::1"), uint16(box.udpPort)).String(),

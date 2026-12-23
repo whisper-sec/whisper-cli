@@ -438,7 +438,7 @@ func TestAcceptThroughARealTunnelReachesTheLocalService(t *testing.T) {
 		t.Fatalf("keypair: %v", err)
 	}
 	clientPubHex, _ := keyBase64ToHex(kp.PublicKeyBase64)
-	clientIP := mustAddr(t, "2a04:2a01:4::22")
+	clientIP := mustAddr(t, "2001:db8:4::22")
 	srv := startServerSide(t, clientPubHex, clientIP, 7001)
 	cfg, err := FromWgQuick(srv.pubB64, net.JoinHostPort("::1", strconv.Itoa(srv.udpPort)),
 		clientIP.String(), srv.serverIP.String(), "", "", kp.PrivateKeyHex)

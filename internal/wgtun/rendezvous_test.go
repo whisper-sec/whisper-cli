@@ -217,13 +217,13 @@ func TestAttends_TheSlowerSideAttendsASubsetOfTheFastersWindows(t *testing.T) {
 // opener says whether this end has the lower address, and so sends first in each window.
 func timedTrain(base time.Time, opener bool) *punchTrain {
 	p := Peer{
-		Address:    netip.MustParseAddr("2a04:2a01:4::7"),
+		Address:    netip.MustParseAddr("2001:db8:4::7"),
 		Candidates: []Candidate{{Endpoint: "198.51.100.4:51820", Source: SourceObserved}},
 		Rendezvous: Rendezvous{At: base.Add(10 * time.Second), Until: base.Add(11 * time.Second), Period: 40 * time.Second, Slot: 200},
 	}
-	self := netip.MustParseAddr("2a04:2a01:4::9")
+	self := netip.MustParseAddr("2001:db8:4::9")
 	if opener {
-		self = netip.MustParseAddr("2a04:2a01:4::1")
+		self = netip.MustParseAddr("2001:db8:4::1")
 	}
 	return newPunchTrainFor(p, self, base, punchCarry{}, directRearmAfter)
 }
@@ -456,19 +456,19 @@ func TestUnkeepDoc_TurnsOffTheKeepaliveAndNothingElse(t *testing.T) {
 }
 
 func TestUapiConfig_ATimedPeerWaitsForItsWindowSilent(t *testing.T) {
-	timed, err := ParsePeer(testPeerKeyB64, "198.51.100.4:51820", "2a04:2a01:4::7", "db-01", "direct-punch")
+	timed, err := ParsePeer(testPeerKeyB64, "198.51.100.4:51820", agentPeerAddr, "db-01", "direct-punch")
 	if err != nil {
 		t.Fatal(err)
 	}
 	now := time.Now()
 	timed.Rendezvous = Rendezvous{At: now, Until: now.Add(time.Second), Period: time.Minute, Slot: 1}
-	listed, ok := ListedPeer("2a04:2a01:4::8", "")
+	listed, ok := ListedPeer(agentPeerAddr2, "")
 	if !ok {
 		t.Fatal("ListedPeer refused an agent address")
 	}
 	doc := uapiConfig(Config{
 		PrivateKeyHex: strings.Repeat("11", 32), ServerPublicKeyHex: strings.Repeat("22", 32),
-		Endpoint: "[::1]:51826", Address: mustAddr(t, "2a04:2a01:4::9"), Peers: []Peer{timed, listed},
+		Endpoint: "[::1]:51826", Address: mustAddr(t, agentSelfAddr), Peers: []Peer{timed, listed},
 	})
 	section := doc[strings.Index(doc, "public_key="+timed.PublicKeyHex):]
 	if !strings.Contains(section, "persistent_keepalive_interval=0\n") {
@@ -485,11 +485,11 @@ func TestListedPeer_MarksOnlyAnAgentAddress(t *testing.T) {
 			t.Fatalf("marked %q", bad)
 		}
 	}
-	p, ok := ListedPeer("[2a04:2a01:4::7]", testPeerKeyB64)
-	if !ok || !p.Listed || p.Address.String() != "2a04:2a01:4::7" || len(p.PublicKeyHex) != 64 {
+	p, ok := ListedPeer("["+agentPeerAddr+"]", testPeerKeyB64)
+	if !ok || !p.Listed || p.Address.String() != agentPeerAddr || len(p.PublicKeyHex) != 64 {
 		t.Fatalf("got %+v %v", p, ok)
 	}
-	if p, _ := ListedPeer("2a04:2a01:4::7", "not-a-key"); p.PublicKeyHex != "" {
+	if p, _ := ListedPeer(agentPeerAddr, "not-a-key"); p.PublicKeyHex != "" {
 		t.Fatal("a marker carried a key that is not one")
 	}
 }
@@ -498,7 +498,7 @@ func TestListedPeer_MarksOnlyAnAgentAddress(t *testing.T) {
 // kept on a row with no evidence, and removed on a refusal, on another key, on another peer at the
 // address, after maxHeldReads reads, and after maxHeldAge.
 func TestKeepsHeld_EveryWayAHeldPeerGoes(t *testing.T) {
-	addr := netip.MustParseAddr("2a04:2a01:4::7")
+	addr := netip.MustParseAddr("2001:db8:4::7")
 	key := strings.Repeat("6b", 32)
 	now := time.Now()
 	timed := newPunchTrainFor(Peer{Address: addr, Candidates: []Candidate{{Endpoint: "198.51.100.4:51820"}},
