@@ -35,15 +35,18 @@ import (
 func newSignCmd() *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "sign",
-		Short: "Sign files with an S/MIME cert anchored to your Whisper identity (DANE/SMIMEA-verified)",
+		Short: "Sign files (S/MIME, DANE/SMIMEA-verified) or messages (ES256, your agent's own key)",
 		Long: "Sign a file (or any document, e.g. a PDF) with a per-agent emailProtection certificate\n" +
 			"issued from your Whisper identity, and verify such signatures with NO API key.\n\n" +
 			"Trust is anchored by DANE: the DNSSEC-signed SMIMEA (RFC 8162) record pins the signer's\n" +
 			"exact key, so a verifier needs no public S/MIME CA and no pre-installed trust anchor -\n" +
-			"just the ability to validate DNSSEC (which `whisper sign verify` does from the IANA root).",
+			"just the ability to validate DNSSEC (which `whisper sign verify` does from the IANA root).\n\n" +
+			"`whisper sign message` signs a short text with the identity key THIS host holds for an\n" +
+			"agent (a compact ES256 JWS); check it with `whisper verify <address> --signature <file>`.",
 	}
 	cmd.AddCommand(newSignFileCmd())
 	cmd.AddCommand(newSignVerifyCmd())
+	cmd.AddCommand(newSignMessageCmd())
 	// An unrecognised verb here used to print help and exit 0, so a typo in a script
 	// reported success. asParent makes it a named, non-zero usage error.
 	return asParent(cmd)
