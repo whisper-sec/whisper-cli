@@ -430,7 +430,7 @@ func TestWriteSuccessLine_NegotiatedNamesLandedTier(t *testing.T) {
 	base := func(tier string, negotiated bool) *egressSession {
 		return &egressSession{
 			endpoint:   "socks5h://127.0.0.1:1080",
-			addr:       "2a04:2a01:4::7",
+			addr:       "2001:db8:4::7",
 			name:       "scout",
 			tier:       tier,
 			verified:   true,

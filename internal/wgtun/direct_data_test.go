@@ -458,7 +458,7 @@ func awaitDirect(t *testing.T, cond func() bool, a, b *natNode) bool {
 func dataPair(t *testing.T, port int, optsA Options) (a, b *natNode, dir string) {
 	t.Helper()
 	// b stays in the agent block: vouchedListed (below) goes through ListedPeer, which refuses any other prefix.
-	aIP, bIP := mustAddr(t, "2001:db8:4::a"), mustAddr(t, "2a04:2a01:4::b")
+	aIP, bIP := mustAddr(t, "2001:db8:4::a"), mustAddr(t, agentFarAddr)
 	dir = t.TempDir()
 	optsA.PathStateDir = dir
 	a = startNatNode(t, aIP.String(), newNatBind(30*time.Second), []netip.Addr{bIP}, port, optsA)

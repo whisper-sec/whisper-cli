@@ -79,7 +79,7 @@ func TestPeersFromRows_InstallsEveryCandidate(t *testing.T) {
 	rows := []map[string]any{
 		{"item": map[string]any{"self": true, "state": "ok"}},
 		{"item": map[string]any{
-			"address":           "2a04:2a01:4::7",
+			"address":           agentRowAddr,
 			"name":              "db-01",
 			"path":              "direct-punch",
 			"public_key":        "YTItcGVlci1rZXktMzItYnl0ZXMtbG9uZy1wYWQhISE=",
@@ -109,7 +109,7 @@ const peerKeyB = "YjEtcGVlci1rZXktMzItYnl0ZXMtbG9uZy1wYWQhISE="
 
 func localRowWithAdvice(punchEndpoint any, punchKey string) map[string]any {
 	return map[string]any{
-		"address":        "2a04:2a01:4::7",
+		"address":        agentRowAddr,
 		"name":           "db-01",
 		"path":           "direct-local",
 		"public_key":     peerKeyB,
@@ -165,7 +165,7 @@ func TestPeersFromRows_APunchEndpointWeMustNeverDialIsDroppedAndTheRowStillInsta
 	// endpoint, so a bad advice value costs nothing but itself.
 	for _, bad := range []any{
 		"127.0.0.1:51820", "[::1]:51820", "[::ffff:127.0.0.1]:51820",
-		"[2a04:2a01:4::9]:51820", "100.64.0.9:51820", "[fd7a:115c:a1e0::9]:51820",
+		"[2a04:2a01:4::9]:51820", "100.64.0.9:51820", "[fd7a:115c:a1e0::9]:51820", // [2a04:2a01:4::9] is in the agent block: the overlay refusal is the case
 		"[fe80::1]:51820", "169.254.1.1:51820", "239.1.1.1:51820", "[ff02::1]:51820",
 		"255.255.255.255:51820", "240.0.0.1:51820", "0.0.0.0:51820",
 		"[fd12::1%eth0]:51820", "fd12::1:51820", "peer.example.com:51820",

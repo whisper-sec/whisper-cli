@@ -99,7 +99,7 @@ func connectResult() *client.Result {
 	return &client.Result{
 		Columns: []string{"tier", "address", "fqdn", "http_proxy", "socks5_endpoint", "connection_string", "dns", "doh_url", "tls", "note"},
 		Rows: [][]any{{
-			"socks5", "2a04:2a01:4::7", "scout.agents.example",
+			"socks5", "2001:db8:4::7", "scout.agents.example",
 			"https://w:et_secretbearer@egress.whisper.online:443",
 			"egress.whisper.online:443",
 			"socks5h://w:et_secretbearer@egress.whisper.online:443",
@@ -113,7 +113,7 @@ func connectResult() *client.Result {
 func fakeSession() *egressSession {
 	return &egressSession{
 		endpoint: "socks5h://127.0.0.1:1080",
-		addr:     "2a04:2a01:4::7",
+		addr:     "2001:db8:4::7",
 		name:     "scout",
 		verified: true,
 	}
@@ -236,7 +236,7 @@ func TestParseConnectEnvelope_ExtractsUpstreamAndBearer(t *testing.T) {
 	if ce.bearer != "et_secretbearer" {
 		t.Fatalf("bearer = %q, want et_secretbearer (extracted internally)", ce.bearer)
 	}
-	if ce.address != "2a04:2a01:4::7" {
+	if ce.address != "2001:db8:4::7" {
 		t.Fatalf("address = %q, want the agent /128", ce.address)
 	}
 	if !ce.tlsToProxy {
@@ -310,7 +310,7 @@ func TestParseConnectEnvelope_HttpProxyMissingPortDefaultsTo443(t *testing.T) {
 	res := &client.Result{
 		Columns: []string{"tier", "address", "http_proxy", "socks5_endpoint", "connection_string"},
 		Rows: [][]any{{
-			"socks5", "2a04:2a01:4::7",
+			"socks5", "2001:db8:4::7",
 			"https://w:et_abc@egress.whisper.online", // no port
 			"egress.whisper.online:443",
 			"socks5h://w:et_abc@egress.whisper.online:443",
@@ -395,7 +395,7 @@ func TestExtractUpstream(t *testing.T) {
 
 // TestVerifyRange covers the /128 / Whisper-range assertions verifyEgress relies on.
 func TestVerifyRange(t *testing.T) {
-	if !inWhisperRange("2a04:2a01:4::7") {
+	if !inWhisperRange("2a04:2a01:4::7") { // agent block: inWhisperRange is the check under test
 		t.Fatal("an address inside 2a04:2a01::/32 must be in range")
 	}
 	if inWhisperRange("2001:db8::1") {
@@ -404,10 +404,10 @@ func TestVerifyRange(t *testing.T) {
 	if inWhisperRange("203.0.113.5") {
 		t.Fatal("a v4 address must NOT be in the Whisper v6 range")
 	}
-	if !sameIP("2a04:2a01:0004::7", "2a04:2a01:4::7") {
+	if !sameIP("2001:db8:0004::7", "2001:db8:4::7") {
 		t.Fatal("two textual forms of the same /128 must compare equal")
 	}
-	if sameIP("2a04:2a01:4::7", "2a04:2a01:4::8") {
+	if sameIP("2001:db8:4::7", "2001:db8:4::8") {
 		t.Fatal("distinct /128s must NOT compare equal")
 	}
 }

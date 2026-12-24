@@ -31,12 +31,23 @@ import (
 
 const testPeerKeyB64 = "YTItcGVlci1rZXktMzItYnl0ZXMtbG9uZy1wYWQhISE="
 
+// The few test addresses that stay in the agent block, because the code under test refuses any other
+// prefix there: ParsePeer, ParsePeerCandidates and ListedPeer for a peer's /128, the underlay refusal for
+// an endpoint, and a node's own address where its order against such a peer matters. Every other address
+// in these tests is RFC 3849 documentation space (2001:db8::/32).
+const (
+	agentPeerAddr  = "2a04:2a01:4::7" // agent block: ParsePeer and ListedPeer refuse any other prefix
+	agentPeerAddr2 = "2a04:2a01:4::8" // agent block: a second peer ListedPeer accepts
+	agentFarAddr   = "2a04:2a01:4::b" // agent block: vouchedListed goes through ListedPeer
+	agentSelfAddr  = "2a04:2a01:4::9" // agent block: ordered against agentPeerAddr, and refused as an endpoint
+)
+
 func TestParsePeer_AcceptsAWellFormedRow(t *testing.T) {
-	p, err := ParsePeer(testPeerKeyB64, "192.168.122.31:51820", "2a04:2a01:4::7", "db-01", "direct-local")
+	p, err := ParsePeer(testPeerKeyB64, "192.168.122.31:51820", agentPeerAddr, "db-01", "direct-local")
 	if err != nil {
 		t.Fatalf("a well-formed peer row was refused: %v", err)
 	}
-	if p.Address.String() != "2a04:2a01:4::7" {
+	if p.Address.String() != agentPeerAddr {
 		t.Fatalf("address: got %q", p.Address.String())
 	}
 	if len(p.PublicKeyHex) != 64 {
@@ -62,7 +73,7 @@ func TestParsePeer_RefusesEveryEndpointWeMustNotAimATunnelAt(t *testing.T) {
 	cases := map[string]string{
 		"loopback v4":     "127.0.0.1:51820",
 		"loopback v6":     "[::1]:51820",
-		"our own overlay": "[2a04:2a01:4::9]:51820",
+		"our own overlay": "[" + agentSelfAddr + "]:51820",
 		"tailnet v4":      "100.64.0.1:51820",
 		"tailnet v6":      "[fd7a:115c:a1e0:1::7]:51820",
 		"link-local":      "[fe80::1]:51820",
@@ -78,7 +89,7 @@ func TestParsePeer_RefusesEveryEndpointWeMustNotAimATunnelAt(t *testing.T) {
 		"empty":           "",
 	}
 	for why, endpoint := range cases {
-		if _, err := ParsePeer(testPeerKeyB64, endpoint, "2a04:2a01:4::7", "x", ""); err == nil {
+		if _, err := ParsePeer(testPeerKeyB64, endpoint, agentPeerAddr, "x", ""); err == nil {
 			t.Fatalf("accepted an endpoint we must never dial (%s): %q", why, endpoint)
 		}
 	}
@@ -86,7 +97,7 @@ func TestParsePeer_RefusesEveryEndpointWeMustNotAimATunnelAt(t *testing.T) {
 
 func TestParsePeer_RefusesAKeyThatIsNotAWireGuardKey(t *testing.T) {
 	for _, bad := range []string{"", "not-base64!!", "c2hvcnQ="} {
-		if _, err := ParsePeer(bad, "192.168.1.2:51820", "2a04:2a01:4::7", "x", ""); err == nil {
+		if _, err := ParsePeer(bad, "192.168.1.2:51820", agentPeerAddr, "x", ""); err == nil {
 			t.Fatalf("accepted a non-key: %q", bad)
 		}
 	}
@@ -97,7 +108,7 @@ func TestParsePeer_RefusesAKeyThatIsNotAWireGuardKey(t *testing.T) {
 // ==========================================================================================
 
 func TestUapiConfig_ArmsDirectPeersWithoutRoutingAnythingToThem(t *testing.T) {
-	peer, err := ParsePeer(testPeerKeyB64, "192.168.122.31:51820", "2a04:2a01:4::7", "db-01", "direct-local")
+	peer, err := ParsePeer(testPeerKeyB64, "192.168.122.31:51820", agentPeerAddr, "db-01", "direct-local")
 	if err != nil {
 		t.Fatalf("ParsePeer: %v", err)
 	}
@@ -105,7 +116,7 @@ func TestUapiConfig_ArmsDirectPeersWithoutRoutingAnythingToThem(t *testing.T) {
 		PrivateKeyHex:      strings.Repeat("11", 32),
 		ServerPublicKeyHex: strings.Repeat("22", 32),
 		Endpoint:           "[::1]:51826",
-		Address:            netip.MustParseAddr("2a04:2a01:4::9"),
+		Address:            netip.MustParseAddr(agentSelfAddr),
 		Peers:              []Peer{peer},
 	}
 
@@ -148,10 +159,10 @@ func TestUapiConfig_APeerRowCanNeverRewriteTheBoxPeer(t *testing.T) {
 		PrivateKeyHex:      strings.Repeat("11", 32),
 		ServerPublicKeyHex: boxKey,
 		Endpoint:           "[::1]:51826",
-		Address:            netip.MustParseAddr("2a04:2a01:4::9"),
+		Address:            netip.MustParseAddr("2001:db8:4::9"),
 		// A row that reuses the box's key would not add a path beside the default route, it
 		// would REPLACE it - and take every relayed destination with it.
-		Peers: []Peer{{PublicKeyHex: boxKey, Endpoint: "192.168.1.2:51820", Address: netip.MustParseAddr("2a04:2a01:4::7")}},
+		Peers: []Peer{{PublicKeyHex: boxKey, Endpoint: "192.168.1.2:51820", Address: netip.MustParseAddr("2001:db8:4::7")}},
 	}
 
 	doc := uapiConfig(cfg)
@@ -232,7 +243,7 @@ func startPeerSide(t *testing.T, clientPubHex string, clientTunnelIP netip.Addr)
 	if err != nil {
 		t.Fatalf("peer pub hex: %v", err)
 	}
-	tunDev, _, err := netstack.CreateNetTUN([]netip.Addr{mustAddr(t, "2a04:2a01:4::7")}, nil, defaultMTU)
+	tunDev, _, err := netstack.CreateNetTUN([]netip.Addr{mustAddr(t, "2001:db8:4::7")}, nil, defaultMTU)
 	if err != nil {
 		t.Fatalf("peer netstack: %v", err)
 	}
@@ -259,8 +270,8 @@ func TestDirectPeer_PromotesOnARealHandshakeAndFallsBackToTheRelayWhenItDies(t *
 	}
 	kp, _ := GenerateKeypair()
 	clientPubHex, _ := keyBase64ToHex(kp.PublicKeyBase64)
-	clientIP := mustAddr(t, "2a04:2a01:4::9")
-	peerIP := mustAddr(t, "2a04:2a01:4::7")
+	clientIP := mustAddr(t, "2001:db8:4::9")
+	peerIP := mustAddr(t, "2001:db8:4::7")
 
 	box := startServerSide(t, clientPubHex, clientIP, 7010)
 	other := startPeerSide(t, clientPubHex, clientIP)
@@ -360,8 +371,8 @@ func TestDirectPeer_AHealthyPathOutlivesDirectDeadAfter(t *testing.T) {
 	}
 	kp, _ := GenerateKeypair()
 	clientPubHex, _ := keyBase64ToHex(kp.PublicKeyBase64)
-	clientIP := mustAddr(t, "2a04:2a01:4::9")
-	peerIP := mustAddr(t, "2a04:2a01:4::7")
+	clientIP := mustAddr(t, "2001:db8:4::9")
+	peerIP := mustAddr(t, "2001:db8:4::7")
 	box := startServerSide(t, clientPubHex, clientIP, 7012)
 	other := startPeerSide(t, clientPubHex, clientIP)
 	cfg, err := FromWgQuick(box.pubB64, netip.AddrPortFrom(mustAddr(t, "::1"), uint16(box.udpPort)).String(),
@@ -438,7 +449,7 @@ func TestSetDirectPeers_RemovingARowRemovesThePeerFromTheDevice(t *testing.T) {
 	}
 	kp, _ := GenerateKeypair()
 	clientPubHex, _ := keyBase64ToHex(kp.PublicKeyBase64)
-	clientIP := mustAddr(t, "2a04:2a01:4::9")
+	clientIP := mustAddr(t, "2001:db8:4::9")
 	box := startServerSide(t, clientPubHex, clientIP, 7011)
 	other := startPeerSide(t, clientPubHex, clientIP)
 
@@ -451,7 +462,7 @@ func TestSetDirectPeers_RemovingARowRemovesThePeerFromTheDevice(t *testing.T) {
 	t.Cleanup(tun.Stop)
 
 	peer := Peer{
-		Address:      mustAddr(t, "2a04:2a01:4::7"),
+		Address:      mustAddr(t, "2001:db8:4::7"),
 		PublicKeyHex: other.pubHex,
 		Endpoint:     netip.AddrPortFrom(mustAddr(t, "::1"), uint16(other.udpPort)).String(),
 	}
@@ -571,8 +582,8 @@ func waitFor(within time.Duration, cond func() bool) bool {
 // the second line).
 func TestUapiConfig_BringUpSkipsARowNamingThisNode(t *testing.T) {
 	priv := strings.Repeat("11", 32)
-	self := netip.MustParseAddr("2a04:2a01:4::9")
-	ownKey := Peer{Address: netip.MustParseAddr("2a04:2a01:4::7"), PublicKeyHex: publicKeyHexOf(priv), Endpoint: "192.168.122.31:51820"}
+	self := netip.MustParseAddr("2001:db8:4::9")
+	ownKey := Peer{Address: netip.MustParseAddr("2001:db8:4::7"), PublicKeyHex: publicKeyHexOf(priv), Endpoint: "192.168.122.31:51820"}
 	ownAddr := Peer{Address: self, PublicKeyHex: strings.Repeat("3d", 32), Endpoint: "192.168.122.32:51820"}
 	doc := uapiConfig(Config{PrivateKeyHex: priv, ServerPublicKeyHex: strings.Repeat("22", 32), Endpoint: "[::1]:51826",
 		Address: self, Peers: []Peer{ownKey, ownAddr}})

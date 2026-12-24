@@ -152,7 +152,7 @@ func TestHoldListenPort_AReleasedHoldIsFreeAgain(t *testing.T) {
 func TestDeclaredNumberVersusHeldSocket(t *testing.T) {
 	newDev := func(t *testing.T, bind conn.Bind) *device.Device {
 		t.Helper()
-		tunDev, _, err := netstack.CreateNetTUN([]netip.Addr{mustAddr(t, "2a04:2a01:4::17")}, nil, defaultMTU)
+		tunDev, _, err := netstack.CreateNetTUN([]netip.Addr{mustAddr(t, "2001:db8:4::17")}, nil, defaultMTU)
 		if err != nil {
 			t.Fatalf("netstack: %v", err)
 		}
@@ -243,7 +243,7 @@ func TestStart_ComesUpOnTheDeclaredPortAndThePeerSeesIt(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	clientIP := mustAddr(t, "2a04:2a01:4::27")
+	clientIP := mustAddr(t, "2001:db8:4::27")
 	srv := startServerSide(t, clientPubHex, clientIP, 7027)
 	cfg, err := FromWgQuick(srv.pubB64, net.JoinHostPort("::1", strconv.Itoa(srv.udpPort)),
 		clientIP.String(), srv.serverIP.String(), "", "", kp.PrivateKeyHex)
@@ -332,7 +332,7 @@ func TestStart_LetsTheHeldPortGoWhenTheBringUpFails(t *testing.T) {
 	// pinned to, because another listener has it (held open for the whole call).
 	kp, _ := GenerateKeypair()
 	clientPubHex, _ := keyBase64ToHex(kp.PublicKeyBase64)
-	clientIP := mustAddr(t, "2a04:2a01:4::28")
+	clientIP := mustAddr(t, "2001:db8:4::28")
 	srv := startServerSide(t, clientPubHex, clientIP, 7028)
 	cfg, err := FromWgQuick(srv.pubB64, net.JoinHostPort("::1", strconv.Itoa(srv.udpPort)),
 		clientIP.String(), srv.serverIP.String(), "", "", kp.PrivateKeyHex)

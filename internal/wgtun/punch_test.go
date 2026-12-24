@@ -67,7 +67,7 @@ func TestParseCandidates_DropsEveryEndpointWeMustNeverAimAt(t *testing.T) {
 	bad := []Candidate{
 		{Endpoint: "127.0.0.1:51820"},
 		{Endpoint: "[::1]:51820"},
-		{Endpoint: "[2a04:2a01:4::9]:51820"},
+		{Endpoint: "[" + agentSelfAddr + "]:51820"},
 		{Endpoint: "100.64.0.1:51820"},
 		{Endpoint: "[fd7a:115c:a1e0:1::7]:51820"},
 		{Endpoint: "[fe80::1]:51820"},
@@ -109,7 +109,7 @@ func TestParseCandidates_CapsTheList(t *testing.T) {
 func TestParsePeerCandidates_KeepsThePreciseErrorForASingleBadEndpoint(t *testing.T) {
 	// The one-endpoint message is what a person debugging one bad control-plane row reads, so
 	// the multi-candidate form must not have flattened it into a generic refusal.
-	_, err := ParsePeer(testPeerKeyB64, "127.0.0.1:51820", "2a04:2a01:4::7", "x", "")
+	_, err := ParsePeer(testPeerKeyB64, "127.0.0.1:51820", agentPeerAddr, "x", "")
 	if err == nil || !strings.Contains(err.Error(), "loopback") {
 		t.Fatalf("a loopback endpoint lost its specific error: %v", err)
 	}
@@ -119,7 +119,7 @@ func TestParsePeerCandidates_TheFirstCandidateBecomesTheEndpoint(t *testing.T) {
 	p, err := ParsePeerCandidates(testPeerKeyB64, []Candidate{
 		{Endpoint: "203.0.113.7:41234", Source: SourceObserved},
 		{Endpoint: "192.168.1.5:51820", Source: SourceLocal},
-	}, "2a04:2a01:4::7", "db-01", "direct-punch")
+	}, agentPeerAddr, "db-01", "direct-punch")
 	if err != nil {
 		t.Fatalf("ParsePeerCandidates: %v", err)
 	}

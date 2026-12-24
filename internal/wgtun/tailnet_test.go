@@ -132,7 +132,7 @@ func TestParseCandidates_DropsATailnetAddressFromEverySource(t *testing.T) {
 			t.Fatalf("source %q: kept %+v, want only the ordinary ULA", src, got)
 		}
 	}
-	if _, err := ParsePeer(testPeerKeyB64, "[fd7a:115c:a1e0:1::7]:41641", "2a04:2a01:4::7", "x", ""); err == nil {
+	if _, err := ParsePeer(testPeerKeyB64, "[fd7a:115c:a1e0:1::7]:41641", agentPeerAddr, "x", ""); err == nil {
 		t.Fatal("a peer whose only endpoint is on a tailnet was installed")
 	}
 }
