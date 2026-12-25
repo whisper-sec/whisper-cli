@@ -192,7 +192,7 @@ func resolveWhaleNode(ctx context.Context, c *client.Client, raw string) (whaleN
 		// accepted", which would be a different and wrong diagnosis.
 		return whaleNode{}, &client.ProblemError{Status: 401, Title: "no key", Detail: fmt.Sprintf(
 			"%q is a single name, and a single name only means something inside a fleet - "+
-				"run `whisper login` to look it up in yours, or name the node by its /128 or its full DNS name", t.Text)}
+				"%s to look it up in yours, or name the node by its /128 or its full DNS name", t.Text, client.NoKeyAdvice("run `whisper login`"))}
 	}
 
 	addrs, derr := lookupWhaleAAAA(ctx, t.Text)

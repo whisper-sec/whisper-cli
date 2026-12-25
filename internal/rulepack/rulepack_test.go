@@ -39,7 +39,12 @@ func sampleFiles() map[string][]byte {
 
 func signed(t *testing.T, v uint64, priv ed25519.PrivateKey, files map[string][]byte) []byte {
 	t.Helper()
-	raw, err := Sign(v, t0, files, priv)
+	return signedAt(t, 1, v, priv, files)
+}
+
+func signedAt(t *testing.T, epoch, v uint64, priv ed25519.PrivateKey, files map[string][]byte) []byte {
+	t.Helper()
+	raw, err := Sign(Release{Account: "acct-a", Epoch: epoch, Version: v, Published: t0}, files, priv)
 	if err != nil {
 		t.Fatalf("Sign: %v", err)
 	}
@@ -149,13 +154,13 @@ func TestSignAndVerifyConfinePaths(t *testing.T) {
 		"sigma/.hidden.yml", "sigma/x.sh", "watch/x.yml", "other/x.json", "", "sigma/", "sigma/c:x.yml",
 		"sigma//x.yml", "./sigma/x.yml",
 	} {
-		if _, err := Sign(1, t0, map[string][]byte{p: []byte("x")}, priv); !errors.Is(err, ErrMalformed) {
+		if _, err := Sign(Release{Account: "acct-a", Epoch: 1, Version: 1, Published: t0}, map[string][]byte{p: []byte("x")}, priv); !errors.Is(err, ErrMalformed) {
 			t.Errorf("path %q: want ErrMalformed, got %v", p, err)
 		}
 	}
 	// Liberal: a backslash reads as a slash, and the suffix is case-blind.
 	for _, p := range []string{`sigma\x.yml`, "sigma/X.YAML", "watch/Laptop.JSON"} {
-		if _, err := Sign(1, t0, map[string][]byte{p: []byte("x")}, priv); err != nil {
+		if _, err := Sign(Release{Account: "acct-a", Epoch: 1, Version: 1, Published: t0}, map[string][]byte{p: []byte("x")}, priv); err != nil {
 			t.Errorf("path %q: want accepted, got %v", p, err)
 		}
 	}
@@ -167,7 +172,7 @@ func TestVerifyRefusesSignedHostilePath(t *testing.T) {
 	pub, priv := key(t, 1)
 	body := []byte("x")
 	sum := sha256.Sum256(body)
-	m := Manifest{Schema: 1, Version: 1, Published: t0, Files: []FileEntry{{Path: "../x.yml", Size: 1, SHA256: hex.EncodeToString(sum[:])}}}
+	m := Manifest{Schema: SchemaVersion, Audience: "acct-a", Epoch: 1, Version: 1, Published: t0, Files: []FileEntry{{Path: "../x.yml", Size: 1, SHA256: hex.EncodeToString(sum[:])}}}
 	mb, _ := json.Marshal(m)
 	raw, _ := json.Marshal(Envelope{
 		Manifest: base64.StdEncoding.EncodeToString(mb), KeyID: KeyID(pub),
@@ -179,22 +184,43 @@ func TestVerifyRefusesSignedHostilePath(t *testing.T) {
 	}
 }
 
-func TestVerifyRefusesUnknownSchemaAndZeroVersion(t *testing.T) {
+func TestVerifyRefusesUnknownSchemaAndMissingNumbers(t *testing.T) {
 	pub, priv := key(t, 1)
-	for name, m := range map[string]Manifest{
-		"schema2":  {Schema: 2, Version: 1, Files: []FileEntry{{Path: "sigma/a.yml"}}},
-		"version0": {Schema: 1, Version: 0, Files: []FileEntry{{Path: "sigma/a.yml"}}},
+	const empty = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+	files := `"rules":1,"overrides":[],"disables":[],"files":[{"path":"sigma/a.yml","size":0,"sha256":"` + empty + `"}]`
+	for name, c := range map[string]struct {
+		manifest string
+		want     error
+	}{
+		"good":           {`{"schema":3,"audience":"acct-a","epoch":1,"version":1,"published":"2026-12-17T09:00:00Z",` + files + `}`, nil},
+		"schema 1":       {`{"schema":1,"version":1,"published":"2026-12-17T09:00:00Z",` + files + `}`, ErrSchemaVersion},
+		"schema 2":       {`{"schema":2,"audience":"acct-a","epoch":1,"version":1,` + files + `}`, ErrSchemaVersion},
+		"schema 4":       {`{"schema":4,"epoch":1,"version":1,"new_field":true,` + files + `}`, ErrSchemaVersion},
+		"no schema":      {`{"epoch":1,"version":1,` + files + `}`, ErrSchemaVersion},
+		"version 0":      {`{"schema":3,"audience":"acct-a","epoch":1,"version":0,` + files + `}`, ErrMalformed},
+		"no epoch":       {`{"schema":3,"audience":"acct-a","version":1,` + files + `}`, ErrMalformed},
+		"negative":       {`{"schema":3,"audience":"acct-a","epoch":-1,"version":1,` + files + `}`, ErrMalformed},
+		"no audience":    {`{"schema":3,"epoch":1,"version":1,` + files + `}`, ErrMalformed},
+		"empty audience": {`{"schema":3,"audience":"","epoch":1,"version":1,` + files + `}`, ErrMalformed},
+		"an unclean one": {`{"schema":3,"audience":"Acct-A","epoch":1,"version":1,` + files + `}`, ErrMalformed},
+		"a path as one":  {`{"schema":3,"audience":"../a","epoch":1,"version":1,` + files + `}`, ErrMalformed},
+		"unknown":        {`{"schema":3,"audience":"acct-a","epoch":1,"version":1,"extra":1,` + files + `}`, ErrMalformed},
 	} {
-		mb, _ := json.Marshal(m)
-		raw, _ := json.Marshal(Envelope{
-			Manifest: base64.StdEncoding.EncodeToString(mb), KeyID: KeyID(pub),
-			Sig:   base64.StdEncoding.EncodeToString(ed25519.Sign(priv, signedMessage(mb))),
-			Files: map[string]string{"sigma/a.yml": ""},
-		})
-		if _, err := Verify(raw, NewTrustedKeys(pub)); err == nil {
-			t.Errorf("%s: want refusal", name)
+		if _, err := Verify(signManifest(pub, priv, c.manifest, map[string]string{"sigma/a.yml": ""}), NewTrustedKeys(pub)); !errors.Is(err, c.want) {
+			t.Errorf("%s: %v, want %v", name, err, c.want)
 		}
 	}
+}
+
+// signManifest signs a manifest exactly as written, so a test can sign what Sign
+// would refuse to.
+func signManifest(pub ed25519.PublicKey, priv ed25519.PrivateKey, manifest string, files map[string]string) []byte {
+	raw, _ := json.Marshal(Envelope{
+		Manifest: base64.StdEncoding.EncodeToString([]byte(manifest)), KeyID: KeyID(pub),
+		Sig:   base64.StdEncoding.EncodeToString(ed25519.Sign(priv, signedMessage([]byte(manifest)))),
+		Files: files,
+	})
+	return raw
 }
 
 // The envelope survives a JSON round-trip through a generic map (what any
@@ -228,7 +254,7 @@ func TestInstallFreshThenCurrent(t *testing.T) {
 		t.Fatalf("fresh host: want ErrNoActivePack, got %v", err)
 	}
 	p, _ := Verify(signed(t, 4, priv, sampleFiles()), NewTrustedKeys(pub))
-	st, changed, err := Install(root, p, t0)
+	st, changed, err := Install(root, p, "acct-a", t0)
 	if err != nil || !changed || st.Version != 4 {
 		t.Fatalf("Install: st=%+v changed=%v err=%v", st, changed, err)
 	}
@@ -250,10 +276,10 @@ func TestInstallIdempotentSameVersion(t *testing.T) {
 	pub, priv := key(t, 1)
 	root := t.TempDir()
 	p, _ := Verify(signed(t, 4, priv, sampleFiles()), NewTrustedKeys(pub))
-	if _, _, err := Install(root, p, t0); err != nil {
+	if _, _, err := Install(root, p, "acct-a", t0); err != nil {
 		t.Fatal(err)
 	}
-	st, changed, err := Install(root, p, t0.Add(time.Hour))
+	st, changed, err := Install(root, p, "acct-a", t0.Add(time.Hour))
 	if err != nil || changed || st.Version != 4 || !st.Installed.Equal(t0) {
 		t.Fatalf("re-install: st=%+v changed=%v err=%v", st, changed, err)
 	}
@@ -264,17 +290,17 @@ func TestInstallRefusesDowngradeAndEquivocation(t *testing.T) {
 	trust := NewTrustedKeys(pub)
 	root := t.TempDir()
 	p5, _ := Verify(signed(t, 5, priv, sampleFiles()), trust)
-	if _, _, err := Install(root, p5, t0); err != nil {
+	if _, _, err := Install(root, p5, "acct-a", t0); err != nil {
 		t.Fatal(err)
 	}
 	p4, _ := Verify(signed(t, 4, priv, sampleFiles()), trust)
-	if _, _, err := Install(root, p4, t0); !errors.Is(err, ErrDowngrade) {
+	if _, _, err := Install(root, p4, "acct-a", t0); !errors.Is(err, ErrDowngrade) {
 		t.Fatalf("want ErrDowngrade, got %v", err)
 	}
 	other := sampleFiles()
 	other["sigma/new.yml"] = []byte("title: new\n")
 	p5b, _ := Verify(signed(t, 5, priv, other), trust)
-	if _, _, err := Install(root, p5b, t0); !errors.Is(err, ErrEquivocation) {
+	if _, _, err := Install(root, p5b, "acct-a", t0); !errors.Is(err, ErrEquivocation) {
 		t.Fatalf("want ErrEquivocation, got %v", err)
 	}
 	if st, _ := Current(root); st.ManifestSHA256 != p5.ManifestSHA256 {
@@ -290,14 +316,13 @@ func TestInstallUpgradeKeepsPreviousAndGCsOlder(t *testing.T) {
 		files := sampleFiles()
 		files["sigma/v.yml"] = []byte("title: v" + string(rune('0'+v)) + "\n")
 		p, _ := Verify(signed(t, v, priv, files), trust)
-		if _, _, err := Install(root, p, t0); err != nil {
+		if _, _, err := Install(root, p, "acct-a", t0); err != nil {
 			t.Fatalf("v%d: %v", v, err)
 		}
 	}
-	for v, want := range map[string]bool{"v1": false, "v2": true, "v3": true} {
-		_, err := os.Stat(filepath.Join(root, v))
-		if (err == nil) != want {
-			t.Errorf("%s present=%v want %v", v, err == nil, want)
+	for v, want := range map[string]int{"e1-v1-*": 0, "e1-v2-*": 1, "e1-v3-*": 1} {
+		if got, _ := filepath.Glob(filepath.Join(root, v)); len(got) != want {
+			t.Errorf("%s: %v, want %d", v, got, want)
 		}
 	}
 	st, _ := Current(root)
@@ -314,18 +339,25 @@ func TestInstallRecoversFromCrashBeforeFlip(t *testing.T) {
 	trust := NewTrustedKeys(pub)
 	root := t.TempDir()
 	p1, _ := Verify(signed(t, 1, priv, sampleFiles()), trust)
-	if _, _, err := Install(root, p1, t0); err != nil {
+	if _, _, err := Install(root, p1, "acct-a", t0); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.MkdirAll(filepath.Join(root, "v2", "sigma"), 0o755); err != nil {
+	p2, _ := Verify(signed(t, 2, priv, sampleFiles()), trust)
+	half := filepath.Join(root, packDir(1, 2, p2.ManifestSHA256), "sigma")
+	if err := os.MkdirAll(half, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	_ = os.WriteFile(filepath.Join(root, "v2", "sigma", "junk.yml"), []byte("half"), 0o644)
+	_ = os.WriteFile(filepath.Join(half, "junk.yml"), []byte("half"), 0o644)
+	// The floor is written before the flip, so a crash can leave it ahead.
+	ahead := floor{Format: floorFormat, Account: "acct-a", Epoch: 1, Version: 2, ManifestSHA256: p2.ManifestSHA256}
+	ahead.Sum = ahead.sum()
+	if err := writeJSON(floorFile(root, "acct-a"), ahead); err != nil {
+		t.Fatal(err)
+	}
 	if st, _ := Current(root); st.Version != 1 {
 		t.Fatalf("crash left v%d active", st.Version)
 	}
-	p2, _ := Verify(signed(t, 2, priv, sampleFiles()), trust)
-	st, changed, err := Install(root, p2, t0)
+	st, changed, err := Install(root, p2, "acct-a", t0)
 	if err != nil || !changed || st.Version != 2 {
 		t.Fatalf("retry: %+v %v %v", st, changed, err)
 	}
@@ -343,7 +375,7 @@ func TestCurrentRefusesCorruptPointer(t *testing.T) {
 }
 
 func TestInstallNilPack(t *testing.T) {
-	if _, _, err := Install(t.TempDir(), nil, t0); !errors.Is(err, ErrMalformed) {
+	if _, _, err := Install(t.TempDir(), nil, "acct-a", t0); !errors.Is(err, ErrMalformed) {
 		t.Fatalf("want ErrMalformed, got %v", err)
 	}
 }
@@ -362,7 +394,7 @@ func FuzzVerify(f *testing.F) {
 	s := make([]byte, ed25519.SeedSize)
 	priv := ed25519.NewKeyFromSeed(s)
 	pub := priv.Public().(ed25519.PublicKey)
-	good, _ := Sign(1, t0, sampleFiles(), priv)
+	good, _ := Sign(Release{Account: "acct-a", Epoch: 1, Version: 1, Published: t0}, sampleFiles(), priv)
 	f.Add(good)
 	f.Add([]byte("{}"))
 	trust := NewTrustedKeys(pub)

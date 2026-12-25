@@ -136,6 +136,26 @@ type PathStateRecord struct {
 	// Published because "healthy right now" and "has failed 183 times in two hours" are both
 	// true of a flapping tunnel, and only the second one explains what the user is seeing.
 	Reconnects int `json:"reconnects,omitempty"`
+
+	// Names is the node's members-only fleet-name state: the domains
+	// that answer here, how many hosts this node may resolve, and, per domain, whether this host
+	// routes it to the local listener and why not. Absent from a holder that has none.
+	Names *PathNamesRecord `json:"names,omitempty"`
+}
+
+// PathNamesRecord is the fleet-name block of a published path record.
+type PathNamesRecord struct {
+	Domains []string           `json:"domains"`
+	Hosts   int                `json:"hosts"`
+	Listen  string             `json:"listen,omitempty"`
+	Routes  []PathNameRouteRec `json:"routes,omitempty"`
+}
+
+// PathNameRouteRec is one fleet domain's OS route on this host.
+type PathNameRouteRec struct {
+	Domain string `json:"domain"`
+	State  string `json:"state"`
+	Note   string `json:"note,omitempty"`
 }
 
 // TunnelHealth reports the holder's own reading, and whether it published one at all. Callers
@@ -254,14 +274,15 @@ func (t *Tunnel) pathStateDir() string {
 // publishPaths writes this node's path table, if it has changed or the heartbeat is due, and reports
 // whether the record on disk now says what the tunnel does (true also when nothing needed writing).
 //
-// Called from the health monitor after each reconcile, which is deliberate: the monitor is the
-// one place that has just read the device, so the record can only ever describe an observation
-// rather than an intention. The refresh loop publishes too, before it takes a route away
-// (publishBeforeUnroute), so the whole publish runs under pubMu: two snapshots renamed into place
-// out of order would leave the older one on disk. It is best-effort throughout - a filesystem that
-// will not take the write costs a diagnostic, never a path - and a write that fails is tried again on
-// the next call rather than remembered as written. Nothing is published once the tunnel has begun to
-// stop (retirePaths).
+// Run by the publisher goroutine, which the health monitor wakes after each reconcile (publishSoon)
+// and hands its route-removing writes to (unrouteAfterPublish): the monitor is the one place that has
+// just read the device, so the record can only ever describe an observation rather than an intention,
+// and the publisher writes it off the monitor's goroutine. The refresh loop publishes
+// too, before it takes a route away (publishBeforeUnroute), so the whole publish runs under pubMu:
+// two snapshots renamed into place out of order would leave the older one on disk. It is best-effort
+// throughout - a filesystem that will not take the write costs a diagnostic, never a path - and a write
+// that fails is tried again on the next call rather than remembered as written. Nothing is published
+// once the tunnel has begun to stop (retirePaths).
 func (t *Tunnel) publishPaths() bool {
 	dir := t.pathStateDir()
 	if dir == "" {
@@ -284,6 +305,9 @@ func (t *Tunnel) publishPaths() bool {
 		TunnelHealthy: &healthy,
 		Reconnects:    t.Reconnects(),
 		Peers:         make([]PathPeerRecord, 0, len(peers)),
+	}
+	if t.namesState != nil {
+		rec.Names = t.namesState()
 	}
 	for _, p := range peers {
 		rec.Peers = append(rec.Peers, PathPeerRecord{
@@ -339,6 +363,75 @@ func (t *Tunnel) publishPaths() bool {
 	return true
 }
 
+// unrouteQueue bounds the route-removing jobs waiting for the publisher. One pass hands over at most
+// one job, and a key with a withdrawal on its way gets no second one, so the queue fills only when the disk
+// has held the publisher across this many passes that each took a route away. Past that the pass makes its
+// writes inline, the order kept, as they always were (unrouteAfterPublish).
+const unrouteQueue = 32
+
+// unrouteJob is one monitor pass's device writes that take a /128 away, and the peer keys they are for.
+type unrouteJob struct {
+	keys   []string
+	writes []func()
+}
+
+// unrouteAfterPublish makes writes that take a routed /128 off the device in the order publishBeforeUnroute
+// keeps (the record first, the device after), without holding the monitor on the record's fsync.
+//
+// The publisher goroutine runs the job: it publishes the record, which then no longer claims the route, and
+// makes the writes after it. The monitor goes on reconciling every other peer while the disk is slow: before
+// this, a demotion waited on the monitor goroutine for its own fsync and for any write the publisher already
+// had under way, and observed nothing for that long. Each write re-checks, under the peer-write lock, that its
+// entry is still the one decided for and still unpromoted, so a promotion a later pass makes first wins and
+// the late write does nothing.
+//
+// A tunnel with no publisher, or a queue the disk has filled, makes the writes inline: the record first, the
+// device after, on this goroutine, as before.
+func (t *Tunnel) unrouteAfterPublish(keys []string, writes []func()) {
+	if len(writes) == 0 {
+		return
+	}
+	j := unrouteJob{keys: keys, writes: writes}
+	if t.unrouteJobs != nil {
+		t.mu.Lock()
+		if t.unroutePending == nil {
+			t.unroutePending = make(map[string]int)
+		}
+		for _, k := range keys {
+			t.unroutePending[k]++
+		}
+		t.mu.Unlock()
+		select {
+		case t.unrouteJobs <- j:
+			return
+		default: // the disk has held the publisher across a full queue: write inline, in order
+			// (the keys stay counted until runUnroute below makes the writes and lowers them again)
+		}
+	}
+	t.runUnroute(j)
+}
+
+// runUnroute publishes the record and then makes the job's device writes: the ordering every write that
+// takes a routed /128 away keeps (publishBeforeUnroute). It clears the job's pending keys after the writes.
+func (t *Tunnel) runUnroute(j unrouteJob) {
+	t.publishBeforeUnroute()
+	for _, w := range j.writes {
+		w()
+	}
+	if t.unrouteJobs == nil {
+		return
+	}
+	t.mu.Lock()
+	for _, k := range j.keys {
+		if t.unroutePending[k] <= 1 {
+			delete(t.unroutePending, k)
+		} else {
+			t.unroutePending[k]--
+		}
+	}
+	t.mu.Unlock()
+}
+
 // publishSoon asks for publishPaths without waiting for it. The monitor calls it at the end of every pass:
 // the write ends in an fsync, which on a busy disk takes seconds, and a pass that waited on it observed
 // nothing for that long. A handshake the device had completed went unread, so no promotion; no punch went out,
@@ -348,8 +441,10 @@ func (t *Tunnel) publishPaths() bool {
 // Requests coalesce: the channel holds one, and the publisher snapshots the state when it writes, under
 // pubMu, so a burst of passes costs one write of the newest state, never a write of an older one. Ordering
 // is unchanged where it matters: a write that takes a route away still publishes first and waits for it
-// (publishBeforeUnroute), and that publish takes pubMu, so it lands after any write already under way. A
-// tunnel built without Start has no publisher and publishes inline, as before.
+// (publishBeforeUnroute), and that publish takes pubMu, so it lands after any write already under way. The
+// monitor's own route-removing writes are made by the publisher goroutine after its publish
+// (unrouteAfterPublish), so that wait is the publisher's, not the monitor's. A tunnel built without
+// Start has no publisher and publishes inline, as before.
 func (t *Tunnel) publishSoon() {
 	if t.pubKick == nil {
 		t.publishPaths()
@@ -361,9 +456,10 @@ func (t *Tunnel) publishSoon() {
 	}
 }
 
-// publisher writes the record each time publishSoon asks, until the tunnel stops. Stop retires the record
-// under pubMu (retirePaths), so a write in flight at the stop either lands first and is removed, or finds
-// pathsRetired and writes nothing.
+// publisher writes the record each time publishSoon asks, and runs the monitor's route-removing writes after
+// publishing the record that stops claiming them (unrouteAfterPublish), until the tunnel stops. Stop retires
+// the record under pubMu (retirePaths), so a write in flight at the stop either lands first and is removed, or
+// finds pathsRetired and writes nothing. A job still queued at the stop is dropped with the device it was for.
 func (t *Tunnel) publisher() {
 	for {
 		select {
@@ -371,6 +467,8 @@ func (t *Tunnel) publisher() {
 			return
 		case <-t.pubKick:
 			t.publishPaths()
+		case j := <-t.unrouteJobs:
+			t.runUnroute(j)
 		}
 	}
 }
@@ -488,6 +586,12 @@ func pathFingerprint(rec PathStateRecord) string {
 	for _, p := range rec.Peers {
 		fmt.Fprintf(&b, "%s|%s|%s|%t|%d|%s|%s\n", // the instance is fixed for a tunnel, so not in here
 			p.Address, p.Path, p.Endpoint, p.Promoted, p.RouteEpoch, p.Punch.Phase, p.Punch.Winner)
+	}
+	if n := rec.Names; n != nil { // a rename, a new host or a route change is news for whale status
+		fmt.Fprintf(&b, "names|%s|%d|%s\n", strings.Join(n.Domains, ","), n.Hosts, n.Listen)
+		for _, r := range n.Routes {
+			fmt.Fprintf(&b, "route|%s|%s\n", r.Domain, r.State)
+		}
 	}
 	return b.String()
 }

@@ -77,7 +77,7 @@ func newWhoamiCmd() *cobra.Command {
 				}
 				return nil
 			}
-			keyCell := "not set - run: whisper login"
+			keyCell := "not set - " + client.NoKeyHint()
 			if view.KeyPresent {
 				keyCell = "set (" + view.KeySource + ")"
 			}

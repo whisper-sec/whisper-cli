@@ -11,6 +11,7 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/whisper-sec/whisper-cli/internal/client"
+	"github.com/whisper-sec/whisper-cli/internal/instcfg"
 )
 
 // endpointHost is the canonical consumer host that serves the Apple .mobileconfig generator
@@ -90,7 +91,11 @@ func newDeviceAddCmd() *cobra.Command {
 
 // mobileconfigURL is the Apple one-tap profile URL for a minted device token.
 func mobileconfigURL(token string) string {
-	return "https://" + endpointHost + "/apple/" + token + ".mobileconfig"
+	host := endpointHost
+	if inst := instcfg.Current(); !inst.IsPublic() {
+		host = "resolver." + inst.BaseDomain
+	}
+	return "https://" + host + "/apple/" + token + ".mobileconfig"
 }
 
 // renderDeviceAdded prints the human summary for `whisper device add`. Under --quiet it

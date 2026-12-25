@@ -178,6 +178,11 @@ func dialThroughProxy(t *testing.T, proxyEndpoint, target, probe string) error {
 	return nil
 }
 
+// anyCertTLS accepts the fake egress's self-signed certificate. Test code only.
+func anyCertTLS() *tls.Config {
+	return &tls.Config{InsecureSkipVerify: true, MinVersion: tls.VersionTLS12}
+}
+
 // selfSignedCLI mints a throwaway self-signed cert for 127.0.0.1 (the fake egress).
 func selfSignedCLI(t *testing.T) tls.Certificate {
 	t.Helper()
@@ -215,7 +220,7 @@ func stubLiveProxyTail(t *testing.T, egressAddr, verifiedAddr string) (sessions 
 	connectAndVerify = func(ctx context.Context, _ *client.Client, _ *client.Result, name string, _ *connectKeys) (*egressSession, error) {
 		// Use the SAME control ctx the caller passes (this is what production does) so the
 		// test faithfully exercises the proxy's lifetime vs that ctx.
-		p, err := egress.StartLocalProxy(ctx, egressAddr, "et_lifetime_secret", egress.Options{Insecure: true, DialTimeout: 5 * time.Second})
+		p, err := egress.StartLocalProxy(ctx, egressAddr, "et_lifetime_secret", egress.Options{TLSConfig: anyCertTLS(), DialTimeout: 5 * time.Second})
 		if err != nil {
 			return nil, err
 		}
@@ -352,7 +357,7 @@ func TestRun_ProxyLiveAfterControlCtxCancel(t *testing.T) {
 
 	// Mirror runWithEgress exactly: build the control ctx, bring the proxy up on it, cancel.
 	cx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-	p, err := egress.StartLocalProxy(cx, fe.addr(), "et_x", egress.Options{Insecure: true, DialTimeout: 5 * time.Second})
+	p, err := egress.StartLocalProxy(cx, fe.addr(), "et_x", egress.Options{TLSConfig: anyCertTLS(), DialTimeout: 5 * time.Second})
 	if err != nil {
 		t.Fatalf("StartLocalProxy: %v", err)
 	}

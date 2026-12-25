@@ -47,7 +47,7 @@ func TestFleetZone_TakesTheZoneDNSNamesForAHostedFleet(t *testing.T) {
 		"t9ab.agents.whisper.online":    "agents.whisper.online",
 	})
 	peers := []whalePeer{
-		{Name: "a", FQDN: "a141a459a.tED67D6.agents.whisper.online."},
+		{Name: "a", FQDN: "a1a1a1a1a.tED67D6.agents.whisper.online."},
 		{Name: "b", FQDN: "b2b2b2b2b.tED67D6.agents.whisper.online"},
 		{Name: "c", FQDN: "c3c3c3c3c.t9ab.agents.whisper.online"},
 	}

@@ -45,7 +45,7 @@ func sharedHost(t *testing.T) (keyPath string) {
 
 const sharedAddr = "2a04:2a01:9::1"
 
-func TestSharedKey3443_TheAgentKeyReplacesTheAccountKeyForBothServices(t *testing.T) {
+func TestSharedKey_TheAgentKeyReplacesTheAccountKeyForBothServices(t *testing.T) {
 	kp := sharedHost(t)
 	withConnectionRunning(t, true, "")
 	asked := withAgentKeyAnswer(t, nil)
@@ -67,7 +67,7 @@ func TestSharedKey3443_TheAgentKeyReplacesTheAccountKeyForBothServices(t *testin
 	}
 }
 
-func TestSharedKey3443_AnyDoubtKeepsTheKeyThatConnects(t *testing.T) {
+func TestSharedKey_AnyDoubtKeepsTheKeyThatConnects(t *testing.T) {
 	for name, c := range map[string]struct {
 		runs   bool
 		why    string
@@ -97,7 +97,7 @@ func TestSharedKey3443_AnyDoubtKeepsTheKeyThatConnects(t *testing.T) {
 	}
 }
 
-func TestSharedKey3443_AReissueIsAskedOnlyWithTheKeyTheConnectionUses(t *testing.T) {
+func TestSharedKey_AReissueIsAskedOnlyWithTheKeyTheConnectionUses(t *testing.T) {
 	kp := sharedHost(t)
 	ctx, dir := rootWithSensor(), t.TempDir() // dir: a host that holds no agent key yet
 	withAgentKeyAnswer(t, nil)
@@ -124,7 +124,7 @@ func TestSharedKey3443_AReissueIsAskedOnlyWithTheKeyTheConnectionUses(t *testing
 	}
 }
 
-func TestSharedKey3443_TheDaemonKnowsItsOwnAddressFromTheMarker(t *testing.T) {
+func TestSharedKey_TheDaemonKnowsItsOwnAddressFromTheMarker(t *testing.T) {
 	kp := sharedHost(t)
 	writeKey(t, kp, "whisper_live_agent")
 	if err := client.WriteServiceBoundFile(client.DefaultBoundFile(), "existing", mustAddr(sharedAddr), "h", "ag_1"); err != nil {

@@ -47,7 +47,7 @@ func deadKeyHost(t *testing.T, kept error) (keyPath string, seen *[]recordedCall
 	return kp, seen
 }
 
-func TestDeadKey3443_EnrollGivesTheHostANewKey(t *testing.T) {
+func TestDeadKey_EnrollGivesTheHostANewKey(t *testing.T) {
 	for name, force := range map[string]bool{"enroll": false, "enroll --force": true} {
 		t.Run(name, func(t *testing.T) {
 			kp, seen := deadKeyHost(t, &client.ProblemError{Status: 401, Title: "UNAUTHORIZED"})
@@ -70,7 +70,7 @@ func TestDeadKey3443_EnrollGivesTheHostANewKey(t *testing.T) {
 	}
 }
 
-func TestDeadKey3443_NoAnswerIsNotADeadKey(t *testing.T) {
+func TestDeadKey_NoAnswerIsNotADeadKey(t *testing.T) {
 	for name, answer := range map[string]error{
 		"works":     nil,
 		"no reply":  errors.New("dial tcp: i/o timeout"),
@@ -90,7 +90,7 @@ func TestDeadKey3443_NoAnswerIsNotADeadKey(t *testing.T) {
 	}
 }
 
-func TestDeadKey3443_WithNoAccountKeyTheHostSaysWhatToRun(t *testing.T) {
+func TestDeadKey_WithNoAccountKeyTheHostSaysWhatToRun(t *testing.T) {
 	kp, _ := deadKeyHost(t, &client.ProblemError{Status: 401, Title: "UNAUTHORIZED"})
 	failRekey(t, &client.ProblemError{Status: 401, Title: "UNAUTHORIZED", Detail: "unknown API key"})
 	res, err := runEnroll("", false)
@@ -110,7 +110,7 @@ func TestDeadKey3443_WithNoAccountKeyTheHostSaysWhatToRun(t *testing.T) {
 }
 
 // The two steps that line names: a login as yourself, then a sudo enroll that finds that key.
-func TestDeadKey3443_ALoginThenASudoEnrollGivesTheHostANewKey(t *testing.T) {
+func TestDeadKey_ALoginThenASudoEnrollGivesTheHostANewKey(t *testing.T) {
 	kp, _ := deadKeyHost(t, &client.ProblemError{Status: 401, Title: "UNAUTHORIZED"})
 	g.key = "" // nothing on the command line
 	login := filepath.Join(t.TempDir(), "key")

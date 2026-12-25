@@ -528,11 +528,9 @@ func TestRootRefusesAPinThatDoesNotHoldTheFile(t *testing.T) {
 			saved := pinSleep
 			pinSleep = func(d time.Duration) { pauses++; time.Sleep(d) }
 			t.Cleanup(func() { pinSleep = saved })
-			start := time.Now()
 			_, err := readFileNoFollow(leaf)
-			took := time.Since(start)
-			if !errors.Is(err, ErrHardlinkRefused) || pauses != 0 || took >= 200*time.Millisecond {
-				t.Fatalf("must be refused at once (wait bound %v): %v after %d pauses in %v", maxPinWait, err, pauses, took)
+			if !errors.Is(err, ErrHardlinkRefused) || pauses != 0 {
+				t.Fatalf("must be refused at once, with no wait for the pin (bound %v): %v after %d pauses", maxPinWait, err, pauses)
 			}
 		})
 	}

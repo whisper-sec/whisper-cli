@@ -434,7 +434,7 @@ func TestTimedTrain_ARefreshMidWindowKeepsTheSlot(t *testing.T) {
 
 func TestQuietDoc_SilencesWithoutRoutingAnything(t *testing.T) {
 	p := Peer{PublicKeyHex: strings.Repeat("33", 32)}
-	doc := quietDoc(p, "198.51.100.4:51820")
+	doc := quietDoc(p, "198.51.100.4:51820", "")
 	want := "public_key=" + p.PublicKeyHex + "\nremove=true\npublic_key=" + p.PublicKeyHex + "\n" +
 		"endpoint=198.51.100.4:51820\nreplace_allowed_ips=true\npersistent_keepalive_interval=0\n"
 	if doc != want {

@@ -964,15 +964,24 @@ func createAgent(c *client.Client, name string) (agentChoice, error) {
 // RDAP). Splitting it keeps createAgent's signature exactly as specified while the
 // `create` command can still pass --email.
 func createAgentWithContact(c *client.Client, name, email string) (agentChoice, error) {
+	return createAgentWaiting(nil, c, name, email)
+}
+
+// createAgentWaiting is createAgentWithContact, asked again while the control API is away. The
+// snapshot is taken once, before the first try, so a repeat reads against the state before any.
+func createAgentWaiting(w *controlWait, c *client.Client, name, email string) (agentChoice, error) {
 	// snapshot-first so the server's idempotent reuse (op:identity returns the
 	// caller's existing /128 with no wire marker) is SIGNALLED, never silent.
 	pre := preCreateIdentityAddrs(c)
-	env, err := createIdentity(c, name, email)
-	if err != nil {
-		return agentChoice{}, err
-	}
-	if perr := envelopeError(env); perr != nil {
-		return agentChoice{}, perr
+	var env *client.Envelope
+	for again := true; again; {
+		var err error
+		if env, err = createIdentity(c, name, email); err == nil {
+			err = envelopeError(env)
+		}
+		if again, err = w.next(err); err != nil {
+			return agentChoice{}, err
+		}
 	}
 	choice := identityChoice(env, strings.TrimSpace(name))
 	reused, born := identityOutcome(env, pre, choice.addr)

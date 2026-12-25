@@ -181,41 +181,71 @@ type gate struct {
 	// selfTesting is true from the first accept until the self-test has decided, and selfConns
 	// holds the client ends of the self-test's own dials. The accept loop serves those dials like
 	// any client; they close at once, so their lookups would read as misses and their unknown
-	// counts as a load signal that is only the forwarder looking at itself. An entry is honoured
-	// for selfConnTTL: the self-test closes first, so its tuple sits in TIME_WAIT far longer and
-	// no other socket can be that client meanwhile.
+	// counts as a load signal that is only the forwarder looking at itself. An entry stands for one
+	// connection and goes with it, the moment the accept loop has taken it: Linux gives a loopback
+	// client a TIME_WAIT port back after one second (net.ipv4.tcp_tw_reuse=2), so the next client
+	// to hold that tuple is a real one. early is the clients accepted before the self-test
+	// had written its own dial down, so that a dial already served leaves no entry behind.
 	selfTesting bool
 	selfConns   map[netip.AddrPort]time.Time
+	early       map[netip.AddrPort]struct{}
 	lookups     chan struct{} // lookupMax slots; nil until the first lookup
 	lookupOnce  sync.Once
 }
 
+// selfConnTTL ends an entry whose dial the accept loop never classified (one closed over the
+// pre-auth cap).
 const selfConnTTL = 30 * time.Second
 
-// selfConnLocked reports whether client is one of the self-test's own dials, pruning stale entries.
-// Called with g.mu held.
-func (g *gate) selfConnLocked(client netip.AddrPort, now time.Time) bool {
-	hit := false
-	for c, at := range g.selfConns {
-		switch {
-		case now.Sub(at) >= selfConnTTL:
-			delete(g.selfConns, c)
-		case c == client:
-			hit = true
-		}
+// noteSelfConn records the client end of a self-test dial, unless the accept loop served it first.
+func (g *gate) noteSelfConn(client netip.AddrPort) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if _, served := g.early[client]; served {
+		return
 	}
-	return hit
+	if g.selfConns == nil {
+		g.selfConns = map[netip.AddrPort]time.Time{}
+	}
+	g.selfConns[client] = time.Now()
+}
+
+// takeSelfConnLocked reports whether an accepted client is one of the self-test's own dials, and
+// uses the entry up. Called with g.mu held, once per accepted connection.
+func (g *gate) takeSelfConnLocked(client netip.AddrPort) bool {
+	at, ok := g.selfConns[client]
+	delete(g.selfConns, client)
+	if g.selfTesting && !ok {
+		if g.early == nil {
+			g.early = map[netip.AddrPort]struct{}{}
+		}
+		g.early[client] = struct{}{}
+	}
+	return ok && time.Since(at) < selfConnTTL
 }
 
 // acquireLookup takes a lookup slot, waiting at most lookupWait.
 func (g *gate) acquireLookup() bool {
-	g.lookupOnce.Do(func() { g.lookups = make(chan struct{}, lookupMax) })
 	t := time.NewTimer(lookupWait)
 	defer t.Stop()
+	return g.acquireLookupBy(t.C)
+}
+
+// acquireLookupBy takes a lookup slot, waiting until expired is ready.
+func (g *gate) acquireLookupBy(expired <-chan time.Time) bool {
+	g.lookupOnce.Do(func() { g.lookups = make(chan struct{}, lookupMax) })
 	select {
 	case g.lookups <- struct{}{}:
 		return true
-	case <-t.C:
+	case <-expired:
+	}
+	// The wait is over, which does not say the slots are taken. A starved goroutine can reach the
+	// select, or come back from it, long after its timer ran out, and a select whose cases are both
+	// ready picks one at random: it would refuse the holder's only client as load with every slot free.
+	select {
+	case g.lookups <- struct{}{}:
+		return true
+	default:
 		return false
 	}
 }
@@ -267,6 +297,7 @@ func (p *Proxy) selfTest() {
 	p.gate.mu.Lock()
 	p.gate.identityOK = ok
 	p.gate.selfTesting = false
+	p.gate.early = nil
 	p.gate.mu.Unlock()
 }
 
@@ -283,12 +314,7 @@ func (p *Proxy) selfTestOnce(lookup func(client, server netip.AddrPort) (peerid.
 	if !ok1 || !ok2 {
 		return false, false
 	}
-	p.gate.mu.Lock()
-	if p.gate.selfConns == nil {
-		p.gate.selfConns = map[netip.AddrPort]time.Time{}
-	}
-	p.gate.selfConns[la.AddrPort()] = time.Now()
-	p.gate.mu.Unlock()
+	p.gate.noteSelfConn(la.AddrPort())
 	peer, known := lookup(la.AddrPort(), ra.AddrPort())
 	if !known {
 		return false, true
@@ -356,7 +382,7 @@ func (p *Proxy) classify(conn net.Conn, a Access) (peerClass, peerid.ID) {
 	}
 	p.gate.mu.Lock()
 	trusted, testing := p.gate.identityOK, p.gate.selfTesting
-	self := p.gate.selfConnLocked(ra.AddrPort(), time.Now())
+	self := p.gate.takeSelfConnLocked(ra.AddrPort())
 	p.gate.mu.Unlock()
 	if self {
 		return peerUnknown, peerid.Unknown // the self-test's own dial: never looked up, never counted
@@ -386,12 +412,7 @@ func (p *Proxy) classify(conn net.Conn, a Access) (peerClass, peerid.ID) {
 	id := peer.ID
 	switch {
 	case !known || id == peerid.Unknown:
-		p.gate.mu.Lock()
-		self = p.gate.selfConnLocked(ra.AddrPort(), time.Now())
-		p.gate.mu.Unlock()
-		if !self {
-			p.gate.countUnidentified(peerUnknown)
-		}
+		p.gate.countUnidentified(peerUnknown)
 		return peerUnknown, peerid.Unknown
 	case id == p.gate.holder && (!peerid.Privileged(id) || peer.Mine):
 		return peerOwner, id

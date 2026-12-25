@@ -95,7 +95,9 @@ func runEnforced(agent, agentFile, tier, flagUser, name string, childArgs []stri
 	// The one selection rule (agent_pick.go), exactly as the Linux enforced run applies it:
 	// never an agent the person did not name, never one created or saved by a root process.
 	const command = "whisper run --enforce"
+	wait := newControlWait(c, nil)
 	pick, err := pickAgent(c, agentPickOpts{
+		wait:  wait,
 		agent: agent, agentFile: agentFile, create: g.create, name: g.name,
 		useProject: true, noCreate: true, noSave: true, command: command,
 		trustFile: invokerFile(target, defaultProjectTrustFile(), projectTrustLeaf),
@@ -136,10 +138,16 @@ func runEnforced(agent, agentFile, tier, flagUser, name string, childArgs []stri
 	defer early.stop()
 
 	base := enforcedConnectBase(sel)
-	cx, cancel := ctx()
+	wait.stopped = early.interrupted // from here a signal is caught, so the wait has to look
+	var env *client.Envelope
+	var keys *connectKeys
 	// direct=false: the agent's packets never take a direct path to a peer; the box is the way out.
-	env, keys, err := connectTierEnvelope(cx, c, base, tierWireGuard, sel, false)
-	cancel()
+	wgOnce := &oneWireGuardKey{}
+	err = wait.do(func(cx context.Context) (aerr error) {
+		cx = wgOnce.on(cx) // every try offers the same WireGuard key
+		env, keys, aerr = connectTierEnvelope(cx, c, base, tierWireGuard, sel, false)
+		return aerr
+	})
 	if err != nil {
 		return err
 	}

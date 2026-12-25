@@ -16,6 +16,7 @@ import (
 	"golang.zx2c4.com/wireguard/device"
 
 	"github.com/whisper-sec/whisper-cli/internal/egress"
+	"github.com/whisper-sec/whisper-cli/internal/fleetdns"
 	"github.com/whisper-sec/whisper-cli/internal/netstack"
 )
 
@@ -107,16 +108,19 @@ func Start(cfg Config, opts Options) (_ *Tunnel, err error) {
 		healthEvery: orDur(opts.HealthInterval, 5*time.Second),
 		deadAfter:   orDur(opts.DeadAfter, defaultDeadAfter),
 		directDead:  orDur(opts.DirectDeadAfter, directDeadAfter),
+		peerLease:   orDur(opts.PeerLease, peerLease),
 		directRearm: orDur(opts.DirectRearmAfter, directRearmAfter),
 		punchEvery:  orDur(opts.PunchEvery, punchPeriod),
 		directKA:    directKA,
 		pathDir:     opts.PathStateDir,
+		namesState:  opts.NamesState,
 		logf:        opts.Logf,
 		stop:        make(chan struct{}),
 		started:     time.Now(),
 		selfPubHex:  publicKeyHexOf(cfg.PrivateKeyHex),
 		instance:    newInstanceID(),
 		routeEpoch:  newRouteEpochBase(),
+		psk:         bringUpPSKs(cfg),
 	}
 	t.rebindUDP = dev.BindUpdate
 
@@ -155,7 +159,8 @@ func Start(cfg Config, opts Options) (_ *Tunnel, err error) {
 	// the accept loop + all splices drain (Stop ordering), so nothing dials a dead netstack.
 	// opts.Port (0 ⇒ a free port) pins the loopback port so `whisper init --tier wireguard`
 	// reuses the project's deterministic 127.0.0.1:<port> across re-ensures.
-	dialer := &netDialer{stack: tnet, timeout: t.dialTO, names: names, pending: t.nameState, handshake: t.readHandshake}
+	dialer := &netDialer{stack: tnet, timeout: t.dialTO, names: names, pending: t.nameState, handshake: t.readHandshake,
+		fleet: opts.FleetNames}
 	proxy, err := egress.StartWithDialerPort(dialer, func() {
 		dev.Close()
 	}, opts.Port)
@@ -187,6 +192,7 @@ func Start(cfg Config, opts Options) (_ *Tunnel, err error) {
 	// goroutine of its own (publishSoon), started first so the monitor's first pass can wake it.
 	if t.pathStateDir() != "" {
 		t.pubKick = make(chan struct{}, 1)
+		t.unrouteJobs = make(chan unrouteJob, unrouteQueue)
 		go t.publisher()
 	}
 	go t.monitor()
@@ -213,6 +219,11 @@ func (c Config) validate() error {
 	}
 	if !c.Address.IsValid() {
 		return errors.New("wireguard: missing or invalid tunnel address")
+	}
+	if c.ServerPresharedKeyHex != "" {
+		if _, err := normalisePSK(c.ServerPresharedKeyHex); err != nil {
+			return err
+		}
 	}
 	return nil
 }
@@ -280,6 +291,12 @@ func uapiConfigWith(cfg Config, directKA int) string {
 	// and a listen_port here would make the device close that socket and bind the number again.
 	fmt.Fprintf(&b, "private_key=%s\n", cfg.PrivateKeyHex)
 	fmt.Fprintf(&b, "public_key=%s\n", cfg.ServerPublicKeyHex)
+	// The box peer's pre-shared key when the box holds one. validate() refuses a malformed
+	// one at Start; this renderer is also reached without it (UAPIConfig), so it writes only a key
+	// that parses, and a malformed one can never put a directive of its own into the document.
+	if psk, err := normalisePSK(cfg.ServerPresharedKeyHex); err == nil {
+		b.WriteString(pskLine(psk))
+	}
 	fmt.Fprintf(&b, "endpoint=%s\n", cfg.Endpoint)
 	// The default route for the family this interface can source, and no wider (see above).
 	b.WriteString("allowed_ip=" + boxDefaultRoute(cfg.Address) + "\n")
@@ -291,7 +308,13 @@ func uapiConfigWith(cfg Config, directKA int) string {
 			// address (the rules SetDirectPeers applies, and bringUpPeers before this).
 			continue
 		}
+		psk, ok := rowPSK(p)
+		if !ok {
+			// bringUpPeers has refused it already; never write a malformed key into the document.
+			continue
+		}
 		fmt.Fprintf(&b, "public_key=%s\n", p.PublicKeyHex)
+		b.WriteString(pskLine(psk))
 		fmt.Fprintf(&b, "endpoint=%s\n", p.Endpoint)
 		// A peer with a window waits for it silent (armDirectPeer); every other one is kicked now, a second
 		// slower at the end that does not open the pair (punchTrain.keepalive).
@@ -316,6 +339,9 @@ func bringUpPeers(cfg Config) []Peer {
 		if p.Listed || p.PublicKeyHex == "" || p.PublicKeyHex == cfg.ServerPublicKeyHex || p.PublicKeyHex == self ||
 			p.Address == cfg.Address || seen[p.Address] {
 			continue
+		}
+		if _, ok := rowPSK(p); !ok {
+			continue // a malformed pre-shared key refuses the row
 		}
 		seen[p.Address] = true
 		out = append(out, p)
@@ -408,6 +434,9 @@ type netDialer struct {
 	// tunnel was carrying at the time. A seam, not a dependency on *Tunnel: a test drives the
 	// three-way diagnosis without a live device. nil ⇒ the routing leg is simply not claimed.
 	handshake func() (time.Time, bool)
+	// fleet holds this node's members-only fleet names (<host>.<fleet>.internal),
+	// answered from the peer rows the node already holds. nil ⇒ no fleet names.
+	fleet *fleetdns.Store
 }
 
 // nameServiceProbeTimeout bounds the WHOLE bring-up probe (nameservice.go): every rung of the
@@ -452,6 +481,15 @@ func (d *netDialer) Dial(ctx context.Context, target string) (net.Conn, error) {
 		var cancel context.CancelFunc
 		dctx, cancel = context.WithTimeout(ctx, d.timeout)
 		defer cancel()
+	}
+	// A fleet name is answered here, from this node's own peer rows, before anything else can see it:
+	// it never goes to a resolver, in the tunnel or on the host, and never falls through to a dial by
+	// name that would hand it to one.
+	if fleetTarget, isFleet, ferr := d.fleetTarget(target); isFleet {
+		if ferr != nil {
+			return nil, ferr
+		}
+		target = fleetTarget
 	}
 	if d.pending != nil && !isV6LiteralTarget(target) {
 		// One answer for the whole dial: the settled name service, or the first one if this
@@ -601,6 +639,32 @@ func (d *netDialer) diagnosis() string {
 	}
 	return ". The tunnel is carrying traffic and names resolve, so this is the destination" +
 		" rather than the Whisper connection"
+}
+
+// fleetTarget resolves a fleet name in target ("db-01.acme.internal:22") against this node's fleet
+// names. isFleet is false for anything that is not under a fleet domain, which goes on as before. A
+// host this node may resolve becomes its /128 literal; any other name under a fleet domain is a
+// clear failure, never a lookup elsewhere.
+func (d *netDialer) fleetTarget(target string) (literal string, isFleet bool, err error) {
+	if d.fleet == nil {
+		return "", false, nil
+	}
+	host, port, splitErr := net.SplitHostPort(target)
+	if splitErr != nil {
+		return "", false, nil // not host:port, so not a fleet name; the dial itself says what is wrong
+	}
+	m, zone, addr := d.fleet.Load().Lookup(host)
+	switch m {
+	case fleetdns.NotOurs:
+		return "", false, nil
+	case fleetdns.Host:
+		return net.JoinHostPort(addr.String(), port), true, nil
+	}
+	return "", true, &dialFailure{
+		msg: "no host named " + strings.TrimSuffix(host, ".") + " that this node may reach in " +
+			strings.TrimSuffix(zone, ".") + " (fleet names are answered from this node's own peer map)",
+		rep: socksHostUnreachable,
+	}
 }
 
 // isV6LiteralTarget reports whether "host:port" carries an IPv6 address.

@@ -7,14 +7,18 @@ import (
 	"context"
 	"encoding/hex"
 	"errors"
+	"io"
+	"net"
 	"net/netip"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
 	"github.com/whisper-sec/whisper-cli/internal/client"
 	"github.com/whisper-sec/whisper-cli/internal/idkey"
+	"github.com/whisper-sec/whisper-cli/internal/testenv"
 )
 
 // An agent this command created is a hosted identity by the time it first connects, so its birth
@@ -442,6 +446,115 @@ func TestABirthWhoseHistoryNeverComesIsDeclinedWithinItsBound(t *testing.T) {
 	assertDeclined(t, s, notes, err, 1, "OWNERSHIP_UNAVAILABLE", false)
 }
 
+// A control API that is away for a while says nothing about the key: not when the history cannot be
+// read, and not when a birth connect went out and its reply never came.
+func TestABirthOutlivesAnAbsentControlAPIAtEveryStep(t *testing.T) {
+	refused := &client.UnreachableError{Err: &net.OpError{Op: "dial", Err: syscall.ECONNREFUSED}}
+	lost := &client.UnreachableError{Err: io.EOF}
+	awayConnect := func(context.Context, *client.Client, map[string]any) (*client.Envelope, error) { return nil, refused }
+	awayRead := func(context.Context, *client.Client, string, map[string]any) (*client.Envelope, error) {
+		return nil, refused
+	}
+	stands := func(t *testing.T, notes *[]string) {
+		t.Helper()
+		if _, err := idkey.Load(hostedAddr); err != nil {
+			t.Fatalf("the key stays on this host: %v", err)
+		}
+		if len(*notes) != 0 || newbornKeyFor(map[string]any{"agent": hostedAddr}) == nil {
+			t.Fatalf("nothing is declined while nothing is known: %q", *notes)
+		}
+	}
+
+	t.Run("away before the first connect", func(t *testing.T) {
+		_, notes := birthService(t)
+		read, connect := agentsCall, connectOnce
+		agentsCall, connectOnce = awayRead, awayConnect
+		if err := birthConnect(); !controlIsAway(err) {
+			t.Fatalf("the try ends with an absent API: %v", err)
+		}
+		stands(t, notes)
+		agentsCall, connectOnce = read, connect
+		if err := birthConnect(); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := idkey.Load(hostedAddr); err != nil || len(*notes) != 0 {
+			t.Fatalf("the next try publishes the key: %v %q", err, *notes)
+		}
+	})
+
+	t.Run("away after a connect that arrived", func(t *testing.T) {
+		s, notes := birthService(t)
+		read, connect := agentsCall, connectOnce
+		first := true
+		connectOnce = func(cx context.Context, c *client.Client, args map[string]any) (*client.Envelope, error) {
+			if first {
+				first = false
+				if _, err := s.connect(cx, c, args); err != nil {
+					t.Fatal(err)
+				}
+			}
+			return nil, lost
+		}
+		if err := birthConnect(); !controlIsAway(err) {
+			t.Fatalf("the reply is lost: %v", err)
+		}
+		stands(t, notes)
+		agentsCall, connectOnce = awayRead, awayConnect
+		if err := birthConnect(); !controlIsAway(err) {
+			t.Fatalf("still away: %v", err)
+		}
+		stands(t, notes)
+		agentsCall, connectOnce = read, connect
+		if err := birthConnect(); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := idkey.Load(hostedAddr); err != nil || len(*notes) != 0 {
+			t.Fatalf("the published key keeps its holder: %v %q", err, *notes)
+		}
+	})
+
+	t.Run("back for the connect without the key", func(t *testing.T) {
+		s, notes := birthService(t)
+		agentsCall = awayRead
+		keylessConnects(s, func(map[string]any) (*client.Envelope, error) {
+			return nil, errors.New("a key was offered over a history nobody read")
+		})
+		assertDeclined(t, s, notes, birthConnect(), 1, "NO_ANSWER", true)
+	})
+
+	t.Run("refused after a resend that may have arrived", func(t *testing.T) {
+		s, notes := birthService(t)
+		sent := 0
+		connectOnce = func(context.Context, *client.Client, map[string]any) (*client.Envelope, error) {
+			if sent++; sent == 1 {
+				return deferredReply(s, "hosted", "KEY_LOG_UNAVAILABLE") // the same try sends the birth once more
+			}
+			return nil, lost
+		}
+		if err := birthConnect(); !controlIsAway(err) || sent != 2 {
+			t.Fatalf("the resend's reply is lost: %v after %d connects", err, sent)
+		}
+		keylessConnects(s, func(a map[string]any) (*client.Envelope, error) {
+			s.connects = append(s.connects, a)
+			return &client.Envelope{Ok: false, Status: 400, Err: &client.ProblemError{Status: 400, Title: "KEY_EVENT_INVALID", Detail: "no"}}, nil
+		})
+		assertDeclined(t, s, notes, birthConnect(), 2, "KEY_EVENT_INVALID", true)
+	})
+
+	t.Run("refused after a connect that may have arrived", func(t *testing.T) {
+		s, notes := birthService(t)
+		connectOnce = func(context.Context, *client.Client, map[string]any) (*client.Envelope, error) { return nil, lost }
+		if err := birthConnect(); !controlIsAway(err) {
+			t.Fatalf("the reply is lost: %v", err)
+		}
+		keylessConnects(s, func(a map[string]any) (*client.Envelope, error) {
+			s.connects = append(s.connects, a)
+			return &client.Envelope{Ok: false, Status: 400, Err: &client.ProblemError{Status: 400, Title: "KEY_EVENT_INVALID", Detail: "no"}}, nil
+		})
+		assertDeclined(t, s, notes, birthConnect(), 2, "KEY_EVENT_INVALID", true)
+	})
+}
+
 func TestABirthTheServiceRefusesIsDeclined_keyRemovedOnlyOnA4xx(t *testing.T) {
 	for _, tc := range []struct {
 		status int
@@ -495,14 +608,11 @@ func TestABirthWhoseHeadMovedToAnotherKeyIsDeclined(t *testing.T) {
 }
 
 func TestABirthNeverWaitsPastTheTier1Bound(t *testing.T) {
-	cx, cancel := context.WithTimeout(context.Background(), time.Second)
+	cx, cancel := context.WithTimeout(context.Background(), time.Hour)
 	defer cancel()
-	start := time.Now()
-	if birthWait(cx, 2*time.Second) {
+	testenv.HangGuard(t)
+	if birthWait(cx, 2*time.Hour) {
 		t.Fatal("a wait the deadline cannot afford is not taken")
-	}
-	if time.Since(start) > 100*time.Millisecond {
-		t.Fatal("and it returns at once")
 	}
 }
 

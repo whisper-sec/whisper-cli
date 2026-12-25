@@ -697,13 +697,15 @@ type rxSampler struct {
 	// installed and puts it back on stop.
 	passMu  sync.Mutex
 	passes  map[*natNode][]time.Time
+	kicks   map[*natNode][]time.Time // the passes that decided a keepalive kick, by the instant they judged it at
 	stopped bool
 	undo    []func()
 }
 
 func sampleReceived(p *sharedPair) *rxSampler {
 	r := &rxSampler{stopCh: make(chan struct{}), done: make(chan struct{}), samples: map[*natNode][]rxSample{},
-		withdrawals: map[*natNode]map[int]withdrawalStamps{p.a: {}, p.b: {}}, passes: map[*natNode][]time.Time{}}
+		withdrawals: map[*natNode]map[int]withdrawalStamps{p.a: {}, p.b: {}}, passes: map[*natNode][]time.Time{},
+		kicks: map[*natNode][]time.Time{}}
 	for _, e := range []struct{ self, far *natNode }{{p.a, p.b}, {p.b, p.a}} {
 		self, farKey := e.self, e.far.pubHex
 		self.tun.mu.Lock()
@@ -721,6 +723,9 @@ func sampleReceived(p *sharedPair) *rxSampler {
 				if !r.stopped {
 					// seen: the instant the pass stamps its path decisions at, the one withdrawalStamps carries
 					r.passes[self] = append(r.passes[self], seen)
+					if kicked {
+						r.kicks[self] = append(r.kicks[self], now)
+					}
 				}
 				r.passMu.Unlock()
 			}
@@ -792,6 +797,68 @@ func (r *rxSampler) passesOf(n *natNode) []time.Time {
 	return append([]time.Time(nil), r.passes[n]...)
 }
 
+// kicksOf is a copy of the instants n's monitor decided a keepalive kick at.
+func (r *rxSampler) kicksOf(n *natNode) []time.Time {
+	r.passMu.Lock()
+	defer r.passMu.Unlock()
+	return append([]time.Time(nil), r.kicks[n]...)
+}
+
+// kickJoin sets the monitor of the end that went quiet beside what left it, over the dead window (from, at] before
+// the other end withdrew, and says which side the silence is on. A monitor that did not run for a kick interval is
+// the host's. A monitor that ran and never kicked an idle path, or a kick whose packet never reached the NAT, is
+// ours. An end that did not hold the path for the whole window owes no kick (held). It only words a report, and no
+// verdict rests on it. passes and kicks are that end's own, sent is how many initiations and transport
+// packets it sent the end that withdrew.
+func kickJoin(passes, kicks []time.Time, sent int, held bool, from, at time.Time, every time.Duration) string {
+	ran, kicked := 0, 0
+	gap, last := time.Duration(0), from
+	for _, q := range passes {
+		if q.After(from) && !q.After(at) {
+			ran++
+			gap, last = max(gap, q.Sub(last)), q
+		}
+	}
+	gap = max(gap, at.Sub(last))
+	for _, k := range kicks {
+		if k.After(from) && !k.After(at) {
+			kicked++
+		}
+	}
+	side := "it was sending, so the silence is on the path or at the end that withdrew"
+	switch {
+	case sent > 0:
+	case !held:
+		side = "it did not hold the path for the whole window, so it owed no kick"
+	case kicked > 0:
+		side = "a kick was decided and no packet reached the NAT, so it was lost between the monitor and the wire"
+	case gap >= every:
+		side = "the monitor did not run for a kick interval, so the host starved it"
+	default:
+		side = "the monitor ran on time and kicked nothing, so the kick rule missed an idle path"
+	}
+	return fmt.Sprintf("in the dead window the far end's monitor made %d pass(es), the longest gap %v against a kick every %v, "+
+		"decided %d kick(s), and %d packet(s) left it: %s", ran, gap.Round(time.Millisecond), every, kicked, sent, side)
+}
+
+// joinKicks is kickJoin over the records of one withdrawal of n's, for the end it stopped hearing.
+func (p *sharedPair) joinKicks(t *testing.T, n, far *natNode, samples *rxSampler, stamps withdrawalStamps) string {
+	t.Helper()
+	n.tun.mu.Lock()
+	dead := orDur(n.tun.directDead, directDeadAfter)
+	n.tun.mu.Unlock()
+	from, near := stamps.at.Add(-dead), n.endpoint(t)
+	far.nat.mu.Lock()
+	sent := countKinds(far.nat.kinds[near], from, stamps.at, 1, 4)
+	far.nat.mu.Unlock()
+	since := promotedAt(far, n)
+	held := !since.IsZero() && !since.After(from)
+	for _, w := range samples.withdrawals[far] {
+		held = held && (w.at.After(stamps.at) || w.at.Before(since))
+	}
+	return kickJoin(samples.passesOf(far), samples.kicksOf(far), sent, held, from, stamps.at, kickEveryOf(far.tun))
+}
+
 // judgeWithdrawalFrom is judgeWithdrawal, then rejudgeOnTheDevice from the sampler's readings, then one more
 // case: a host stalled so hard that neither the sampler nor the monitor read the device inside the dead
 // window. The monitor cannot have ignored evidence it never read, and the one read it did make, the deciding
@@ -802,10 +869,13 @@ func (r *rxSampler) passesOf(n *natNode) []time.Time {
 func (p *sharedPair) judgeWithdrawalFrom(t *testing.T, n, far *natNode, samples *rxSampler, demotes int) (bool, string) {
 	t.Helper()
 	blackhole, why := p.judgeWithdrawal(t, n, far)
+	stamps, ok := samples.withdrawals[n][demotes]
+	if ok {
+		why += "; " + p.joinKicks(t, n, far, samples, stamps)
+	}
 	if !blackhole {
 		return false, why
 	}
-	stamps, ok := samples.withdrawals[n][demotes]
 	blackhole, why = p.rejudgeOnTheDevice(n, far, samples.samples[n], stamps, ok, why)
 	if blackhole && ok {
 		if note, judged := stalledFallback(n, far.addr, samples.samples[n], samples.passesOf(n), stamps); judged {
@@ -1066,12 +1136,18 @@ func (p *sharedPair) describe(t *testing.T) string {
 		return fmt.Sprintf("%s: withdrawals %d, last at %s, promoted at %s, last heard at %s", n.addr, demotes, rel(demotedAt),
 			rel(promotedAt), rel(lastSeen))
 	}
+	// Why a proxy answered a no-auth greeting 05 FF: which kind of unknown its client was.
+	refusals := func(n *natNode) string {
+		busy, miss, untrusted := n.tun.proxy.UnidentifiedPeers()
+		return fmt.Sprintf("refused %d, unidentified busy %d, miss %d, untrusted %d", n.tun.RefusedPeers(), busy, miss, untrusted)
+	}
 	return fmt.Sprintf("a routes b direct=%v (record %q promoted=%v), b routes a direct=%v (record %q promoted=%v); "+
-		"a->b %+v err=%v; b->a %+v err=%v; a's NAT dropped %d from b, b's NAT dropped %d from a; %s; [%s] [%s]\n  the tunnels said:\n    %s",
+		"a->b %+v err=%v; b->a %+v err=%v; a's NAT dropped %d from b, b's NAT dropped %d from a; %s; [%s] [%s]; "+
+		"a's proxy: %s; b's proxy: %s\n  the tunnels said:\n    %s",
 		routedTo(t, p.a.tun, p.b.pubHex, p.b.addr), ra.Path, ra.Promoted,
 		routedTo(t, p.b.tun, p.a.pubHex, p.a.addr), rb.Path, rb.Promoted,
 		ab, errAB, ba, errBA, p.a.nat.droppedFrom(p.b.endpoint(t)), p.b.nat.droppedFrom(p.a.endpoint(t)), p.devices(t),
-		times(p.a, p.b), times(p.b, p.a), notes)
+		times(p.a, p.b), times(p.b, p.a), refusals(p.a), refusals(p.b), notes)
 }
 
 // holdTracker samples, from a cut on, the two numbers a silence check needs and the tunnel overwrites: the
@@ -1600,6 +1676,114 @@ func TestOneWay_AHandshakeInsideTheHoldPromotesAtOnce(t *testing.T) {
 	}
 	if !routedTo(t, a.tun, b.pubHex, b.addr) {
 		t.Fatal("the promotion inside the hold did not route the /128")
+	}
+}
+
+// TestOneWay_AnInitiationAnsweredWhileTheWithdrawalWaitsKeepsTheSession is the same far-end handshake with a's
+// record write held, so the withdrawal's quiet write is still queued on the publisher when b's initiation
+// arrives. A responder's handshake stamp moves only when the initiator's first data packet confirms the keys,
+// so here a's answer is cut on its way to b: the initiation has arrived, the stamp has not moved, and the
+// queued write must still see the far end and keep the session, taking only the /128. Wiping it would leave
+// b, which retries an unanswered initiation, to start again from nothing; keeping it is what lets the retry
+// promote the path once a's answers get through.
+func TestOneWay_AnInitiationAnsweredWhileTheWithdrawalWaitsKeepsTheSession(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping the real-device one-way failure test in -short")
+	}
+	a, b, _, pump := idlePair(t, 7132, nil)
+	a.tun.mu.Lock()
+	a.tun.directDead = time.Second
+	a.tun.mu.Unlock()
+	b.tun.mu.Lock()
+	b.tun.directDead = time.Hour
+	b.tun.mu.Unlock()
+
+	// Held from here on, as an fsync on a disk that is not answering is. Swapped under a's pubMu, where the
+	// publisher reads it.
+	release := make(chan struct{})
+	a.tun.pubMu.Lock()
+	saved := writeRecordFile
+	writeRecordFile = func(path string, b []byte) error {
+		<-release
+		return saved(path, b)
+	}
+	a.tun.pubMu.Unlock()
+	var once sync.Once
+	let := func() { once.Do(func() { close(release) }) }
+	t.Cleanup(func() {
+		a.tun.pubMu.Lock()
+		writeRecordFile = saved
+		a.tun.pubMu.Unlock()
+	})
+	t.Cleanup(let)
+
+	a.nat.cutFrom(b.endpoint(t))
+	quiet, err := silenceFrom(time.Now(), a.tun)
+	if err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(1500 * time.Millisecond)
+	quiet.after(1500 * time.Millisecond)
+	if a.tun.PathTo(b.addr) != "relayed" {
+		t.Fatalf("a did not withdraw a path it stopped hearing: %+v", a.tun.DirectPeers())
+	}
+	a.tun.mu.Lock()
+	pending, decidedHS := a.tun.unroutePending[b.pubHex], a.tun.direct[b.pubHex].lastHS
+	a.tun.mu.Unlock()
+	if pending != 1 {
+		t.Fatalf("the withdrawal is not waiting on the held record write (%d pending), so this test proves nothing", pending)
+	}
+	rxAt := func() (uint64, time.Time) {
+		dump, err := a.tun.dev.IpcGet()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return parseReceivedDump(dump)[b.pubHex], parseHandshakeDump(dump)[b.pubHex]
+	}
+	rx0, _ := rxAt()
+
+	// b's initiation reaches a; a's answer does not reach b.
+	b.nat.cutFrom(a.endpoint(t))
+	a.nat.healFrom(b.endpoint(t))
+	if err := b.tun.dev.IpcSet("public_key=" + a.pubHex + "\nremove=true\npublic_key=" + a.pubHex + "\nendpoint=" +
+		a.endpoint(t) + "\nallowed_ip=" + a.addr.String() + "/128\npersistent_keepalive_interval=1\n"); err != nil {
+		t.Fatal(err)
+	}
+	if !waitFor(liveness, func() bool { rx, _ := rxAt(); return rx > rx0 }) {
+		t.Fatal("b's initiation never reached a")
+	}
+	if _, hs := rxAt(); !hs.Equal(decidedHS) {
+		t.Fatalf("a's handshake stamp moved (%v, decided at %v) with its answer cut, so the stamp alone would have caught this", hs, decidedHS)
+	}
+
+	let()
+	if !waitFor(liveness, func() bool {
+		a.tun.mu.Lock()
+		defer a.tun.mu.Unlock()
+		return a.tun.unroutePending[b.pubHex] == 0
+	}) {
+		t.Fatalf("a's withdrawal never reached the device: %+v", a.tun.DirectPeers())
+	}
+	a.tun.mu.Lock()
+	holdLeft, memory := a.tun.direct[b.pubHex].punch.holdUntil, a.tun.lastHold(b.pubHex, time.Now())
+	a.tun.mu.Unlock()
+	if !holdLeft.IsZero() || !memory.IsZero() {
+		t.Fatalf("the queued withdrawal wiped a session the far end had opened after the decision (train %v, key %v)", holdLeft, memory)
+	}
+	if routedTo(t, a.tun, b.pubHex, b.addr) {
+		t.Fatal("the withdrawal kept the session but left the /128 on the device")
+	}
+
+	// a's answers get through again; b's next try completes, and the path promotes.
+	b.nat.healFrom(a.endpoint(t))
+	if !waitFor(liveness, func() bool {
+		pump(time.Now())
+		return a.tun.PathTo(b.addr) == pathDirectLocal
+	}) {
+		t.Fatalf("the far end's handshake did not promote the path once its answers got through: %+v", a.tun.DirectPeers())
+	}
+	if !routedTo(t, a.tun, b.pubHex, b.addr) {
+		t.Fatal("the promotion did not route the /128")
 	}
 }
 
@@ -2655,6 +2839,40 @@ func TestOneWay_ALoudReArmIsNotPromotedOnTheOldSessionsHandshake(t *testing.T) {
 	pump(time.Now())
 	if a.tun.PathTo(moved.Address) != "relayed" || routedTo(t, a.tun, b.pubHex, moved.Address) {
 		t.Fatalf("a re-armed entry was promoted on the old session's handshake: %+v", a.tun.DirectPeers())
+	}
+}
+
+// TestKickJoin_NamesTheSideASilenceIsOn: the join blames the host only for a monitor that did not run, and the
+// product only for one that ran on a path it had held for the whole window.
+func TestKickJoin_NamesTheSideASilenceIsOn(t *testing.T) {
+	at := time.Date(2026, 12, 23, 12, 0, 0, 0, time.UTC)
+	from, every := at.Add(-8*time.Second), 4*time.Second
+	ago := func(secs ...float64) (out []time.Time) {
+		for _, s := range secs {
+			out = append(out, at.Add(-time.Duration(s*float64(time.Second))))
+		}
+		return out
+	}
+	steady := ago(7.5, 6, 4.5, 3, 1.5, 0)
+	for _, tc := range []struct {
+		name          string
+		passes, kicks []time.Time
+		sent          int
+		lapsed        bool
+		want          string
+	}{
+		{"a stalled monitor", ago(7.5, 1), nil, 0, false, "the host starved it"},
+		{"no pass at all", ago(9), nil, 0, false, "0 pass(es), the longest gap 8s"},
+		{"a stall that runs into the withdrawal", ago(7.5, 6, 4.5), nil, 0, false, "the host starved it"},
+		{"a kick that never left", steady, ago(3), 0, false, "lost between the monitor and the wire"},
+		{"a kick from before the window is not one in it", steady, ago(8, 9), 0, false, "the kick rule missed an idle path"},
+		{"no kick on time", steady, nil, 0, false, "the kick rule missed an idle path"},
+		{"an end that had withdrawn too", steady, nil, 0, true, "it owed no kick"},
+		{"an end that was sending", steady, ago(3), 2, false, "the silence is on the path or at the end that withdrew"},
+	} {
+		if got := kickJoin(tc.passes, tc.kicks, tc.sent, !tc.lapsed, from, at, every); !strings.Contains(got, tc.want) {
+			t.Errorf("%s: %q, want it to say %q", tc.name, got, tc.want)
+		}
 	}
 }
 

@@ -10,7 +10,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
-	"time"
+
+	"github.com/whisper-sec/whisper-cli/internal/testenv"
 )
 
 // macOS drops a syslog datagram, so on darwin the ssh-authz decision goes through logger(1).
@@ -71,13 +72,10 @@ func TestSSHAuthzLoggerOutputNeverReachesSSHD(t *testing.T) {
 }
 
 func TestSSHAuthzLoggerIsBoundedInTime(t *testing.T) {
-	path, _ := fakeLogger(t, "exec sleep 30")
-	start := time.Now()
+	path, _ := fakeLogger(t, "exec sleep 600")
+	testenv.HangGuard(t)
 	if err := runSSHAuthzLogger(path, sshAuthzLoggerArgs("DENY x")); err == nil {
 		t.Fatal("a logger killed at the deadline must report an error")
-	}
-	if d := time.Since(start); d > sshAuthzLoggerTimeout+3*time.Second {
-		t.Fatalf("logger took %v, want it cut off near %v", d, sshAuthzLoggerTimeout)
 	}
 }
 

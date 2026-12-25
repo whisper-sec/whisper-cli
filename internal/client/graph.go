@@ -109,8 +109,7 @@ func (c *Client) GraphQuery(ctx context.Context, query string, params map[string
 		}
 	}
 	if c.cred.IsZero() {
-		return nil, &ProblemError{Status: 401, Title: "no key",
-			Detail: "graph queries need an API key - run 'whisper login', set WHISPER_API_KEY, or pass --key"}
+		return nil, noKeyError("graph queries need an API key")
 	}
 	return c.graphQuery(ctx, query, params)
 }
@@ -262,8 +261,7 @@ type FlowEvent struct {
 // instead is silently ignored by the console and the flow falls back to its default.
 func (c *Client) RunFlow(ctx context.Context, consoleURL, slug, value string, paramValues map[string]any, emit func(FlowEvent)) error {
 	if c.cred.IsZero() {
-		return &ProblemError{Status: 401, Title: "no key",
-			Detail: "flow recipes need an API key - run 'whisper login', set WHISPER_API_KEY, or pass --key"}
+		return noKeyError("flow recipes need an API key")
 	}
 	reqBody := map[string]any{"slug": slug}
 	if strings.TrimSpace(value) != "" {

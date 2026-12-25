@@ -14,6 +14,8 @@ import (
 	"time"
 
 	"github.com/miekg/dns"
+
+	"github.com/whisper-sec/whisper-cli/internal/instcfg"
 )
 
 // A /128 can be released and allocated again. The Whisper Agent CA names the allocation a leaf
@@ -90,6 +92,14 @@ var oidSerialNumber = asn1.ObjectIdentifier{2, 5, 4, 5}
 // publishes a whisper-id1 TXT, so a proven absence there means no identity holds the name.
 // A variable only so the hermetic tests can stand their own zone in for it.
 var hostedAgentZone = "agents.whisper.online."
+
+// hostedZone is hostedAgentZone, or its counterpart in the installation this client belongs to.
+func hostedZone() string {
+	if inst := instcfg.Current(); !inst.IsPublic() {
+		return "agents." + inst.BaseDomain + "."
+	}
+	return hostedAgentZone
+}
 
 // leafAlloc is the allocation a leaf names, as the strict parser reads it.
 type leafAlloc struct {
@@ -323,10 +333,10 @@ func (v *Validator) CheckLeafAllocation(ctx context.Context, leaf *x509.Certific
 			cur = NoCurrentIdentity()
 		}
 	}
-	if cur.Kind == CurrentNoIdentity && !dns.IsSubDomain(hostedAgentZone, name) {
+	if cur.Kind == CurrentNoIdentity && !dns.IsSubDomain(hostedZone(), name) {
 		f.Pass, f.Unbound = true, true
 		f.Detail = fmt.Sprintf("%s publishes no whisper-id1 (DNSSEC proves it) and is outside %s, so no allocation"+
-			" binds this leaf (unbound)", short, trimDot(hostedAgentZone))
+			" binds this leaf (unbound)", short, trimDot(hostedZone()))
 		return f
 	}
 	f.Verdict = JudgeAllocation(leaf, cur)
@@ -343,7 +353,7 @@ func (v *Validator) CheckLeafAllocation(ctx context.Context, leaf *x509.Certific
 		}
 	case VerdictNoCurrentIdentity:
 		f.Detail = fmt.Sprintf("%s is under %s and DNSSEC proves it publishes no whisper-id1, so no identity holds it now",
-			short, trimDot(hostedAgentZone))
+			short, trimDot(hostedZone()))
 	case VerdictUnknownAllocation:
 		f.Detail = fmt.Sprintf("the DNSSEC-validated whisper-id1 at %s carries no alloc=, so the current allocation"+
 			" cannot be proven", short)

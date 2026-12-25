@@ -11,6 +11,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/whisper-sec/whisper-cli/internal/testenv"
 )
 
 // --- DeviceAuthorize --------------------------------------------------------------
@@ -211,7 +213,7 @@ func TestPollDeviceToken_DeadlineElapses(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	start := time.Now()
+	testenv.HangGuard(t)
 	key, err := PollDeviceToken(context.Background(), srv.Client(), srv.URL, "dev-abc", 10*time.Millisecond, 60*time.Millisecond)
 	if err == nil {
 		t.Fatalf("expected a deadline error, got key=%q", key)
@@ -222,9 +224,6 @@ func TestPollDeviceToken_DeadlineElapses(t *testing.T) {
 	pe, ok := AsProblem(err)
 	if !ok || pe.Status != 408 {
 		t.Fatalf("expected a 408 timeout ProblemError, got %v", err)
-	}
-	if elapsed := time.Since(start); elapsed > 2*time.Second {
-		t.Fatalf("poll overran the deadline: took %v", elapsed)
 	}
 }
 
@@ -242,8 +241,8 @@ func TestPollDeviceToken_ContextCancel(t *testing.T) {
 		time.Sleep(30 * time.Millisecond)
 		cancel()
 	}()
-	start := time.Now()
-	key, err := PollDeviceToken(ctx, srv.Client(), srv.URL, "dev-abc", 10*time.Millisecond, 10*time.Second)
+	testenv.HangGuard(t)
+	key, err := PollDeviceToken(ctx, srv.Client(), srv.URL, "dev-abc", 10*time.Millisecond, 10*time.Minute)
 	if err == nil {
 		t.Fatalf("expected a cancellation error, got key=%q", key)
 	}
@@ -252,9 +251,6 @@ func TestPollDeviceToken_ContextCancel(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "context canceled") {
 		t.Fatalf("expected a context-canceled error, got %v", err)
-	}
-	if elapsed := time.Since(start); elapsed > 5*time.Second {
-		t.Fatalf("cancel did not abort promptly: took %v", elapsed)
 	}
 }
 

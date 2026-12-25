@@ -117,10 +117,14 @@ func sysPolicySpecs() []sysPolicySpec {
 func sysPolicyTemplateValue(spec sysPolicySpec, goos string) string {
 	switch spec.Name {
 	case "ControlURL":
-		return client.DefaultControlURL
+		return client.DefaultControl()
 	case "KeyFile":
 		return managedKeyFileExample(goos)
 	case "InstallationDocument":
+		// It and ControlURL name the same installation, by a path that is the same on every machine the profile goes to.
+		if !instcfg.Current().IsPublic() {
+			return managedDocumentExample(goos)
+		}
 		return instcfg.PublicName
 	case "AllowInteractiveLogin":
 		return "true"
@@ -140,6 +144,20 @@ func managedKeyFileExample(goos string) string {
 	default:
 		return "/etc/whisper/key"
 	}
+}
+
+// managedDocumentExample is the machine-wide place for the installation document, beside the key.
+func managedDocumentExample(goos string) string {
+	return strings.TrimSuffix(managedKeyFileExample(goos), "key") + installationFile
+}
+
+// managedDocumentNote says in the profile itself that the document has to be put there; "" on the public installation.
+func managedDocumentNote() string {
+	if instcfg.Current().IsPublic() {
+		return ""
+	}
+	return " InstallationDocument is where your MDM puts the installation document: put it there on every machine, " +
+		"or the client refuses to send a key."
 }
 
 // --- the store ----------------------------------------------------------------------
@@ -329,7 +347,7 @@ func resolveSysPolicy(store sysPolicyStore) (sysPolicy, sysPolicyView) {
 		set := sysPolicySetting{Name: spec.Name, Type: spec.Kind, Source: "default", Help: spec.Help, Applies: spec.Applies}
 		switch spec.Name {
 		case "ControlURL":
-			set.Value = client.DefaultControlURL
+			set.Value = client.DefaultControl()
 		case "KeyFile":
 			set.Value = client.DefaultKeyFile()
 		case "InstallationDocument":
@@ -672,7 +690,8 @@ func newWhaleSysPolicyTemplateCmd() *cobra.Command {
 			"replace. Read the KeyFile line before you install it: it points at the machine-wide\n" +
 			"path an MDM would provision a key at, NOT at the per-user default, so a machine\n" +
 			"with no key there ends up with no key from a file at all. Provision it, change it,\n" +
-			"or drop the line.\n\n" +
+			"or drop the line. In an installation of your own, the InstallationDocument line does\n" +
+			"the same for its document: put the document there.\n\n" +
 			"  whisper whale syspolicy template > whisper.mobileconfig\n" +
 			"  whisper whale syspolicy template --platform windows > whisper-policy.reg",
 		Args: cobraNoArgs,
@@ -758,7 +777,7 @@ func appleSysPolicyProfile(goos string) (string, error) {
 	<key>PayloadDisplayName</key>
 	<string>Whisper CLI</string>
 	<key>PayloadDescription</key>
-	<string>Settings for the Whisper CLI. Read them back on the machine with: whisper whale syspolicy list. KeyFile is where your MDM provisions the key, not the per-user default: provision it, change it, or remove it.</string>
+	<string>Settings for the Whisper CLI. Read them back on the machine with: whisper whale syspolicy list. KeyFile is where your MDM provisions the key, not the per-user default: provision it, change it, or remove it.` + xmlEscape(managedDocumentNote()) + `</string>
 	<key>PayloadOrganization</key>
 	<string>Your organisation</string>
 	<key>PayloadScope</key>
@@ -811,7 +830,13 @@ func windowsSysPolicyReg(goos string) string {
 	b.WriteString(";   whisper whale syspolicy list\r\n")
 	b.WriteString("; Deploy with an MDM or with: reg import whisper-policy.reg\r\n")
 	b.WriteString("; KeyFile below is where your MDM provisions the key, not the per-user\r\n")
-	b.WriteString("; default. Provision it, change it, or delete that line.\r\n\r\n")
+	b.WriteString("; default. Provision it, change it, or delete that line.\r\n")
+	if note := strings.TrimSpace(managedDocumentNote()); note != "" {
+		for _, line := range wrapSysPolicyHelp(note, 76) {
+			b.WriteString("; " + line + "\r\n")
+		}
+	}
+	b.WriteString("\r\n")
 	b.WriteString("[" + windowsSysPolicyKeyPath + "]\r\n")
 	for _, spec := range sysPolicySpecs() {
 		val := sysPolicyTemplateValue(spec, goos)
@@ -840,7 +865,7 @@ func linuxSysPolicyJSON(goos string) (string, error) {
 		"_comment": "Whisper CLI managed settings, installed at /etc/whisper/policy.json. " +
 			"Read them back with: whisper whale syspolicy list. KeyFile is where your MDM " +
 			"provisions the key, not the per-user default: provision it, change it, or drop " +
-			"the line. Keys beginning with an underscore are notes, not settings.",
+			"the line." + managedDocumentNote() + " Keys beginning with an underscore are notes, not settings.",
 	}
 	for _, spec := range sysPolicySpecs() {
 		val := sysPolicyTemplateValue(spec, goos)

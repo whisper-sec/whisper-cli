@@ -102,6 +102,17 @@ var runConnectDaemon = func(p projcfg.Paths, cfg projcfg.Config, supervised bool
 		return errNoProjectAgent
 	}
 	sel = hostAgentAddr(c.Credential().Value, sel)
+	// A rootless daemon rides out a control API that is away for a moment, within the same budget
+	// as a foreground connect; a supervised one keeps trying for good and needs no budget.
+	var wait *controlWait
+	if !supervised {
+		wait = newControlWait(c, func() error {
+			if stopAsked(stop) {
+				return errControlWaitStopped
+			}
+			return nil
+		})
+	}
 	for {
 		cxSel, cancelSel := ctxUntilStop(stop)
 		resolved, rerr := resolveAgentArg(c, cxSel, sel, false, "")
@@ -117,7 +128,14 @@ var runConnectDaemon = func(p projcfg.Paths, cfg projcfg.Config, supervised bool
 		// published "refused" state rather than a crash loop the service manager restarts
 		// forever, so `service install --now` and `service status` say why within seconds.
 		if !supervised {
-			return rerr
+			again, werr := wait.next(rerr)
+			switch {
+			case again:
+				continue
+			case errors.Is(werr, errControlWaitStopped):
+				return nil
+			}
+			return werr
 		}
 		// Transient (no route, the control plane unreachable): a supervised daemon keeps trying.
 		// Returning here used to leave the service "active" with no connection behind it until
@@ -206,6 +224,19 @@ var runConnectDaemon = func(p projcfg.Paths, cfg projcfg.Config, supervised bool
 				return nil
 			}
 			attempt = -1
+			continue
+		}
+		if _, away := client.ControlAway(aerr); away && wait != nil && controlWaitBudget > 0 {
+			again, werr := wait.next(aerr)
+			switch {
+			case errors.Is(werr, errControlWaitStopped):
+				return nil
+			case !again:
+				return werr
+			case cfg.Port > 0 && probeWhisperProxy(cfg.Port):
+				return nil // another live daemon took the port meanwhile - already ensured
+			}
+			attempt-- // an absent API spends the wait's budget, not the tries kept for a real fault
 			continue
 		}
 		if attempt >= len(daemonRetryBackoff) {

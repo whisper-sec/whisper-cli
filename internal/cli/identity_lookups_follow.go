@@ -38,14 +38,17 @@ import (
 // first, then a row per new check, a mode line whenever the live path changes, and a feed
 // line whenever the public feed stops or starts answering (type "feed", mode "unreadable"
 // or "readable"), so a feed that cannot be read never looks like nobody checking. A standing
-// "unreadable" is also cleared by one "readable" line once every node's stream is live.
+// "unreadable" is also cleared by one "readable" line once every node's stream is live. A row
+// carries src_asn and src_cc when it came from the feed and the feed knows them; the live stream
+// does not name them.
 type whoCheckedEvent struct {
-	Type     string          `json:"type"`
-	Snapshot *whoChecked     `json:"snapshot,omitempty"`
-	Source   string          `json:"source,omitempty"`
-	Line     *whoCheckedLine `json:"line,omitempty"`
-	Mode     string          `json:"mode,omitempty"`
-	Detail   string          `json:"detail,omitempty"`
+	Type     string      `json:"type"`
+	Snapshot *whoChecked `json:"snapshot,omitempty"`
+	Source   string      `json:"source,omitempty"`
+	sourceNetwork
+	Line   *whoCheckedLine `json:"line,omitempty"`
+	Mode   string          `json:"mode,omitempty"`
+	Detail string          `json:"detail,omitempty"`
 }
 
 // The follow's live modes, as the mode line names them.
@@ -150,7 +153,11 @@ func (f *lookupsFollower) offer(r client.IdentityLookup) {
 		src = noSource
 	}
 	line := lookupLine(src, r)
-	f.out(whoCheckedEvent{Type: "row", Source: src, Line: &line})
+	ev := whoCheckedEvent{Type: "row", Source: src, Line: &line}
+	if src != noSource {
+		ev.sourceNetwork = networkOf(r)
+	}
+	f.out(ev)
 }
 
 // lookupFromEvent turns a monitor event into a feed row: only this identity's identity-lookup

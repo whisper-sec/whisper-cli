@@ -10,6 +10,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/whisper-sec/whisper-cli/internal/testenv"
 )
 
 // serveidentity_test.go proves the three rules the resolver hot path lives by, with no
@@ -90,23 +92,16 @@ func TestASlowLookupCostsClaimsNotTheRequest(t *testing.T) {
 	defer close(done)
 	lookup := IdentityLookup{
 		PTR: func(context.Context, netip.Addr) (string, string) {
-			select {
-			case <-time.After(2 * time.Second):
-			case <-done:
-			}
+			<-done
 			return "db-01.acme.agents.whisper.online.", ""
 		},
 		Assess: func(context.Context, netip.Addr) (string, string, string) { return "CLEAN", "", "" },
 	}
 	c := NewIdentityCache(lookup, IdentityCacheOptions{Budget: 60 * time.Millisecond})
 
-	start := time.Now()
+	testenv.HangGuard(t)
 	id := c.Resolve(context.Background(), onNet)
-	elapsed := time.Since(start)
 
-	if elapsed > 900*time.Millisecond {
-		t.Fatalf("the request waited %s on a hung lookup", elapsed)
-	}
 	if !id.Address.IsValid() || !id.OnWhisperNet {
 		t.Fatal("the fast half was not served when the slow half timed out")
 	}

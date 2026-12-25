@@ -555,6 +555,242 @@ func TestDirectData_ARecordWriteThatHangsDoesNotHoldUpThePath(t *testing.T) {
 	}
 }
 
+// TestDirectData_ADemotionWaitingOnItsRecordDoesNotHoldUpThePass is. A pass that takes a promoted peer's
+// /128 away must publish the record first and write the device after, and the record's write ends in an fsync.
+// That wait used to sit on the monitor goroutine, so on a slow disk the pass that demoted one peer promoted no
+// other until the write landed. Here a's record write is held while b, a promoted peer, goes an hour silent and c,
+// a second peer, completes a handshake: the pass must return and promote c with the write still held, a second
+// pass must return too, and b's /128 must stay on the device until the record stops claiming it.
+func TestDirectData_ADemotionWaitingOnItsRecordDoesNotHoldUpThePass(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping the real-device data-path test in -short")
+	}
+	a, b, dir, _ := idlePair(t, 7131, nil)
+	// c is a key with no node behind it, armed on a's device. A pass told it completed a handshake promotes it,
+	// which is a device write like any other: whether it happens is what says the pass was not held.
+	kp, err := GenerateKeypair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cHex, err := keyBase64ToHex(kp.PublicKeyBase64)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cAddr := mustAddr(t, "2001:db8:4::c")
+	c := Peer{Address: cAddr, PublicKeyHex: cHex, Endpoint: "[::1]:9", Name: "c", Path: pathDirectLocal,
+		Candidates: []Candidate{{Endpoint: "[::1]:9", Source: SourceLocal}}}
+	if err := a.tun.SetDirectPeers([]Peer{directRowTo(t, b), c}); err != nil {
+		t.Fatal(err)
+	}
+	if !routedTo(t, a.tun, b.pubHex, b.addr) || routedTo(t, a.tun, cHex, cAddr) {
+		t.Fatalf("want b routed and c armed before the pass: %+v", a.tun.DirectPeers())
+	}
+	oracle := startRouteOracle(a.tun, dir, a.addr, b.addr)
+	defer oracle.check(t)
+
+	// Held from here on, as an fsync on a disk that is not answering is. Swapped under a's pubMu, where the
+	// publisher reads it.
+	release := make(chan struct{})
+	entered := make(chan struct{}, 1)
+	a.tun.pubMu.Lock()
+	saved := writeRecordFile
+	writeRecordFile = func(path string, b []byte) error {
+		select {
+		case entered <- struct{}{}:
+		default:
+		}
+		<-release
+		return saved(path, b)
+	}
+	a.tun.pubMu.Unlock()
+	var once sync.Once
+	let := func() { once.Do(func() { close(release) }) }
+	t.Cleanup(func() {
+		a.tun.pubMu.Lock()
+		writeRecordFile = saved
+		a.tun.pubMu.Unlock()
+	})
+	t.Cleanup(let)
+
+	// pass runs one decision an hour on from a real device read: nothing from b in that hour, and a handshake
+	// from c stamped at the pass. It reports whether the pass returned within the bound.
+	pass := func(at time.Time) bool {
+		read, ok := a.tun.readPeers()
+		if !ok {
+			t.Fatal("could not read the device")
+		}
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			a.tun.reconcileDirectPeers(at, map[string]time.Time{cHex: at}, map[string]uint64{cHex: 1}, read.allowed)
+		}()
+		select {
+		case <-done:
+			return true
+		case <-time.After(10 * time.Second):
+			return false
+		}
+	}
+	later := time.Now().Add(time.Hour)
+	if !pass(later) {
+		let()
+		t.Fatal("the pass that demoted b waited on b's held record write, so no other peer was reconciled")
+	}
+	select {
+	case <-entered:
+	case <-time.After(liveness):
+		t.Fatal("the record write was never tried, so nothing was held and this test proves nothing")
+	}
+	if st, _ := stateOf(a.tun, b.addr); st.Promoted {
+		t.Fatalf("an hour of silence did not demote b: %+v", st)
+	}
+	if !routedTo(t, a.tun, cHex, cAddr) {
+		t.Fatalf("the pass did not promote c while b's demotion waited on the record: %+v", a.tun.DirectPeers())
+	}
+	if !routedTo(t, a.tun, b.pubHex, b.addr) {
+		t.Fatal("b's /128 left the device before the record stopped claiming it")
+	}
+	if !pass(later.Add(time.Second)) {
+		t.Fatal("a second pass waited on the held record write")
+	}
+	a.tun.mu.Lock()
+	pending := a.tun.unroutePending[b.pubHex]
+	a.tun.mu.Unlock()
+	if pending != 1 {
+		t.Fatalf("b has %d route-removing writes on their way, want the one the first pass handed over", pending)
+	}
+
+	// A later pass that decides a QUIET for b while the record write is still held: the shape a pass after the quiet
+	// hold takes when b's train is spent and it falls back to the pair's window. A quiet clears the
+	// peer's allowed-ips, so made inline it would take b's /128 off the device while the record still claims it.
+	// Put b's train in that state directly, rather than wait out a hold measured in tens of seconds.
+	a.tun.mu.Lock()
+	if tr := a.tun.direct[b.pubHex].punch; tr != nil {
+		tr.gaveUp = true
+		tr.window = Rendezvous{}
+		tr.fallback = farWindow()
+	}
+	a.tun.mu.Unlock()
+	if !pass(later.Add(2 * time.Minute)) {
+		t.Fatal("a pass after the hold waited on the held record write")
+	}
+	a.tun.mu.Lock()
+	pending = a.tun.unroutePending[b.pubHex]
+	a.tun.mu.Unlock()
+	if pending != 2 {
+		t.Fatalf("b has %d route-removing writes on their way, want the demotion and the quiet queued behind it", pending)
+	}
+	if !routedTo(t, a.tun, b.pubHex, b.addr) {
+		t.Fatal("a quiet decided while b's demotion waited on the record took b's /128 off the device first")
+	}
+
+	let()
+	if !waitFor(liveness, func() bool {
+		rec, ok := recordOf(t, dir, a.addr, b.addr)
+		return !routedTo(t, a.tun, b.pubHex, b.addr) && ok && !rec.Promoted
+	}) {
+		rec, _ := recordOf(t, dir, a.addr, b.addr)
+		t.Fatalf("once the record write was let go, b was not withdrawn: record %+v, devices %+v", rec, a.tun.DirectPeers())
+	}
+}
+
+// TestDirectData_ARefreshWhoseRecordWriteHangsDoesNotHoldUpTheMonitor: a refresh that removes a peer writes
+// the record before the device, and used to hold the peer-write lock while it waited for that write. Every
+// promotion, punch and quiet takes the lock, so one slow fsync stopped the monitor. Here the write is held
+// while a refresh drops one peer, and the monitor must still promote the other. The order the record keeps is
+// checked in the same moment: the dropped peer stays on the device until the write is let go.
+func TestDirectData_ARefreshWhoseRecordWriteHangsDoesNotHoldUpTheMonitor(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping the real-device data-path test in -short")
+	}
+	a, b, _ := dataPair(t, 7105, fastOpts())
+	kp, err := GenerateKeypair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	goneHex, ok := KeyHex(kp.PublicKeyBase64)
+	if !ok {
+		t.Fatal("a generated key does not read as one")
+	}
+	gone := Peer{
+		Address:      mustAddr(t, "2001:db8:4::dead"),
+		PublicKeyHex: goneHex,
+		Endpoint:     "[::1]:9",
+		Name:         "gone",
+		Path:         pathDirectLocal,
+		Candidates:   []Candidate{{Endpoint: "[::1]:9", Source: SourceLocal}},
+	}
+	if err := a.tun.SetDirectPeers([]Peer{directRowTo(t, b), gone}); err != nil {
+		t.Fatal(err)
+	}
+	onDevice := func() bool {
+		dump, err := a.tun.dev.IpcGet()
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, there := parseAllowedDump(dump)[goneHex]
+		return there
+	}
+	if !onDevice() {
+		t.Fatal("the second peer was never installed, so removing it proves nothing")
+	}
+
+	release := make(chan struct{})
+	a.tun.pubMu.Lock()
+	saved := writeRecordFile
+	writeRecordFile = func(path string, b []byte) error {
+		<-release
+		return saved(path, b)
+	}
+	a.tun.pubMu.Unlock()
+	var once sync.Once
+	let := func() { once.Do(func() { close(release) }) }
+	t.Cleanup(func() {
+		a.tun.pubMu.Lock()
+		writeRecordFile = saved
+		a.tun.pubMu.Unlock()
+	})
+	t.Cleanup(let) // first: the write is let go before the seam is put back and the tunnels stop
+
+	refreshed := make(chan error, 1)
+	go func() { refreshed <- a.tun.SetDirectPeers([]Peer{directRowTo(t, b)}) }()
+	if !waitFor(liveness, func() bool { _, tracked := stateOf(a.tun, gone.Address); return !tracked }) {
+		t.Fatal("the refresh never decided the removal")
+	}
+	if err := b.tun.SetDirectPeers([]Peer{directRowTo(t, a)}); err != nil {
+		t.Fatal(err)
+	}
+	if !awaitDirect(t, func() bool {
+		return a.tun.PathTo(b.addr) == pathDirectLocal && b.tun.PathTo(a.addr) == pathDirectLocal
+	}, a, b) {
+		t.Fatalf("a refresh held in its record write kept the monitor from promoting another peer: %+v / %+v",
+			a.tun.DirectPeers(), b.tun.DirectPeers())
+	}
+	select {
+	case err := <-refreshed:
+		t.Fatalf("the refresh came back (%v) with its record write still held, so nothing was held up", err)
+	default:
+	}
+	if !onDevice() {
+		t.Fatal("the dropped peer left the device before the record said so")
+	}
+	let()
+	select {
+	case err := <-refreshed:
+		if err != nil {
+			t.Fatalf("the refresh failed once its record was written: %v", err)
+		}
+	case <-time.After(liveness):
+		t.Fatal("the refresh never finished once its record was written")
+	}
+	if onDevice() {
+		t.Fatal("the dropped peer is still on the device after the refresh")
+	}
+	if a.tun.PathTo(b.addr) != pathDirectLocal {
+		t.Fatalf("finishing the refresh cost the path promoted while it waited: %+v", a.tun.DirectPeers())
+	}
+}
+
 // TestDirectData_TheDirectPeerCarriesTheBytesAfterPromoteRefreshRearmAndRenewal is the headline. After
 // promotion, after a refresh of every shape the plane sends, after the row is removed and restored, and
 // after the far node comes back as a new session with a new key and port, the data crosses the direct
@@ -832,7 +1068,9 @@ func TestDirectData_TheRecordLeadsTheDeviceWhenARouteIsTakenAway(t *testing.T) {
 			}
 			release()
 			<-done
-			if routedTo(t, a.tun, b.pubHex, b.addr) {
+			// A demotion's write is the publisher's now, made after its publish, so the pass returning is
+			// not the write landing: it lands once the publisher has written the record.
+			if !waitFor(liveness, func() bool { return !routedTo(t, a.tun, b.pubHex, b.addr) }) {
 				t.Fatalf("%s never reached the device once published", how)
 			}
 		})
@@ -899,7 +1137,7 @@ func TestDirectData_TheTunnelsProxySaysRefusedOnlyForARefusal(t *testing.T) {
 	// The two answers are told apart by their code, not by how fast they come: on a starved box the refusal
 	// itself crosses a second or more late (measured), and a one-second dial timeout turned it into 0x06. The
 	// timeout is the time a dial nothing answers waits, so the 0x06 below must take at least that long (15 s of
-	// this test's run, on purpose), and the refusal must come inside it.
+	// this test's run, on purpose).
 	opts := fastOpts()
 	opts.DialTimeout = exchangeQuiet
 	a, b, _ := dataPair(t, 7098, opts)
@@ -938,8 +1176,8 @@ func TestDirectData_TheTunnelsProxySaysRefusedOnlyForARefusal(t *testing.T) {
 	// (wireguard-go adds it after the send returns), and failed a pair that had gone direct.
 	far := b.endpoint(t)
 	sent0, got0 := a.nat.dataMessages(far)
-	if code, took := reply(netip.AddrPortFrom(b.addr, 7099).String()); code != 0x05 || took >= opts.DialTimeout {
-		t.Fatalf("a closed port on b's /128 replied 0x%02x after %v, want 0x05 (refused) inside the %v dial timeout", code, took, opts.DialTimeout)
+	if code, took := reply(netip.AddrPortFrom(b.addr, 7099).String()); code != 0x05 {
+		t.Fatalf("a closed port on b's /128 replied 0x%02x after %v, want 0x05 (refused)", code, took)
 	}
 	sent1, got1 := a.nat.dataMessages(far)
 	if sent1 == sent0 {
@@ -1150,7 +1388,13 @@ func TestDirectData_AQuietDecidedBeforeAReArmIsNotWritten(t *testing.T) {
 		if present, ka, _ := peerSection(t, a.tun, b.pubHex); !present || ka == "0" || ka == "" {
 			t.Fatalf("the re-arm did not leave a keepalive to protect (present %v, keepalive %q)", present, ka)
 		}
-		a.tun.quietDirectPeer(old, decided, demoting)
+		var dem *demotion
+		if demoting {
+			a.tun.mu.Lock()
+			dem = &demotion{lastHS: decided.lastHS, rx: decided.rx, silent: true}
+			a.tun.mu.Unlock()
+		}
+		a.tun.quietDirectPeer(old, decided, dem)
 		if present, ka, _ := peerSection(t, a.tun, b.pubHex); !present || ka == "0" || ka == "" {
 			t.Fatalf("demoting=%v: a quiet decided for the replaced entry was written onto the re-armed peer (keepalive %q)", demoting, ka)
 		}

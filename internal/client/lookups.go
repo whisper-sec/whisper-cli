@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/netip"
 	"net/url"
+	"strconv"
 	"strings"
 )
 
@@ -33,6 +34,25 @@ type IdentityLookup struct {
 	RCode     string `json:"rcode"`
 	Source    string `json:"source"`
 	ClientSrc string `json:"client_src"`
+	// SrcASN and SrcCC are the network the masked source belongs to: its origin AS number and
+	// two-letter country code. The server leaves out what it does not know: 0 and "".
+	SrcASN ASNumber `json:"src_asn"`
+	SrcCC  string   `json:"src_cc"`
+}
+
+// ASNumber is an AS number as the feed gives it. It reads 64500, "64500" and "AS64500"; anything
+// else is 0, unknown, because a detail nobody can read must not cost the caller the whole feed.
+type ASNumber uint32
+
+// UnmarshalJSON implements json.Unmarshaler. It never fails.
+func (a *ASNumber) UnmarshalJSON(b []byte) error {
+	s := strings.ToUpper(strings.TrimSpace(strings.Trim(string(b), `"`)))
+	n, err := strconv.ParseUint(strings.TrimPrefix(s, "AS"), 10, 32)
+	if err != nil {
+		n = 0
+	}
+	*a = ASNumber(n)
+	return nil
 }
 
 // IdentityLookups reads the feed for addr. since is passed through as the server takes it

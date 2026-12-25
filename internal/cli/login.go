@@ -18,6 +18,7 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/whisper-sec/whisper-cli/internal/client"
+	"github.com/whisper-sec/whisper-cli/internal/instcfg"
 	"github.com/whisper-sec/whisper-cli/internal/keychain"
 	"github.com/whisper-sec/whisper-cli/internal/secfile"
 )
@@ -44,7 +45,7 @@ func newLoginCmd() *cobra.Command {
 		Long: "Sign in to Whisper. With NO key argument on a terminal you can just press Enter to\n" +
 			"open " + hostOf(client.DefaultConsoleURL) + " in your browser and approve the login (the\n" +
 			"device flow, RFC 8628) - or paste an API key instead, which you can get at\n" +
-			client.APIKeysURL + ". Pass the key as an argument to skip\n" +
+			client.APIKeysURL + " for the public installation. Pass the key as an argument to skip\n" +
 			"the prompt entirely. The key is saved to the key file (mode 600) so every later\n" +
 			"command uses it with no further config, then verified with a quick op:list.\n\n" +
 			"  whisper login                 # press Enter to sign in via browser, or paste a key\n" +
@@ -117,7 +118,7 @@ func newLoginCmd() *cobra.Command {
 			// 3) --manual forces the bare key prompt (interactive) or errors with guidance.
 			if manual {
 				if !isInteractive() {
-					return usageErr("no key supplied - usage: whisper login <key> (get one at %s)", apiKeysURL())
+					return usageErr("no key supplied - usage: whisper login <key> (%s)", keyAdvice())
 				}
 				k, err := promptForKey()
 				if err != nil {
@@ -145,7 +146,10 @@ func newLoginCmd() *cobra.Command {
 			}
 
 			// 5) No TTY and no key: a clear, helpful error (never an opaque hang).
-			return usageErr("no key supplied - usage: whisper login <key>, or 'whisper login --web' to sign in via browser (get a key at %s)", apiKeysURL())
+			if keyFromOperator() { // the browser sign-in is refused there
+				return usageErr("no key supplied - usage: whisper login <key> (%s)", keyAdvice())
+			}
+			return usageErr("no key supplied - usage: whisper login <key>, or 'whisper login --web' to sign in via browser (%s)", keyAdvice())
 		},
 	}
 	cmd.Flags().BoolVar(&web, "web", false, "force the browser sign-in (device flow) - useful with no key on hand")
@@ -163,7 +167,11 @@ func newLoginCmd() *cobra.Command {
 // stdin mirrors promptForKey (the key-ladder last rung) so it behaves identically on a
 // terminal.
 func promptLoginChoice() (string, error) {
-	fmt.Fprintf(os.Stderr, "Press Enter to sign in at %s (opens your browser), or paste your API key: ", hostOf(effectiveConsoleURL()))
+	if keyFromOperator() {
+		fmt.Fprintf(os.Stderr, "Paste your API key (%s): ", keyAdvice())
+	} else {
+		fmt.Fprintf(os.Stderr, "Press Enter to sign in at %s (opens your browser), or paste your API key: ", hostOf(effectiveConsoleURL()))
+	}
 	sc := bufio.NewScanner(os.Stdin)
 	if sc.Scan() {
 		return strings.TrimSpace(sc.Text()), nil
@@ -189,6 +197,28 @@ func apiKeysURL() string {
 		return u + client.APIKeysPath
 	}
 	return client.APIKeysURL
+}
+
+// anotherInstallation reports whether this client is not known to belong to the public installation: it belongs to
+// another one, or its document was refused (Warning) and may be of another one too.
+func anotherInstallation() bool {
+	in := instcfg.Current()
+	return !in.IsPublic() || in.Warning != ""
+}
+
+// keyFromOperator reports whether a key comes from the operator of this installation and not from our console. A key of
+// the public console is of no use there, and it would be sent to that installation's server. A console named with
+// --console-url is the person's own choice and stays the one named.
+func keyFromOperator() bool {
+	return effectiveConsoleURL() == client.DefaultConsoleURL && anotherInstallation()
+}
+
+// keyAdvice says where a person gets a key. Every line that asks for one uses it.
+func keyAdvice() string {
+	if keyFromOperator() {
+		return "the operator of this installation makes one for you"
+	}
+	return "get one at " + apiKeysURL()
 }
 
 // hostOf is a console URL's bare host, for prose that names where to go ("sign in at
@@ -273,7 +303,7 @@ func readKeyStdin(r io.Reader) (string, error) {
 			return k, nil
 		}
 	}
-	return "", usageErr("no key on stdin - usage: echo {key} | whisper login - (get one at %s)", apiKeysURL())
+	return "", usageErr("no key on stdin - usage: echo {key} | whisper login - (%s)", keyAdvice())
 }
 
 // saveAndVerify writes the key to the key file (mode 600), or with --keychain to the login
@@ -281,7 +311,7 @@ func readKeyStdin(r io.Reader) (string, error) {
 // (fail-soft) - verification failure is reported but is not fatal.
 func saveAndVerify(key string) error {
 	if key == "" {
-		return usageErr("no key supplied - usage: whisper login <key> (get one at %s)", apiKeysURL())
+		return usageErr("no key supplied - usage: whisper login <key> (%s)", keyAdvice())
 	}
 	path := g.keyFile
 	if path == "" {
@@ -479,7 +509,7 @@ func newConfigCmd() *cobra.Command {
 				keyFile = client.DefaultKeyFile()
 			}
 			cfg := map[string]any{
-				"control_url": orVal(g.controlURL, client.DefaultControlURL),
+				"control_url": orVal(g.controlURL, client.DefaultControl()),
 				"monitor_url": orVal(g.monitorURL, client.DefaultMonitorURLs()[0]),
 				"rdap_url":    orVal(g.rdapURL, client.DefaultRDAPBase()),
 				"console_url": orVal(g.consoleURL, client.DefaultConsoleURL),

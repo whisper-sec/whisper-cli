@@ -4,6 +4,8 @@
 package tui
 
 import (
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -11,6 +13,7 @@ import (
 	"github.com/charmbracelet/huh"
 
 	"github.com/whisper-sec/whisper-cli/internal/client"
+	"github.com/whisper-sec/whisper-cli/internal/instcfg"
 	"github.com/whisper-sec/whisper-cli/internal/model"
 )
 
@@ -523,5 +526,34 @@ func TestPrettyAgentCard(t *testing.T) {
 	}
 	if strings.Contains(out, `"fqdn"`) {
 		t.Error("an empty fqdn should be omitted")
+	}
+}
+
+// Another installation's agent is looked up at that installation's RDAP: ours does not know it.
+func TestTheRDAPCardFollowsTheInstallation(t *testing.T) {
+	doc := filepath.Join(t.TempDir(), "installation.yaml")
+	const lab = "installation: { name: lab, base_domain: example.net }\nnetwork: { asn: 64496, agent_prefix: 2001:db8:a000::/35 }\n"
+	if err := os.WriteFile(doc, []byte(lab), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv(instcfg.EnvVar, doc)
+	instcfg.Reset()
+	t.Cleanup(instcfg.Reset)
+	if in := instcfg.Current(); in.IsPublic() || in.Warning != "" {
+		t.Fatalf("the document is not in effect: %+v", in)
+	}
+
+	a := newTestApp(t, 100, 30)
+	deepentui_seedAgents(a)
+	a.selected = 0
+	a.openRDAP()
+	if !strings.Contains(a.result, client.DefaultRDAPBase()+"/ip/") || strings.Contains(a.result, "whisper.online") {
+		t.Errorf("the RDAP card: %q", a.result)
+	}
+	want := strings.TrimPrefix(client.DefaultRDAPBase(), "https://") + "/ip"
+	for _, c := range newPalette(a).all {
+		if c.title == "RDAP lookup" && c.preview != want {
+			t.Errorf("the palette says %q, want %q", c.preview, want)
+		}
 	}
 }

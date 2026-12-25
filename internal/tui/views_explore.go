@@ -649,7 +649,7 @@ func (v *exploreView) jumpLand() tea.Cmd {
 	}
 	v.ov = ovNone
 	if v.keyless() {
-		v.app.setToast("live jump needs an API key (whisper login)", true)
+		v.app.setToast("live jump needs an API key ("+client.NoKeyAdvice("whisper login")+")", true)
 		return nil
 	}
 	push := v.deck.focus.Value != ""

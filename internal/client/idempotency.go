@@ -4,6 +4,7 @@
 package client
 
 import (
+	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"net/http"
@@ -72,6 +73,29 @@ func writeIdempotencyKey(op string, args map[string]any) string {
 		return "" // the node refuses the argument and says why; a different header would only add a conflict
 	}
 	return newIdempotencyKey()
+}
+
+// writeKeyCtx carries the key of one write that its caller may send more than once.
+type writeKeyCtx struct{}
+
+// NewWriteKey is a fresh key for WithWriteKey.
+func NewWriteKey() string { return newIdempotencyKey() }
+
+// WithWriteKey makes a write sent under ctx carry key as its Idempotency-Key, so the tries of one
+// write that a caller repeats itself, after an answer that never came, are one write to a server
+// that tells writes apart by that header. It is for one op with unchanged arguments; an
+// idempotency_key argument still goes first.
+func WithWriteKey(ctx context.Context, key string) context.Context {
+	return context.WithValue(ctx, writeKeyCtx{}, key)
+}
+
+// heldWriteKey is the key WithWriteKey put on ctx for this write, or "".
+func heldWriteKey(ctx context.Context, op string, args map[string]any) string {
+	if readOnlyOp(op) || callerIdempotencyKey(args) != "" {
+		return ""
+	}
+	k, _ := ctx.Value(writeKeyCtx{}).(string)
+	return k
 }
 
 // callerIdempotencyKey is the idempotency_key argument the caller gave, or "".

@@ -51,6 +51,8 @@ type pfOps interface {
 	Loaded(anchor string) bool
 	// MainRules is pf's main filter ruleset as `pfctl -s rules` prints it.
 	MainRules() (string, error)
+	// anchorReader is what else can let an echo out before the run's anchor.
+	anchorReader
 }
 
 // pfRecord is one run's record.
@@ -332,18 +334,24 @@ func (s pfState) load(pid int, start int64) (release func(), err error) {
 		undo()
 		return nil, &ICMPNotReachedError{Reach: why}
 	}
+	// Reached is not yet first: a translation rule with `pass`, or an anchor beside this one that pf
+	// evaluates earlier, can still let an echo out. Those are read too, and refuse the claim.
+	if why, err := echoPassedFirst(s.ops, pfAnchorParent, r.Anchor); why != PFReached {
+		undo()
+		return nil, &ICMPNotReachedError{Reach: why, Cause: err}
+	}
 	var once sync.Once
 	return func() { once.Do(undo) }, nil
 }
 
-// ErrICMPNotReached is load's answer when the run's anchor loaded and read back but pf's main ruleset
-// does not reach it, so no echo request would meet it. Nothing of the run's is left in pf. The run
+// ErrICMPNotReached is load's answer when the run's anchor loaded and read back but pf does not take
+// every echo request to it: the main ruleset does not reach it, or something pf asks first can pass one. Nothing of the run's is left in pf. The run
 // goes on, and says ICMP leaves from this host's address (DarwinEscapesFor).
 var ErrICMPNotReached = errors.New("enforce: ICMP echo is not refused")
 
 // ICMPNotReachedError is load's ErrICMPNotReached with what pf actually showed: errors.Is matches
-// ErrICMPNotReached, Reach names the cause (never PFReached), and Cause is the read error when the
-// main ruleset could not be read at all. The message is the observation, then the remedy where one
+// ErrICMPNotReached, Reach names the cause (never PFReached), and Cause is the read error when
+// pf's rules could not be read at all. The message is the observation, then the remedy where one
 // is known (PFReach.Advice).
 type ICMPNotReachedError struct {
 	Reach PFReach
@@ -380,12 +388,15 @@ func ICMPReachOf(err error) PFReach {
 }
 
 // ParseAnchors reads `pfctl -a <parent> -s Anchors`, one "<parent>/<name>" per line, into bare
-// names under parent.
+// names under parent. An empty parent is the top level, whose names pfctl prints alone.
 func ParseAnchors(out, parent string) []string {
+	if parent != "" {
+		parent += "/"
+	}
 	var names []string
 	for _, l := range strings.Split(out, "\n") {
 		l = strings.TrimSpace(l)
-		name, ok := strings.CutPrefix(l, parent+"/")
+		name, ok := strings.CutPrefix(l, parent)
 		if !ok || name == "" || strings.Contains(name, "/") {
 			continue
 		}

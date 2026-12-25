@@ -99,6 +99,8 @@ type agentPickOpts struct {
 	// beside the saved agent file). The enforced run, which runs as root, points it at the
 	// invoking user's file.
 	trustFile string
+	// wait rides out a control API that is away for a moment; nil fails at once, as before.
+	wait *controlWait
 }
 
 // agentPick is the decision. sel is what op:connect understands (a /128 or an id); it is empty
@@ -138,9 +140,7 @@ func pickAgent(c *client.Client, o agentPickOpts) (agentPick, error) {
 
 	// 1. --agent.
 	if agent != "" {
-		cx, cancel := ctx()
-		sel, err := resolveAgentArg(c, cx, agent, false, o.agentFile)
-		cancel()
+		sel, err := resolveAgentWaiting(o.wait, c, agent, false, o.agentFile)
 		if err != nil {
 			return agentPick{}, err
 		}
@@ -158,7 +158,7 @@ func pickAgent(c *client.Client, o agentPickOpts) (agentPick, error) {
 		return p
 	}
 	if o.create || name != "" {
-		choices, err := listForPick(c)
+		choices, err := listForPick(o.wait, c)
 		if err != nil {
 			return agentPick{}, err
 		}
@@ -196,9 +196,7 @@ func pickAgent(c *client.Client, o agentPickOpts) (agentPick, error) {
 		switch {
 		case derr == nil:
 			if v := strings.TrimSpace(cfg.Agent); v != "" {
-				cx, cancel := ctx()
-				sel, err := resolveAgentArg(c, cx, v, false, o.agentFile)
-				cancel()
+				sel, err := resolveAgentWaiting(o.wait, c, v, false, o.agentFile)
 				if err != nil {
 					return agentPick{}, err
 				}
@@ -239,7 +237,7 @@ func pickAgent(c *client.Client, o agentPickOpts) (agentPick, error) {
 		return agentPick{}, serr
 	}
 	if saved != "" {
-		sel, savedName, err := resolveSavedAgent(c, saved, o.agentFile)
+		sel, savedName, err := resolveSavedAgent(o.wait, c, saved, o.agentFile)
 		if err != nil {
 			return agentPick{}, err
 		}
@@ -269,7 +267,7 @@ func pickAgent(c *client.Client, o agentPickOpts) (agentPick, error) {
 	choices := listed
 	if choices == nil {
 		var err error
-		if choices, err = listForPick(c); err != nil {
+		if choices, err = listForPick(o.wait, c); err != nil {
 			return agentPick{identityGone: gone}, err
 		}
 	}
@@ -408,13 +406,13 @@ func (e *registerRefusedError) Unwrap() error { return e.usage }
 // so the note can say it. A saved /128 is checked against the listing exactly as resolveAgentArg
 // checks it (a listing that cannot be fetched keeps the selector, a /128 the account does not have
 // is staleSavedAgent's), reading the name off the row it matched.
-func resolveSavedAgent(c *client.Client, saved, agentFile string) (sel, name string, err error) {
-	cx, cancel := ctx()
-	defer cancel()
+func resolveSavedAgent(w *controlWait, c *client.Client, saved, agentFile string) (sel, name string, err error) {
 	if !looksLikeV6(saved) {
-		sel, err = resolveAgentArg(c, cx, saved, true, agentFile)
+		sel, err = resolveAgentWaiting(w, c, saved, true, agentFile)
 		return sel, agentNameFor(saved, sel), err
 	}
+	cx, cancel := ctx()
+	defer cancel()
 	choices, known := accountAgents(c, cx, saved)
 	if !known {
 		sel, err = staleSavedAgent(saved, agentFile, choices)
@@ -504,16 +502,27 @@ func nameTakenError(name string) error {
 
 // listForPick is the one listing a decision reads. A listing that did not answer refuses: it
 // cannot tell an existing agent from a free name.
-func listForPick(c *client.Client) ([]agentChoice, error) {
-	cx, cancel := ctx()
-	defer cancel()
-	return listAgents(c, cx)
+func listForPick(w *controlWait, c *client.Client) (choices []agentChoice, err error) {
+	err = w.do(func(cx context.Context) (lerr error) {
+		choices, lerr = listAgents(c, cx)
+		return lerr
+	})
+	return choices, err
+}
+
+// resolveAgentWaiting is resolveAgentArg, asked again while the control API is away.
+func resolveAgentWaiting(w *controlWait, c *client.Client, sel string, fromFile bool, agentFile string) (resolved string, err error) {
+	err = w.do(func(cx context.Context) (rerr error) {
+		resolved, rerr = resolveAgentArg(c, cx, sel, fromFile, agentFile)
+		return rerr
+	})
+	return resolved, err
 }
 
 // mintForPick creates the agent called name and, when this host had no saved agent, saves it so
 // the next command on this host binds the same one.
 func mintForPick(c *client.Client, o agentPickOpts, name string, choices []agentChoice, hostDefault, savedGone bool) (agentPick, error) {
-	created, err := mintAgent(c, name, o.email, len(choices) != 0)
+	created, err := mintAgentWaiting(o.wait, c, name, o.email, len(choices) != 0)
 	if err != nil {
 		return agentPick{}, err
 	}
@@ -560,18 +569,43 @@ func mintForPick(c *client.Client, o agentPickOpts, name string, choices []agent
 // bind an existing agent under a new name, the takeover again. There op:register mints instead,
 // and a key that may not register is refused, never quietly given an existing agent.
 func mintAgent(c *client.Client, name, email string, accountHasAgents bool) (agentChoice, error) {
+	return mintAgentWaiting(nil, c, name, email, accountHasAgents)
+}
+
+// mintAgentWaiting is mintAgent, asked again while the control API is away. Neither call can make
+// a second agent. op:identity answers one key with one /128. op:register is one write to the
+// server however often it is sent, because every try carries the same arguments and the same
+// Idempotency-Key header: a server tells registers apart by that header or, before it read one, by
+// the account and the exact arguments. A repeat of a call that did arrive gets the agent it made,
+// or a 409 naming it. The key goes in the header only: as an argument it would change those exact
+// arguments.
+func mintAgentWaiting(w *controlWait, c *client.Client, name, email string, accountHasAgents bool) (agentChoice, error) {
 	if !accountHasAgents {
-		return createAgentWithContact(c, name, email)
+		return createAgentWaiting(w, c, name, email)
 	}
 	args := map[string]any{"label": name}
 	if e := strings.TrimSpace(email); e != "" {
 		args["contact_email"] = e
 	}
-	cx, cancel := ctx()
-	defer cancel()
-	env, err := mintVia(cx, c, args)
-	if err == nil {
-		err = envelopeError(env)
+	var env *client.Envelope
+	key := client.NewWriteKey()
+	arrived := false // an earlier try may have reached the server, whatever became of its reply
+	var err error
+	for again := true; again; {
+		cx, cancel := w.ctx()
+		env, err = mintVia(client.WithWriteKey(cx, key), c, args)
+		cancel()
+		if err == nil {
+			err = envelopeError(env)
+		}
+		if arrived {
+			if made, ok := agentMadeBefore(err, name); ok {
+				return made, nil
+			}
+			err = stillRegistering(err)
+		}
+		arrived = arrived || client.MayHaveArrived(err)
+		again, err = w.next(err)
 	}
 	if err != nil {
 		if pe, ok := client.AsProblem(err); ok && isScopeRefusal(pe) {
@@ -598,6 +632,33 @@ func mintAgent(c *client.Client, name, email string, accountHasAgents bool) (age
 	}
 	return ch, nil
 }
+
+// agentMadeBefore reads the 409 that answers a repeated register whose first try did arrive: it
+// names the agent that try made. It is not called born: the reply that would have said so was
+// lost, and the 409 cannot tell this host's try from another host's identical one made in the same
+// moment, so this host's key is not published for it on a guess.
+func agentMadeBefore(err error, name string) (agentChoice, bool) {
+	pe, ok := client.AsProblem(err)
+	if !ok || pe.Title != "ALREADY_REGISTERED" || firstNonBlank(pe.Address, pe.Agent) == "" {
+		return agentChoice{}, false
+	}
+	return agentChoice{name: name, addr: pe.Address, id: pe.Agent}, true
+}
+
+// stillRegistering turns the 409 that says the first try is still being carried out into the
+// absent answer it is, so the wait goes on until the server names the agent.
+func stillRegistering(err error) error {
+	if pe, ok := client.AsProblem(err); ok && (pe.Title == "REGISTER_IN_PROGRESS" || pe.Title == "IDEMPOTENCY_IN_PROGRESS") {
+		return &registerUnfinishedError{problem: pe}
+	}
+	return err
+}
+
+// registerUnfinishedError is that answer, given to a try whose predecessor may have arrived.
+type registerUnfinishedError struct{ problem *client.ProblemError }
+
+func (e *registerUnfinishedError) Error() string { return e.problem.Error() }
+func (e *registerUnfinishedError) Unwrap() error { return e.problem }
 
 // mintVia is op:register, a seam for tests.
 var mintVia = func(cx context.Context, c *client.Client, args map[string]any) (*client.Envelope, error) {

@@ -10,8 +10,11 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/url"
 	"strings"
 	"time"
+
+	"github.com/whisper-sec/whisper-cli/internal/instcfg"
 )
 
 // device.go implements the CLIENT half of the OAuth 2.0 Device Authorization Grant
@@ -113,6 +116,9 @@ func DeviceHTTPClient() *http.Client {
 // call. A non-2xx or malformed reply yields a clear *ProblemError, never a panic.
 func DeviceAuthorize(ctx context.Context, hc *http.Client, consoleURL string) (*DeviceAuth, error) {
 	base := consoleBase(consoleURL)
+	if err := consoleIsOurs(base); err != nil {
+		return nil, err
+	}
 	if hc == nil {
 		hc = DeviceHTTPClient()
 	}
@@ -143,6 +149,9 @@ func DeviceAuthorize(ctx context.Context, hc *http.Client, consoleURL string) (*
 // polling until the deadline) so a momentary blip never aborts an otherwise-fine login.
 func PollDeviceToken(ctx context.Context, hc *http.Client, consoleURL, deviceCode string, interval, deadline time.Duration) (string, error) {
 	base := consoleBase(consoleURL)
+	if err := consoleIsOurs(base); err != nil {
+		return "", err
+	}
 	if hc == nil {
 		hc = DeviceHTTPClient()
 	}
@@ -257,6 +266,19 @@ func devicePostJSON(ctx context.Context, hc *http.Client, url string, payload ma
 			Detail: fmt.Sprintf("the console returned HTTP %d for the device login request", resp.StatusCode)}
 	}
 	return raw, nil
+}
+
+// consoleIsOurs refuses a browser sign-in at another installation's console: the key it hands out would be that one's.
+func consoleIsOurs(base string) error {
+	u, err := url.Parse(base)
+	if err != nil {
+		return err
+	}
+	if err := instcfg.Current().Refuses(u.Hostname()); err != nil {
+		return &ProblemError{Status: 400, Title: "no sign-in page for this installation",
+			Detail: "browser sign-in is not part of this installation; give the key its operator made for you: whisper login {key} (" + err.Error() + ")"}
+	}
+	return nil
 }
 
 // consoleBase normalises the console URL: trim a trailing slash; empty -> the default.

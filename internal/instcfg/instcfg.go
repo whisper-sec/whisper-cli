@@ -50,7 +50,7 @@ var (
 	publicServicePrefix = netip.MustParsePrefix("2a04:2a01:0:53::/64")
 )
 
-// The agent block's length bounds, the server's rule V6: long enough to route, and short
+// The agent block's length bounds, the same as the server's: long enough to route, and short
 // enough that a /64 service net and the identity space fit below it.
 const (
 	minAgentBits = 16
@@ -70,6 +70,8 @@ type Installation struct {
 	Service netip.Prefix `json:"service_prefix,omitzero"`
 	// RDAPHost is hosts.rdap, rdap.<base> when the document does not state it.
 	RDAPHost string `json:"rdap_host"`
+	// DoHHost is hosts.doh, doh.<base> when the document does not state it.
+	DoHHost string `json:"doh_host"`
 	// Source says where the value came from: "built-in", "env <path>", "enrolment <path>"
 	// or "managed <path>".
 	Source string `json:"source"`
@@ -88,6 +90,7 @@ func Public() Installation {
 		InfraPrefix: publicInfraPrefix,
 		Service:     publicServicePrefix,
 		RDAPHost:    "rdap.whisper.online",
+		DoHHost:     "doh.whisper.online",
 		Source:      "built-in",
 	}
 }
@@ -95,12 +98,57 @@ func Public() Installation {
 // IsPublic reports whether this is the public installation: every value the client uses equals
 // the built-in public one. A document that only calls itself public, with another backend or
 // other blocks, is not; where the value came from (Source, Warning) does not matter.
-func (i Installation) IsPublic() bool {
-	p := Public()
+func (i Installation) IsPublic() bool { return i.Same(Public()) }
+
+// Same reports whether the two state the same values, wherever each was read from.
+func (i Installation) Same(p Installation) bool {
 	return i.Name == p.Name && i.BaseDomain == p.BaseDomain && slices.Equal(i.Nameservers, p.Nameservers) &&
-		i.AgentPrefix == p.AgentPrefix && i.InfraPrefix == p.InfraPrefix && i.ServicePrefix() == p.Service &&
-		i.RDAPHost == p.RDAPHost
+		i.AgentPrefix == p.AgentPrefix && i.InfraPrefix == p.InfraPrefix && i.ServicePrefix() == p.ServicePrefix() &&
+		i.RDAPHost == p.RDAPHost && i.DoHHost == p.DoHHost
 }
+
+// Document is the file this installation was read from when that file is this account's own choice, by the environment
+// or by enrolment. It is "" for the public installation and for the managed setting, which every account reads itself.
+func (i Installation) Document() string {
+	if how, path, _ := strings.Cut(i.Source, " "); !i.IsPublic() && (how == "env" || how == "enrolment") {
+		return path
+	}
+	return ""
+}
+
+// InProfile is the installation that an account whose enrolment file is userFile is in, with no environment set.
+func InProfile(userFile string) Installation {
+	mu.Lock()
+	defer mu.Unlock()
+	return resolve("", userFile, managedPath)
+}
+
+// Owns reports whether host is one this installation names: a name under its domain, one of its servers, an address in
+// its blocks, or this machine. Nothing but this machine is owned while a configured document is refused (Warning): the
+// public installation stands in for it then, and must not be handed the key of another.
+func (i Installation) Owns(host string) bool {
+	host = strings.Trim(normDomain(host), "[]")
+	if a, err := netip.ParseAddr(host); err == nil {
+		return a.IsLoopback() || i.Warning == "" && (i.AgentPrefix.Contains(a) || i.InfraPrefix.Contains(a))
+	}
+	return host == "localhost" || i.Warning == "" &&
+		(host == i.RDAPHost || host == i.DoHHost || strings.HasSuffix("."+host, "."+i.BaseDomain) || slices.Contains(i.Nameservers, host))
+}
+
+// Refuses is the reason a credential may not go to host, and nil when it may. The public installation, whose services
+// have several domains, refuses none.
+func (i Installation) Refuses(host string) error {
+	if i.IsPublic() && i.Warning == "" || i.Owns(host) {
+		return nil
+	}
+	if i.Warning != "" {
+		return fmt.Errorf("%w %s: %s", ErrOutside, host, i.Warning)
+	}
+	return fmt.Errorf("%w %s: this machine belongs to installation %s, whose first server is %s", ErrOutside, host, i.Name, i.Backend())
+}
+
+// ErrOutside is a credential on its way to a host outside the installation.
+var ErrOutside = errors.New("no key is sent to")
 
 // Backend is the host the client reports to first: the installation's first nameserver.
 func (i Installation) Backend() string {
@@ -350,6 +398,12 @@ func Parse(data []byte) (Installation, error) {
 		inst.RDAPHost = "rdap." + inst.BaseDomain
 	} else if !validDomain(inst.RDAPHost) {
 		return Installation{}, fmt.Errorf("hosts.rdap %q is not a host name", inst.RDAPHost)
+	}
+	inst.DoHHost = normDomain(scalar(section(top, "hosts"), "doh"))
+	if inst.DoHHost == "" {
+		inst.DoHHost = "doh." + inst.BaseDomain
+	} else if !validDomain(inst.DoHHost) {
+		return Installation{}, fmt.Errorf("hosts.doh %q is not a host name", inst.DoHHost)
 	}
 	return inst, nil
 }

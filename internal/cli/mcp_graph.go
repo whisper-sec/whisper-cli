@@ -168,7 +168,7 @@ func mcpGraphClient() (*client.Client, mcpToolResult, bool) {
 		return nil, mcpErr(err.Error()), false
 	}
 	if c.Credential().IsZero() {
-		return nil, mcpErr(mcpNoKeyErr), false
+		return nil, mcpErr(mcpNoKeyErr()), false
 	}
 	return c, mcpToolResult{}, true
 }

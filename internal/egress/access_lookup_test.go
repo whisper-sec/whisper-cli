@@ -115,6 +115,28 @@ func TestGateSlotFreedWithinTheWaitAdmitsTheOwner(t *testing.T) {
 	}
 }
 
+// TestGateAFreeSlotIsTakenEvenWhenTheWaitIsOver: on a starved host the goroutine reaches the select
+// after its own timer ran out, with a slot free and the timer ready together. The select picks
+// between them at random, so half of these would refuse the holder's only client as load.
+// A closed channel is that timer, with no clock and no load in the test.
+func TestGateAFreeSlotIsTakenEvenWhenTheWaitIsOver(t *testing.T) {
+	over := make(chan time.Time)
+	close(over)
+	var g gate
+	for i := 0; i < 1000; i++ {
+		if !g.acquireLookupBy(over) {
+			t.Fatalf("try %d gave up with every lookup slot free", i)
+		}
+		g.releaseLookup()
+	}
+	// The bound still holds: with every slot taken, a wait that is over is a refusal.
+	release := holdAllLookupSlots(t, &g)
+	defer release()
+	if g.acquireLookupBy(over) {
+		t.Fatalf("a lookup ran beside the %d that the cap allows", lookupMax)
+	}
+}
+
 // startCountingLookup replaces the reader with one that misses its first `misses` calls after
 // the self-test and then names `who`, and starts a proxy over it whose self-test succeeded.
 func startCountingLookup(t *testing.T, holder, who peerid.ID, misses int32) (*Proxy, *int32) {
@@ -263,6 +285,65 @@ func TestSelfTestThatNamesTheWrongUserIsNotRetried(t *testing.T) {
 	}
 	if n := atomic.LoadInt32(&calls); n != 1 {
 		t.Fatalf("self-test lookups = %d, want 1: a wrong answer is an answer, not a miss", n)
+	}
+}
+
+// tupleConn is an accepted connection as classify sees one: two addresses.
+type tupleConn struct {
+	net.Conn
+	client, server netip.AddrPort
+}
+
+func (c tupleConn) RemoteAddr() net.Addr { return net.TCPAddrFromAddrPort(c.client) }
+func (c tupleConn) LocalAddr() net.Addr  { return net.TCPAddrFromAddrPort(c.server) }
+
+// TestGateAClientOnASelfTestPortIsLookedUp: the kernel hands a self-test dial's port to a later
+// client of the same forwarder, on Linux after a second. That client is the holder's own and was
+// refused unasked for thirty seconds, because the tuple still stood for the self-test.
+func TestGateAClientOnASelfTestPortIsLookedUp(t *testing.T) {
+	selfDial := netip.MustParseAddrPort("127.0.0.1:1") // no port the kernel hands out
+	for _, tc := range []struct {
+		name string
+		// the self-test's dial, recorded and served in either order
+		serve func(t *testing.T, p *Proxy, classify func() peerClass)
+	}{
+		{"recorded, then served", func(t *testing.T, p *Proxy, classify func() peerClass) {
+			p.gate.noteSelfConn(selfDial)
+			if got := classify(); got != peerUnknown {
+				t.Fatalf("the self-test's own dial read as class %d, want %d", got, peerUnknown)
+			}
+		}},
+		{"served, then recorded", func(t *testing.T, p *Proxy, classify func() peerClass) {
+			p.gate.mu.Lock()
+			p.gate.selfTesting, p.gate.identityOK = true, false
+			p.gate.mu.Unlock()
+			if got := classify(); got != peerUnknownUntrusted {
+				t.Fatalf("a client during the self-test read as class %d, want %d", got, peerUnknownUntrusted)
+			}
+			p.gate.noteSelfConn(selfDial)
+			p.gate.mu.Lock()
+			p.gate.selfTesting, p.gate.identityOK = false, true
+			p.gate.mu.Unlock()
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p, calls := startCountingLookup(t, "u:1000", "u:1000", 0)
+			conn := tupleConn{client: selfDial, server: netip.MustParseAddrPort(p.Addr())}
+			classify := func() peerClass {
+				c, _ := p.classify(conn, Access{Mode: ShareOwner})
+				return c
+			}
+			tc.serve(t, p, classify)
+			if n := atomic.LoadInt32(calls); n != 0 {
+				t.Fatalf("the self-test's own dial was looked up %d times", n)
+			}
+			if busy, miss, untrusted := p.UnidentifiedPeers(); busy+miss+untrusted != 0 {
+				t.Fatalf("the self-test's own dial was counted: %d %d %d", busy, miss, untrusted)
+			}
+			if got := classify(); got != peerOwner {
+				t.Fatalf("the holder's client on the self-test's old port read as class %d, want the owner (%d)", got, peerOwner)
+			}
+		})
 	}
 }
 

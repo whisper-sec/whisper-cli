@@ -410,8 +410,13 @@ func TestPolicyViewFrame(t *testing.T) {
 // TestMaskKeyNeverLeaks pins the privacy contract: the mask keeps only a recognisable
 // prefix + the last 4, never the middle of the key, and degrades sanely at every length.
 func TestMaskKeyNeverLeaks(t *testing.T) {
+	testenv.HermeticHome(t)
 	if got := maskKey(""); got != "(none - run: whisper login)" {
 		t.Errorf("empty key hint wrong: %q", got)
+	}
+	t.Setenv(client.NoKeyFileEnv, "1")
+	if got := maskKey(""); got != "(none - put a key in WHISPER_API_KEY ("+client.NoKeyFileEnv+" is set))" {
+		t.Errorf("with the key file off the hint must not send anyone to sign in: %q", got)
 	}
 	if got := maskKey("short"); got != "•••••" {
 		t.Errorf("a short key masks fully: %q", got)

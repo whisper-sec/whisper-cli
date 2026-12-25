@@ -5,6 +5,8 @@ package cli
 
 import (
 	"bytes"
+	"errors"
+	"math"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -52,20 +54,43 @@ func TestRulePackKeygenSignVerifyRoundTrip(t *testing.T) {
 	packOut := filepath.Join(dir, "pack.json")
 	out.Reset()
 	now := time.Unix(1_800_000_000, 0)
-	if err := runRulePackSign(&out, pack, keyPath, packOut, 0, now); err != nil {
+	if err := runRulePackSign(&out, pack, keyPath, packOut, rulepack.Release{Account: "acct-a", Epoch: 1, Published: now}); err != nil {
 		t.Fatal(err)
 	}
 	raw, _ := os.ReadFile(packOut)
-	pinned := parsePinnedRulePackKeys([]string{m[1]})
+	pinned, _ := rulepack.ParseKeys([]string{m[1]})
 	p, err := rulepack.Verify(raw, rulepack.NewTrustedKeys(pinned...))
 	if err != nil {
 		t.Fatalf("the signed pack does not verify against the printed key: %v", err)
 	}
-	if p.Manifest.Version != 1_800_000_000 || len(p.Files) != 2 {
-		t.Fatalf("pack: v%d %d files", p.Manifest.Version, len(p.Files))
+	if p.Manifest.Version != 1_800_000_000 || p.Manifest.Epoch != 1 || p.Manifest.Audience != "acct-a" || len(p.Files) != 2 {
+		t.Fatalf("pack: %+v", p.Manifest)
 	}
-	if !strings.Contains(out.String(), "signed v1800000000") {
+	if !strings.Contains(out.String(), "signed v1800000000 (epoch 1) for acct-a") {
 		t.Fatalf("sign output: %s", out.String())
+	}
+
+	// A version a sensor would refuse is refused here, and nothing is written.
+	if err := os.Remove(packOut); err != nil {
+		t.Fatal(err)
+	}
+	for _, v := range []uint64{1_800_000_000 + 24*60*60 + 1, 1_800_000_000_000, math.MaxUint64} {
+		if err := runRulePackSign(&out, pack, keyPath, packOut, rulepack.Release{Account: "acct-a", Epoch: 1, Version: v, Published: now}); !errors.Is(err, rulepack.ErrFuture) {
+			t.Errorf("--version %d: %v, want ErrFuture", v, err)
+		}
+	}
+	if err := runRulePackSign(&out, pack, keyPath, packOut, rulepack.Release{Account: "acct-a", Published: now}); !errors.Is(err, rulepack.ErrMalformed) {
+		t.Errorf("--epoch 0: %v, want ErrMalformed", err)
+	}
+	// No account, no pack: the error says where to find it.
+	if err := runRulePackSign(&out, pack, keyPath, packOut, rulepack.Release{Epoch: 1, Published: now}); err == nil || !strings.Contains(err.Error(), "whisper whoami") {
+		t.Errorf("no --account: %v", err)
+	}
+	if err := runRulePackSign(&out, pack, keyPath, packOut, rulepack.Release{Account: "a/b", Epoch: 1, Published: now}); !errors.Is(err, rulepack.ErrAccount) {
+		t.Errorf("--account a/b: %v, want ErrAccount", err)
+	}
+	if _, err := os.Stat(packOut); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("a refused pack was written: %v", err)
 	}
 }
 
@@ -76,15 +101,16 @@ func TestRulePackSignRefusesEmptyAndBadKey(t *testing.T) {
 	if err := runRulePackKeygen(&out, keyPath, ""); err != nil {
 		t.Fatal(err)
 	}
-	if err := runRulePackSign(&out, dir, keyPath, filepath.Join(dir, "p.json"), 0, time.Now()); err == nil || !strings.Contains(err.Error(), "no sigma") {
+	someone := rulepack.Release{Account: "acct-a", Epoch: 1, Published: time.Now()}
+	if err := runRulePackSign(&out, dir, keyPath, filepath.Join(dir, "p.json"), someone); err == nil || !strings.Contains(err.Error(), "no sigma") {
 		t.Fatalf("empty dir: %v", err)
 	}
 	bad := filepath.Join(dir, "bad.key")
 	_ = os.WriteFile(bad, []byte("not pem"), 0o600)
-	if err := runRulePackSign(&out, dir, bad, filepath.Join(dir, "p.json"), 0, time.Now()); err == nil {
+	if err := runRulePackSign(&out, dir, bad, filepath.Join(dir, "p.json"), someone); err == nil {
 		t.Fatalf("bad key accepted")
 	}
-	if err := runRulePackSign(&out, dir, filepath.Join(dir, "missing.key"), filepath.Join(dir, "p.json"), 0, time.Now()); err == nil || !strings.Contains(err.Error(), "whisper rulepack keygen") {
+	if err := runRulePackSign(&out, dir, filepath.Join(dir, "missing.key"), filepath.Join(dir, "p.json"), someone); err == nil || !strings.Contains(err.Error(), "whisper rulepack keygen") {
 		t.Fatalf("missing key: %v", err)
 	}
 }

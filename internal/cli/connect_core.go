@@ -158,7 +158,7 @@ func connectTierEnvelope(cx context.Context, c *client.Client, base map[string]a
 	if !isWireGuardTier(tier) {
 		delete(args, "adopt_identity_key") // an adopt names the routed tier's key; no other tier has one
 	}
-	wgKey, err := prepareWireGuard(tier, args)
+	wgKey, err := wireGuardKey(cx, tier, args)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -186,12 +186,33 @@ func connectTierEnvelope(cx context.Context, c *client.Client, base map[string]a
 	}()
 	keys.holdUnderlay()
 	keys.declareUnderlay(args)
+	if plan != nil && plan.unread != nil {
+		// The control API was away when the birth read its history. The connect without the key says
+		// whether it still is: then the birth stands and the next try offers it again; if it is back,
+		// the agent connects now and the key is kept on this host.
+		bare := withoutBirth(args)
+		keys.identity = nil
+		env, berr := connectWithSelfHeal(cx, c, bare, keys, tier)
+		if berr != nil {
+			return nil, nil, berr
+		}
+		declineBirth(args, idKey, refusalCode(plan.unread), "its key history could not be read ("+plan.unread.Error()+")", true)
+		settleIdentity(bare, env.Result, keys)
+		settleChain(cx, c, env.Result, keys)
+		return env, keys, nil
+	}
 	env, err := connectWithSelfHeal(cx, c, args, keys, tier)
+	if birthAttempt(args, idKey) {
+		noteBirthSent(agentArg(args), err)
+	}
 	if err != nil {
 		env, err = resignHostedAdopt(cx, c, args, keys, plan, tier, err)
 	}
 	if err == nil {
 		env, err = settleAdopt(cx, c, args, keys, env, plan, tier)
+	}
+	if birthAttempt(args, idKey) {
+		noteBirthSent(agentArg(args), err) // a resend in either step can lose its reply too
 	}
 	if err != nil && birthAttempt(args, idKey) {
 		// The birth pin is a bonus, never a condition: a box that will not publish the key now (a
@@ -205,10 +226,18 @@ func connectTierEnvelope(cx context.Context, c *client.Client, base map[string]a
 			}
 			// A 4xx is a refusal that recorded nothing, so the key goes. An answer from 500 up may come
 			// from a proxy in front of a service that did record it, so the key is kept on this host.
-			declineBirth(args, idKey, refusalCode(pe), why, pe.Status >= 500)
+			bare := withoutBirth(args)
 			keys.identity = nil
-			plan = nil
-			env, err = connectWithSelfHeal(cx, c, args, keys, tier)
+			var bareErr error
+			env, bareErr = connectWithSelfHeal(cx, c, bare, keys, tier)
+			if controlIsAway(bareErr) {
+				// The control API is away altogether, so this said nothing about the key. The birth
+				// stands, and the next try sends it again.
+				keys.identity = idKey
+				return nil, nil, bareErr
+			}
+			declineBirth(args, idKey, refusalCode(pe), why, pe.Status >= 500)
+			args, plan, err = bare, nil, bareErr
 		}
 	}
 	if err != nil {
@@ -217,6 +246,31 @@ func connectTierEnvelope(cx context.Context, c *client.Client, base map[string]a
 	settleIdentity(args, env.Result, keys)
 	settleChain(cx, c, env.Result, keys)
 	return env, keys, nil
+}
+
+// oneWireGuardKey keeps the WireGuard key of a command's first try for the tries after it. An
+// enforced run's peer is exclusive to its key at the box, so a try with another key would be refused
+// by the peer an earlier one made when only its reply was lost.
+type oneWireGuardKey struct{ kp *wgtun.Keypair }
+
+type oneWireGuardKeyCtx struct{}
+
+func (k *oneWireGuardKey) on(cx context.Context) context.Context {
+	return context.WithValue(cx, oneWireGuardKeyCtx{}, k)
+}
+
+// wireGuardKey is prepareWireGuard, or the key the command holds for all its tries.
+func wireGuardKey(cx context.Context, tier string, args map[string]any) (*wgtun.Keypair, error) {
+	held, _ := cx.Value(oneWireGuardKeyCtx{}).(*oneWireGuardKey)
+	if held != nil && held.kp != nil && isWireGuardTier(tier) {
+		args["public_key"] = held.kp.PublicKeyBase64
+		return held.kp, nil
+	}
+	kp, err := prepareWireGuard(tier, args)
+	if held != nil && err == nil {
+		held.kp = kp
+	}
+	return kp, err
 }
 
 // storeAdoptedKey stores a key --adopt-key minted under the handle it was minted for, unless the
@@ -249,9 +303,19 @@ func connectWithSelfHeal(cx context.Context, c *client.Client, args map[string]a
 	if keys != nil {
 		idKey = keys.identity
 	}
+	if c != nil {
+		proveWgKey(args, keys, c.Credential().Value, time.Now())
+	}
 	env, err := connectOnce(cx, c, args)
 	if err != nil {
 		return nil, err
+	}
+	if perr := envelopeError(env); perr != nil && dropWgKeyProof(perr, args, keys) {
+		// before the heals below, so each of them still has its one resend
+		debugf("tier %s: the service did not take the WireGuard key proof (%v); connecting without it", tier, perr)
+		if env, err = connectOnce(cx, c, args); err != nil {
+			return nil, err
+		}
 	}
 	// Check ONLY for a control-plane error here - never the shared --json envelope dump:
 	// the raw op:connect result carries the et_ bearer / minted WG private key, so dumping
@@ -321,6 +385,12 @@ func negotiateConnect(parent context.Context, c *client.Client, base map[string]
 		// quietly without its routed /128 or its adopted key: say it instead.
 		return nil, wgErr
 	}
+	if _, away := client.ControlAway(wgErr); away && client.NeverSent(wgErr) && !errors.Is(wgCtx.Err(), context.DeadlineExceeded) {
+		// The control API refused the connection. Tier 1.5 needs the same API, so asking there at
+		// once either fails the same way or, when the server comes back in that instant, lands the
+		// session on the lesser tier for no reason of its own.
+		return nil, wgErr
+	}
 	wgFail := &autoTierFailure{tier: tierWireGuard, err: wgErr}
 	debugf("auto tier: %s - downgrading to %s", wgFail, tierSocks5)
 	sess, sErr := connectTierAttempt(parent, c, base, tierSocks5, sel, port)
@@ -368,9 +438,15 @@ func bothTiersFailed(wg, s5 *autoTierFailure) error {
 	if wg.err != nil && s5.err != nil && wg.err.Error() == s5.err.Error() {
 		return s5.err
 	}
-	return &client.ProblemError{Status: 502, Detail: fmt.Sprintf(
+	both := &client.ProblemError{Status: 502, Detail: fmt.Sprintf(
 		"couldn't connect on any tier (wireguard: %s; socks5: %s) - check your network and API key, then try `whisper connect` again",
 		friendlyAttemptErr(wg.err), friendlyAttemptErr(s5.err))}
+	if _, away := client.ControlAway(wg.err); away {
+		if why, still := client.ControlAway(s5.err); still {
+			return client.MarkAway(both, why) // the control API is away, however each attempt met it
+		}
+	}
+	return both
 }
 
 // landedTierNote is the short, honest label for the tier AUTO negotiation landed on -
@@ -475,15 +551,16 @@ var prepareIdentityKey = func(tier string, args map[string]any, handle string) (
 		return kp, nil
 	}
 	if isAddr {
+		if kp := newbornKey(addr.String()); kp != nil {
+			// An agent this command just created: no other host holds it, so this host's key is
+			// its birth pin, asked for by name, and asked for again by a later try until the service
+			// has published or refused it. If the box refuses the adopt, connectTierEnvelope connects
+			// without it.
+			args["identity_public_key"] = kp.MarshalSPKIBase64()
+			args["adopt_identity_key"] = true
+			return kp, nil
+		}
 		if lerr != nil {
-			if kp := newbornKey(addr.String()); kp != nil {
-				// An agent this command just created: no other host holds it, so this host's key is
-				// its birth pin, asked for by name. On success settleIdentity stores the key under the
-				// /128; if the box refuses the adopt, connectTierEnvelope connects without it.
-				args["identity_public_key"] = kp.MarshalSPKIBase64()
-				args["adopt_identity_key"] = true
-				return kp, nil
-			}
 			// The normal state for a hosted identity addressed by its /128, so a diagnostic, not a note.
 			debugf("no identity key for %s on this host; its published TLSA/SSHFP/OPENPGPKEY are unchanged. "+
 				"To publish this host's key, run `whisper connect --adopt-key`.", addr)
@@ -752,6 +829,10 @@ type connectKeys struct {
 	// live is the tunnel this session runs on. A check-in that leaves it in place declares the
 	// port it holds now, read back from its device, not a number remembered from its connect.
 	live listenPorter
+
+	// wgProofUnread: the service this session talks to does not read the WireGuard key proof, so a
+	// renewal does not offer it one again (wg_key_proof.go).
+	wgProofUnread bool
 }
 
 // listenPorter is the running tunnel as a declaration sees it: the UDP port its device holds.
@@ -1144,17 +1225,15 @@ func cleanProxyError(err error) string {
 const identityTLSPort = 443
 
 // identityDocBase returns the scheme://host of the control endpoint (the --control-url override, else the
-// default graph.whisper.online), stripped of the /api/query path - the public base that serves the
+// installation's default), stripped of the /api/query path - the public base that serves the
 // gateway-signed identity-doc / JWKS / did:web.
 func identityDocBase() string {
-	raw := strings.TrimSpace(g.controlURL)
-	if raw == "" {
-		raw = client.DefaultControlURL
+	for _, raw := range []string{strings.TrimSpace(g.controlURL), client.DefaultControl()} {
+		if u, err := url.Parse(raw); err == nil && u.Scheme != "" && u.Host != "" {
+			return u.Scheme + "://" + u.Host
+		}
 	}
-	if u, err := url.Parse(raw); err == nil && u.Scheme != "" && u.Host != "" {
-		return u.Scheme + "://" + u.Host
-	}
-	return "https://graph.whisper.online"
+	return ""
 }
 
 // fetchIdentityDocs fetches the agent's gateway-signed well-known docs (identity-doc, JWKS, did:web) by
@@ -1246,6 +1325,9 @@ func bringUpWireGuard(ce connectEnvelope, keys *connectKeys, port int) (*egressS
 		Port:       port,
 		PeerSource: whalePeerSource(),
 		Listen:     keys.takeHold(),
+		// Fleet names, answered by the proxy from the peer map and reported in the path record.
+		FleetNames: &whaleFleetNames.store,
+		NamesState: whaleFleetNames.state,
 	})
 	if err != nil {
 		return nil, &client.ProblemError{Status: 502, Detail: cleanWgError(err)}

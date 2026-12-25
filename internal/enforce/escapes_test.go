@@ -96,7 +96,8 @@ func TestTheICMPRowIsAGapWhenTheBlockIsNotInForce(t *testing.T) {
 		t.Errorf("the note names ICMP only when it is open: %q / %q", DarwinEscapeNote(PFReached), DarwinEscapeNote(PFAnchorAhead))
 	}
 	// The gap row says what pf showed, and gives the /etc/pf.conf remedy only for a missing hook.
-	for _, r := range []PFReach{PFHookMissing, PFHookQualified, PFPassQuickAhead, PFAnchorAhead, PFRulesUnreadable} {
+	for _, r := range []PFReach{PFHookMissing, PFHookQualified, PFPassQuickAhead, PFAnchorAhead, PFRulesUnreadable,
+		PFTranslationPass, PFSiblingPassQuick, PFAnchorsUnreadable} {
 		for _, e := range DarwinEscapesFor(r) {
 			if e.Name != "ICMP" {
 				continue

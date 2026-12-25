@@ -13,6 +13,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/whisper-sec/whisper-cli/internal/client"
 )
 
 // --- whoami + version - the commands an agent naturally guesses ---------------
@@ -23,6 +25,7 @@ import (
 func TestWhoami_NoKey_FriendlyAnswer(t *testing.T) {
 	t.Setenv("WHISPER_API_KEY", "")
 	t.Setenv("WHISPER_KEY", "")
+	t.Setenv(client.NoKeyFileEnv, "") // the shell that runs the tests may have it set
 	savedG := g
 	g = globalFlags{keyFile: filepath.Join(t.TempDir(), "absent-key"), timeout: 5 * time.Second}
 	defer func() { g = savedG }()

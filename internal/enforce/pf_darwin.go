@@ -25,12 +25,13 @@ import (
 // carries `anchor "com.apple/*"`, so each run's anchor is loaded as
 // com.apple/whisper-enforce-<pid>-<start>, which that reference already reaches; no change to the
 // system ruleset is made. The run reads the main ruleset back after loading and claims the refusal
-// only when the reference is there (MainRulesReach); a host whose ruleset lacks it runs with ICMP
-// stated as leaving from the host's address.
+// only when the reference is there (MainRulesReach) and neither a translation rule nor an anchor
+// evaluated earlier can pass an echo (echoPassedFirst); on any other host it runs with ICMP stated as
+// leaving from the host's address.
 //
 // What stays open: a `pfctl -F all`, or a reload of the main ruleset without the reference, by
 // someone else during the run removes the refusal (the TCP and UDP steering does not live in pf).
-// Both checks are taken once, at the start. A run killed with SIGKILL, or
+// Every check is taken once, at the start. A run killed with SIGKILL, or
 // ended by a fatal runtime error, leaves its anchor and its pf reference behind until the next
 // enforced run starts or `whisper` next runs as root; both sweep (SweepICMPBlocks).
 
@@ -79,6 +80,43 @@ func (darwinPF) Anchors() ([]string, error) {
 func (darwinPF) MainRules() (string, error) {
 	out, err := sysexec.Command(pfctl, "-s", "rules").Output()
 	return string(out), err
+}
+
+func (darwinPF) AnchorRules(anchor string, nat bool) (string, error) {
+	kind := "rules"
+	if nat {
+		kind = "nat"
+	}
+	return pfShow(anchor, kind)
+}
+
+func (darwinPF) AnchorsUnder(parent string) ([]string, error) {
+	out, err := pfShow(parent, "Anchors")
+	if err != nil {
+		return nil, err
+	}
+	return ParseAnchors(out, parent), nil
+}
+
+// pfShow is `pfctl [-a anchor] -s kind`. pfctl can report a failed read on stderr and still exit 0,
+// which would read as an anchor with no rules, so a line of its own there is an error too. The ALTQ
+// notes it prints on every call do not carry its name.
+func pfShow(anchor, kind string) (string, error) {
+	args := []string{"-s", kind}
+	if anchor != "" {
+		args = append([]string{"-a", anchor}, args...)
+	}
+	cmd := sysexec.Command(pfctl, args...)
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	out, err := cmd.Output()
+	if why := pfctlComplaint(stderr.String()); why != "" {
+		return "", fmt.Errorf("enforce: reading pf's %s in anchor %q: %s", kind, anchor, why)
+	}
+	if err != nil {
+		return "", fmt.Errorf("enforce: reading pf's %s in anchor %q: %w", kind, anchor, err)
+	}
+	return string(out), nil
 }
 
 func (darwinPF) Loaded(anchor string) bool {

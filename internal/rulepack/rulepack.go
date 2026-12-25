@@ -17,10 +17,28 @@
 //     manifest names every file with its size and SHA-256; a file that is not
 //     in the manifest, or does not match it, refuses the whole pack. Nothing
 //     is written until every check has passed.
-//   - MONOTONIC. A pack older than the installed one is refused (a replayed
-//     old pack must not roll a host back to rules it has outgrown). The same
-//     version with the same manifest is an idempotent no-op; the same version
-//     with a DIFFERENT manifest is equivocation and is refused loudly.
+//   - FOR ONE ACCOUNT. The signed manifest names the account the pack is for, and
+//     a host of any other account refuses it: a key two accounts both trust must
+//     not let one account's rules onto the other's hosts.
+//   - MONOTONIC, AND NEVER FROZEN. Packs are ordered by epoch, then version. One
+//     older than the newest this host has taken is refused (a replayed old pack
+//     must not roll a host back to rules it has outgrown). The same version with
+//     the same manifest is an idempotent no-op; the same version with a
+//     DIFFERENT manifest is equivocation and is refused loudly. A version is a
+//     time in Unix seconds, and neither it nor the epoch may be more than a day
+//     ahead of the clock, so no single pack can shut out every later one: a pack
+//     with a higher epoch always gets through.
+//   - A FLOOR OF ITS OWN. The newest pack taken is recorded per account in a
+//     FLOOR file beside ACTIVE. A damaged ACTIVE does not block an install, a
+//     deleted one does not let an older pack in, and a host that moves to another
+//     account starts from that account's own floor.
+//   - IT SAYS WHAT IT SWITCHES OFF. The signed manifest counts its rules and lists
+//     every shipped rule or profile the pack replaces (Overrides) and every watch
+//     list it leaves with nothing to watch (Disables). A host that finds one the
+//     manifest does not list refuses the pack.
+//   - CHECKED AGAIN AT EVERY LOAD. The signed manifest is kept beside the files, and
+//     VerifyInstalled compares the two before a rule is read. A damaged pack is not
+//     loaded, and the next poll puts it back.
 //   - ATOMIC. Files go into a fresh version directory, then one rename of the
 //     ACTIVE pointer file flips the host to it. A crash at any point leaves
 //     either the old pack or the new one active, never a mix.
@@ -44,14 +62,20 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"regexp"
 	"sort"
-	"strconv"
 	"strings"
 	"time"
 )
 
-// SchemaVersion is the manifest schema this build understands.
-const SchemaVersion = 1
+// SchemaVersion is the manifest schema this build understands. Schema 1 had no
+// epoch, so nothing could follow a pack with a mistaken version, and named no
+// audience. Schema 2 did not say what the pack switches off. A pack signed under
+// either has to be signed again.
+const SchemaVersion = 3
+
+// MaxAhead is how far ahead of the clock a version or an epoch may be.
+const MaxAhead = 24 * time.Hour
 
 // signingDomain prefixes every signed message so a pack signature can never
 // be replayed as a signature over anything else the same key signs.
@@ -66,6 +90,10 @@ const (
 	MaxTotalBytes  = 8 << 20
 	MaxPackBytes   = 16 << 20 // envelope on the wire, base64 included
 	activeFileName = "ACTIVE"
+	signedFileName = "MANIFEST" // the signed manifest, kept inside the pack's own directory
+	floorPrefix    = "FLOOR."
+	floorFormat    = "whisper.rulepack.floor/1"
+	maxAccountLen  = 128
 )
 
 // Errors a caller can branch on.
@@ -77,6 +105,11 @@ var (
 	ErrEquivocation  = errors.New("rulepack: same version, different content")
 	ErrNoActivePack  = errors.New("rulepack: no pack installed")
 	ErrSchemaVersion = errors.New("rulepack: unsupported manifest schema")
+	ErrFuture        = errors.New("rulepack: more than 24 hours ahead of the clock")
+	ErrAccount       = errors.New("rulepack: not an account handle")
+	ErrAudience      = errors.New("rulepack: pack is for another account")
+	ErrFloor         = errors.New("rulepack: cannot tell which pack was installed last")
+	ErrDamaged       = errors.New("rulepack: the installed files are not the ones that were signed")
 )
 
 // FileEntry names one file of the pack.
@@ -89,8 +122,13 @@ type FileEntry struct {
 // Manifest is the signed part of a pack.
 type Manifest struct {
 	Schema    int         `json:"schema"`
-	Version   uint64      `json:"version"`
+	Audience  string      `json:"audience"` // the account the pack is for, by its tenant handle
+	Epoch     uint64      `json:"epoch"`    // the signing key's generation; outranks Version
+	Version   uint64      `json:"version"`  // Unix seconds
 	Published time.Time   `json:"published"`
+	Rules     int         `json:"rules"`     // how many Sigma rules the pack carries
+	Overrides []string    `json:"overrides"` // the shipped rules and profiles it replaces
+	Disables  []string    `json:"disables"`  // the watch profiles it leaves with nothing to watch
 	Files     []FileEntry `json:"files"`
 }
 
@@ -111,6 +149,8 @@ type Pack struct {
 	ManifestSHA256 string
 	KeyID          string
 	Files          map[string][]byte
+
+	signed Envelope // the manifest and its signature, without the files
 }
 
 // KeyID derives the identifier of a public key: the first 8 bytes of its
@@ -135,13 +175,51 @@ func NewTrustedKeys(pubs ...ed25519.PublicKey) TrustedKeys {
 	return t
 }
 
+// Release is what the publisher decides about a pack beside its files.
+type Release struct {
+	Account   string // the account whose hosts may run it
+	Epoch     uint64 // the signing key's generation, 1 or more
+	Version   uint64 // Unix seconds
+	Published time.Time
+	Overrides []string // what the pack replaces of the shipped set, by name
+	Disables  []string // the watch profiles it empties, by name
+}
+
+// ahead refuses a version or an epoch more than MaxAhead past now.
+func ahead(what string, n uint64, now time.Time) error {
+	if limit := max(now.Add(MaxAhead).Unix(), 0); n > uint64(limit) {
+		return fmt.Errorf("%w: %s %d (the clock reads %d; a version is a time in Unix seconds)", ErrFuture, what, n, now.Unix())
+	}
+	return nil
+}
+
+// checkOrder refuses numbers no host may take at now.
+func checkOrder(epoch, version uint64, now time.Time) error {
+	if err := ahead("epoch", epoch, now); err != nil {
+		return err
+	}
+	return ahead("version", version, now)
+}
+
 // Sign builds a signed envelope. It is the publisher's half and the test
-// fixture's: the manifest is derived from files, so the two cannot disagree.
-func Sign(version uint64, published time.Time, files map[string][]byte, priv ed25519.PrivateKey) ([]byte, error) {
+// fixture's: the manifest is derived from files, so the two cannot disagree. It
+// refuses numbers a host would refuse, with r.Published as the clock.
+func Sign(r Release, files map[string][]byte, priv ed25519.PrivateKey) ([]byte, error) {
+	account, err := Account(r.Account)
+	if err != nil {
+		return nil, err
+	}
+	if r.Epoch == 0 || r.Version == 0 {
+		return nil, fmt.Errorf("%w: epoch %d, version %d (both start at 1)", ErrMalformed, r.Epoch, r.Version)
+	}
+	if err := checkOrder(r.Epoch, r.Version, r.Published); err != nil {
+		return nil, err
+	}
 	if len(files) == 0 || len(files) > MaxFiles {
 		return nil, fmt.Errorf("%w: %d files (want 1..%d)", ErrMalformed, len(files), MaxFiles)
 	}
-	m := Manifest{Schema: SchemaVersion, Version: version, Published: published.UTC().Truncate(time.Second)}
+	m := Manifest{Schema: SchemaVersion, Audience: account, Epoch: r.Epoch, Version: r.Version, Published: r.Published.UTC().Truncate(time.Second),
+		Rules: countRules(files), Overrides: names(r.Overrides), Disables: names(r.Disables)}
 	enc := make(map[string]string, len(files))
 	var total int64
 	for p, b := range files {
@@ -175,6 +253,24 @@ func Sign(version uint64, published time.Time, files map[string][]byte, priv ed2
 	})
 }
 
+// countRules is how many Sigma rules files carries: one file is one rule.
+func countRules(files map[string][]byte) int {
+	n := 0
+	for p := range files {
+		if clean, err := cleanPath(p); err == nil && strings.HasPrefix(clean, "sigma/") {
+			n++
+		}
+	}
+	return n
+}
+
+// names is a sorted copy, never nil, so an empty list is written as one.
+func names(in []string) []string {
+	out := append([]string{}, in...)
+	sort.Strings(out)
+	return out
+}
+
 func signedMessage(manifest []byte) []byte {
 	msg := make([]byte, 0, len(signingDomain)+len(manifest))
 	msg = append(msg, signingDomain...)
@@ -191,36 +287,13 @@ func Verify(raw []byte, trusted TrustedKeys) (*Pack, error) {
 	if err := json.Unmarshal(raw, &env); err != nil {
 		return nil, fmt.Errorf("%w: envelope: %v", ErrMalformed, err)
 	}
-	mb, err := decodeB64(env.Manifest)
-	if err != nil || len(mb) == 0 {
-		return nil, fmt.Errorf("%w: manifest is not base64", ErrMalformed)
+	mb, err := env.manifest(trusted)
+	if err != nil {
+		return nil, err
 	}
-	pub, ok := trusted[strings.ToLower(strings.TrimSpace(env.KeyID))]
-	if !ok {
-		return nil, fmt.Errorf("%w (key_id %q)", ErrUnknownKey, env.KeyID)
-	}
-	sig, err := decodeB64(env.Sig)
-	if err != nil || len(sig) != ed25519.SignatureSize {
-		return nil, fmt.Errorf("%w: signature is not %d bytes of base64", ErrMalformed, ed25519.SignatureSize)
-	}
-	if !ed25519.Verify(pub, signedMessage(mb), sig) {
-		return nil, ErrBadSignature
-	}
-	// Only now, with the signature good, is the manifest worth parsing.
-	var m Manifest
-	dec := json.NewDecoder(bytes.NewReader(mb))
-	dec.DisallowUnknownFields()
-	if err := dec.Decode(&m); err != nil {
-		return nil, fmt.Errorf("%w: manifest: %v", ErrMalformed, err)
-	}
-	if m.Schema != SchemaVersion {
-		return nil, fmt.Errorf("%w: %d (this build reads %d)", ErrSchemaVersion, m.Schema, SchemaVersion)
-	}
-	if m.Version == 0 {
-		return nil, fmt.Errorf("%w: version 0", ErrMalformed)
-	}
-	if len(m.Files) == 0 || len(m.Files) > MaxFiles {
-		return nil, fmt.Errorf("%w: %d files (want 1..%d)", ErrMalformed, len(m.Files), MaxFiles)
+	m, err := decodeManifest(mb)
+	if err != nil {
+		return nil, err
 	}
 	if len(env.Files) != len(m.Files) {
 		return nil, fmt.Errorf("%w: %d files carried, %d in the manifest", ErrMalformed, len(env.Files), len(m.Files))
@@ -237,15 +310,18 @@ func Verify(raw []byte, trusted TrustedKeys) (*Pack, error) {
 		carried[clean] = b
 	}
 	files := make(map[string][]byte, len(m.Files))
+	folded := make(map[string]bool, len(m.Files)) // Windows and macOS keep one file for two such names
 	var total int64
 	for _, fe := range m.Files {
 		clean, err := cleanPath(fe.Path)
 		if err != nil {
 			return nil, err
 		}
-		if _, dup := files[clean]; dup {
+		fold := strings.ToLower(clean)
+		if folded[fold] {
 			return nil, fmt.Errorf("%w: %s listed twice", ErrMalformed, clean)
 		}
+		folded[fold] = true
 		if fe.Size < 0 || fe.Size > MaxFileBytes {
 			return nil, fmt.Errorf("%w: %s size %d out of range", ErrMalformed, clean, fe.Size)
 		}
@@ -270,8 +346,69 @@ func Verify(raw []byte, trusted TrustedKeys) (*Pack, error) {
 		}
 		files[clean] = b
 	}
+	if n := countRules(files); n != m.Rules {
+		return nil, fmt.Errorf("%w: the manifest declares %d rule(s), the pack carries %d", ErrMalformed, m.Rules, n)
+	}
 	ms := sha256.Sum256(mb)
-	return &Pack{Manifest: m, ManifestSHA256: hex.EncodeToString(ms[:]), KeyID: KeyID(pub), Files: files}, nil
+	env.Files = nil
+	return &Pack{Manifest: m, ManifestSHA256: hex.EncodeToString(ms[:]), KeyID: env.keyID(), Files: files, signed: env}, nil
+}
+
+// keyID is the id of the key the envelope says signed it.
+func (e Envelope) keyID() string { return strings.ToLower(strings.TrimSpace(e.KeyID)) }
+
+// manifest returns the signed manifest bytes once a trusted key confirms them.
+func (e Envelope) manifest(trusted TrustedKeys) ([]byte, error) {
+	mb, err := decodeB64(e.Manifest)
+	if err != nil || len(mb) == 0 {
+		return nil, fmt.Errorf("%w: manifest is not base64", ErrMalformed)
+	}
+	pub, ok := trusted[e.keyID()]
+	if !ok {
+		return nil, fmt.Errorf("%w (key_id %q)", ErrUnknownKey, e.KeyID)
+	}
+	sig, err := decodeB64(e.Sig)
+	if err != nil || len(sig) != ed25519.SignatureSize {
+		return nil, fmt.Errorf("%w: signature is not %d bytes of base64", ErrMalformed, ed25519.SignatureSize)
+	}
+	if !ed25519.Verify(pub, signedMessage(mb), sig) {
+		return nil, ErrBadSignature
+	}
+	return mb, nil
+}
+
+// decodeManifest reads manifest bytes whose signature or digest is already
+// confirmed. The schema comes first, so an older or newer pack is told apart
+// from a broken one.
+func decodeManifest(mb []byte) (Manifest, error) {
+	var head struct {
+		Schema int `json:"schema"`
+	}
+	if err := json.Unmarshal(mb, &head); err != nil {
+		return Manifest{}, fmt.Errorf("%w: manifest: %v", ErrMalformed, err)
+	}
+	if head.Schema != SchemaVersion {
+		return Manifest{}, fmt.Errorf("%w: %d (this build reads %d; sign the pack again with `whisper rulepack sign`)", ErrSchemaVersion, head.Schema, SchemaVersion)
+	}
+	var m Manifest
+	dec := json.NewDecoder(bytes.NewReader(mb))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&m); err != nil {
+		return Manifest{}, fmt.Errorf("%w: manifest: %v", ErrMalformed, err)
+	}
+	if a, err := Account(m.Audience); err != nil || a != m.Audience {
+		return Manifest{}, fmt.Errorf("%w: audience %q names no account", ErrMalformed, short(m.Audience))
+	}
+	if m.Version == 0 {
+		return Manifest{}, fmt.Errorf("%w: version 0", ErrMalformed)
+	}
+	if m.Epoch == 0 {
+		return Manifest{}, fmt.Errorf("%w: epoch 0", ErrMalformed)
+	}
+	if len(m.Files) == 0 || len(m.Files) > MaxFiles {
+		return Manifest{}, fmt.Errorf("%w: %d files (want 1..%d)", ErrMalformed, len(m.Files), MaxFiles)
+	}
+	return m, nil
 }
 
 // decodeB64 accepts standard or URL-safe base64, padded or not (liberal in
@@ -322,7 +459,9 @@ func cleanPath(p string) (string, error) {
 
 // Status is what a host reports about its installed pack.
 type Status struct {
+	Epoch          uint64    `json:"epoch"`
 	Version        uint64    `json:"version"`
+	Account        string    `json:"account,omitempty"`
 	ManifestSHA256 string    `json:"manifest_sha256"`
 	KeyID          string    `json:"key_id"`
 	Published      time.Time `json:"published"`
@@ -336,136 +475,338 @@ func (s Status) SigmaDir() string { return filepath.Join(s.Dir, "sigma") }
 // WatchDir is the active pack's directory of watch profiles.
 func (s Status) WatchDir() string { return filepath.Join(s.Dir, "watch") }
 
-// active is the ACTIVE pointer file's content.
-type active struct {
-	Version        uint64    `json:"version"`
-	ManifestSHA256 string    `json:"manifest_sha256"`
-	KeyID          string    `json:"key_id"`
-	Published      time.Time `json:"published"`
-	Installed      time.Time `json:"installed"`
+// packDir names a pack's directory. The digest keeps two accounts' packs with
+// the same numbers apart. A pack from before epochs lives in v<version>.
+func packDir(epoch, version uint64, digest string) string {
+	if epoch == 0 {
+		return fmt.Sprintf("v%d", version)
+	}
+	return fmt.Sprintf("e%d-v%d-%s", epoch, version, short(digest))
 }
 
-func versionDir(root string, v uint64) string {
-	return filepath.Join(root, "v"+strconv.FormatUint(v, 10))
-}
+var packDirName = regexp.MustCompile(`^(v[0-9]+|e[0-9]+-v[0-9]+-[0-9a-f]{12})$`)
 
-// Current reads the installed pack's status. ErrNoActivePack means nothing is
-// installed yet, which is the normal state of a fresh host.
+var hexDigest = regexp.MustCompile(`^[0-9a-f]{64}$`)
+
+// Current reads the installed pack's status from the ACTIVE pointer.
+// ErrNoActivePack means nothing is installed yet, which is the normal state of a
+// fresh host.
 func Current(root string) (Status, error) {
-	b, err := os.ReadFile(filepath.Join(root, activeFileName))
+	name := filepath.Join(root, activeFileName)
+	b, err := os.ReadFile(name)
 	if errors.Is(err, os.ErrNotExist) {
 		return Status{}, ErrNoActivePack
 	}
 	if err != nil {
 		return Status{}, err
 	}
-	var a active
-	if err := json.Unmarshal(b, &a); err != nil || a.Version == 0 {
-		return Status{}, fmt.Errorf("rulepack: %s is unreadable: %v", filepath.Join(root, activeFileName), err)
+	var st Status
+	if err := json.Unmarshal(b, &st); err != nil {
+		return Status{}, fmt.Errorf("rulepack: %s is unreadable: %v", name, err)
 	}
-	return Status{
-		Version: a.Version, ManifestSHA256: a.ManifestSHA256, KeyID: a.KeyID,
-		Published: a.Published, Installed: a.Installed, Dir: versionDir(root, a.Version),
-	}, nil
+	if st.Version == 0 || (st.Epoch != 0 && !hexDigest.MatchString(st.ManifestSHA256)) {
+		return Status{}, fmt.Errorf("rulepack: %s is unreadable: it names no pack", name)
+	}
+	st.Dir = filepath.Join(root, packDir(st.Epoch, st.Version, st.ManifestSHA256))
+	return st, nil
 }
 
-// Install writes a verified pack under root and makes it active. It returns
-// the new status and whether anything changed (false for an idempotent
-// re-install of the active version).
-func Install(root string, p *Pack, now time.Time) (Status, bool, error) {
+var accountHandle = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]*$`)
+
+// Account reads an account's tenant handle, as `whisper whoami` prints it.
+func Account(s string) (string, error) {
+	a := strings.ToLower(strings.TrimSpace(s))
+	if len(a) > maxAccountLen || !accountHandle.MatchString(a) {
+		return "", fmt.Errorf("%w: %q (`whisper whoami` prints yours as the tenant)", ErrAccount, short(s))
+	}
+	return a, nil
+}
+
+// floor is the newest pack this host has taken from one account. Sum covers the
+// other fields: a damaged number could let an old pack in or keep every new one
+// out, so none counts unless the checksum confirms it.
+type floor struct {
+	Format         string `json:"format"`
+	Account        string `json:"account"`
+	Epoch          uint64 `json:"epoch"`
+	Version        uint64 `json:"version"`
+	ManifestSHA256 string `json:"manifest_sha256"`
+	Sum            string `json:"sum"`
+}
+
+func (f floor) sum() string {
+	h := sha256.Sum256(fmt.Appendf(nil, "%s\x00%s\x00%d\x00%d\x00%s", f.Format, f.Account, f.Epoch, f.Version, f.ManifestSHA256))
+	return hex.EncodeToString(h[:])
+}
+
+func floorFile(root, account string) string { return filepath.Join(root, floorPrefix+account) }
+
+// readFloor reads the account's floor. A nil floor with a nil error means the
+// host has never taken a pack from this account.
+func readFloor(root, account string) (*floor, error) {
+	b, err := os.ReadFile(floorFile(root, account))
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	var f floor
+	if err := json.Unmarshal(b, &f); err != nil {
+		return nil, err
+	}
+	if f.Format != floorFormat || f.Account != account || f.Epoch == 0 || f.Version == 0 || f.Sum != f.sum() {
+		return nil, errors.New("its checksum does not match")
+	}
+	return &f, nil
+}
+
+// floorFor is the floor an offered pack has to clear, from the FLOOR file and
+// the ACTIVE pointer together: either one alone is enough, so losing one costs
+// nothing. Only a FLOOR that is there and damaged, with no pointer of the same
+// account to stand in, leaves the question open, and then nothing is installed.
+func floorFor(root, account string, cur *Status) (*floor, error) {
+	f, err := readFloor(root, account)
+	if cur != nil && cur.Account == account && cur.Epoch > 0 && (f == nil || newer(cur.Epoch, cur.Version, f)) {
+		return &floor{Epoch: cur.Epoch, Version: cur.Version, ManifestSHA256: cur.ManifestSHA256}, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("%w: %s: %v (restore the file, or remove it to accept the next pack whatever its version)",
+			ErrFloor, floorFile(root, account), err)
+	}
+	return f, nil
+}
+
+func newer(epoch, version uint64, f *floor) bool {
+	return epoch > f.Epoch || (epoch == f.Epoch && version > f.Version)
+}
+
+// Install writes a verified pack under root and makes it active. account is the
+// host's own. It returns the new status and whether the active pack changed
+// (false for an idempotent re-install).
+func Install(root string, p *Pack, account string, now time.Time) (Status, bool, error) {
 	if p == nil {
 		return Status{}, false, fmt.Errorf("%w: nil pack", ErrMalformed)
 	}
-	cur, err := Current(root)
-	prev := uint64(0)
-	switch {
-	case err == nil:
-		if p.Manifest.Version < cur.Version {
-			return cur, false, fmt.Errorf("%w: offered v%d, installed v%d", ErrDowngrade, p.Manifest.Version, cur.Version)
-		}
-		if p.Manifest.Version == cur.Version {
-			if p.ManifestSHA256 == cur.ManifestSHA256 {
-				return cur, false, nil
-			}
-			return cur, false, fmt.Errorf("%w: v%d manifest %s, installed %s", ErrEquivocation, cur.Version, short(p.ManifestSHA256), short(cur.ManifestSHA256))
-		}
-		prev = cur.Version
-	case errors.Is(err, ErrNoActivePack):
-	default:
+	account, err := Account(account)
+	if err != nil {
 		return Status{}, false, err
 	}
+	m := &p.Manifest
+	var cur *Status
+	if st, err := Current(root); err == nil {
+		cur = &st
+	} // else nothing is installed, or the pointer is damaged and this install replaces it
+	if m.Audience != account {
+		return keep(cur), false, fmt.Errorf("%w: signed for %s, this host belongs to %s", ErrAudience, m.Audience, account)
+	}
+	if err := checkOrder(m.Epoch, m.Version, now); err != nil {
+		return keep(cur), false, err
+	}
+	low, err := floorFor(root, account, cur)
+	if err != nil {
+		return keep(cur), false, err
+	}
+	if low != nil && !newer(m.Epoch, m.Version, low) {
+		if m.Epoch != low.Epoch || m.Version != low.Version {
+			return keep(cur), false, fmt.Errorf("%w: offered v%d (epoch %d), installed v%d (epoch %d)", ErrDowngrade, m.Version, m.Epoch, low.Version, low.Epoch)
+		}
+		if p.ManifestSHA256 != low.ManifestSHA256 {
+			return keep(cur), false, fmt.Errorf("%w: v%d manifest %s, installed %s", ErrEquivocation, m.Version, short(p.ManifestSHA256), short(low.ManifestSHA256))
+		}
+	}
+	next := floor{Format: floorFormat, Account: account, Epoch: m.Epoch, Version: m.Version, ManifestSHA256: p.ManifestSHA256}
+	next.Sum = next.sum()
+	if cur != nil && cur.Account == account && cur.ManifestSHA256 == p.ManifestSHA256 && installedIntact(*cur) {
+		// Already running it. A lost or damaged floor is put back.
+		if f, err := readFloor(root, account); err != nil || f == nil || *f != next {
+			if err := writeJSON(floorFile(root, account), next); err != nil {
+				return *cur, false, err
+			}
+		}
+		return *cur, false, nil
+	}
 	if err := os.MkdirAll(root, 0o755); err != nil {
-		return Status{}, false, err
+		return keep(cur), false, err
 	}
 	stage, err := os.MkdirTemp(root, ".stage-")
 	if err != nil {
-		return Status{}, false, err
+		return keep(cur), false, err
 	}
 	defer func() { _ = os.RemoveAll(stage) }()
 	for _, sub := range []string{"sigma", "watch"} {
 		if err := os.MkdirAll(filepath.Join(stage, sub), 0o755); err != nil {
-			return Status{}, false, err
+			return keep(cur), false, err
 		}
 	}
 	for rel, b := range p.Files {
 		if err := writeFileSync(filepath.Join(stage, filepath.FromSlash(rel)), b, 0o644); err != nil {
-			return Status{}, false, err
+			return keep(cur), false, err
 		}
 	}
-	dst := versionDir(root, p.Manifest.Version)
-	// A leftover dir of this version is from an install that crashed before
-	// the flip (it was never active, since the version is newer): replace it.
-	if err := os.RemoveAll(dst); err != nil {
-		return Status{}, false, err
+	if err := writeJSON(filepath.Join(stage, signedFileName), p.signed); err != nil {
+		return keep(cur), false, err
 	}
-	if err := os.Rename(stage, dst); err != nil {
-		return Status{}, false, err
+	st := Status{
+		Epoch: m.Epoch, Version: m.Version, Account: account, ManifestSHA256: p.ManifestSHA256, KeyID: p.KeyID,
+		Published: m.Published, Installed: now.UTC().Truncate(time.Second),
+		Dir: filepath.Join(root, packDir(m.Epoch, m.Version, p.ManifestSHA256)),
 	}
-	a := active{
-		Version: p.Manifest.Version, ManifestSHA256: p.ManifestSHA256, KeyID: p.KeyID,
-		Published: p.Manifest.Published, Installed: now.UTC().Truncate(time.Second),
+	// A directory of this name is from an install that never got to the flip, or
+	// from one whose pointer was lost since: replace it.
+	if err := os.RemoveAll(st.Dir); err != nil {
+		return keep(cur), false, err
 	}
-	ab, err := json.Marshal(a)
-	if err != nil {
-		return Status{}, false, err
+	if err := os.Rename(stage, st.Dir); err != nil {
+		return keep(cur), false, err
 	}
-	tmp := filepath.Join(root, ".ACTIVE.tmp")
-	if err := writeFileSync(tmp, ab, 0o644); err != nil {
-		return Status{}, false, err
+	// The floor goes first. A crash before the flip leaves the old pack running
+	// and this same pack still installable; the other order could leave the new
+	// pack running with nothing to say how old the next may be.
+	if err := writeJSON(floorFile(root, account), next); err != nil {
+		return keep(cur), false, err
 	}
-	if err := os.Rename(tmp, filepath.Join(root, activeFileName)); err != nil {
-		return Status{}, false, err
+	if err := writeJSON(filepath.Join(root, activeFileName), st); err != nil {
+		return keep(cur), false, err
 	}
-	gc(root, p.Manifest.Version, prev)
-	return Status{
-		Version: a.Version, ManifestSHA256: a.ManifestSHA256, KeyID: a.KeyID,
-		Published: a.Published, Installed: a.Installed, Dir: dst,
-	}, true, nil
+	gc(root, st, cur)
+	return st, true, nil
 }
 
-// gc removes version dirs other than the active one and the one it replaced
-// (kept so an operator can diff or roll back by hand). Best effort.
-func gc(root string, keep ...uint64) {
+// VerifyInstalled compares the installed pack with the manifest that was signed
+// for it and returns that manifest: the same files, no more and no fewer, byte
+// for byte. The signature is checked against trusted; a nil trusted skips that and
+// leaves the digest recorded at install, for a host whose keys come from DNS and
+// are not read yet.
+func VerifyInstalled(st Status, trusted TrustedKeys) (Manifest, error) {
+	damaged := func(format string, a ...any) (Manifest, error) {
+		return Manifest{}, fmt.Errorf("%w: v%d: %s", ErrDamaged, st.Version, fmt.Sprintf(format, a...))
+	}
+	raw, err := os.ReadFile(filepath.Join(st.Dir, signedFileName))
+	if err != nil {
+		return damaged("%v", err)
+	}
+	var env Envelope
+	if err := json.Unmarshal(raw, &env); err != nil {
+		return damaged("its manifest does not parse: %v", err)
+	}
+	mb, err := decodeB64(env.Manifest)
+	if err != nil {
+		return damaged("its manifest is not base64")
+	}
+	if sum := sha256.Sum256(mb); hex.EncodeToString(sum[:]) != st.ManifestSHA256 {
+		return damaged("its manifest is not the one installed")
+	}
+	if trusted != nil {
+		if _, err := env.manifest(trusted); err != nil {
+			return Manifest{}, err
+		}
+	}
+	m, err := decodeManifest(mb)
+	if err != nil {
+		return Manifest{}, err
+	}
+	want := make(map[string]FileEntry, len(m.Files))
+	for _, fe := range m.Files {
+		clean, err := cleanPath(fe.Path)
+		if err != nil {
+			return Manifest{}, err
+		}
+		want[clean] = fe
+	}
+	for _, sub := range []string{"sigma", "watch"} {
+		ents, err := os.ReadDir(filepath.Join(st.Dir, sub))
+		if err != nil {
+			return damaged("%v", err)
+		}
+		for _, e := range ents {
+			rel := sub + "/" + e.Name()
+			fe, ok := want[rel]
+			if !ok || !e.Type().IsRegular() {
+				return damaged("%s is not in the manifest", rel)
+			}
+			fi, err := e.Info()
+			if err != nil {
+				return damaged("%v", err)
+			}
+			if fi.Size() != fe.Size {
+				return damaged("%s is %d bytes, not %d", rel, fi.Size(), fe.Size)
+			}
+			b, err := os.ReadFile(filepath.Join(st.Dir, sub, e.Name()))
+			if err != nil {
+				return damaged("%v", err)
+			}
+			if sum := sha256.Sum256(b); !strings.EqualFold(hex.EncodeToString(sum[:]), fe.SHA256) {
+				return damaged("%s has changed", rel)
+			}
+			delete(want, rel)
+		}
+	}
+	if len(want) > 0 {
+		return damaged("%d of its files are missing", len(want))
+	}
+	return m, nil
+}
+
+// InstalledFiles reads an installed pack's files back, by pack path.
+func InstalledFiles(st Status) (map[string][]byte, error) {
+	out := map[string][]byte{}
+	for _, sub := range []string{"sigma", "watch"} {
+		ents, err := os.ReadDir(filepath.Join(st.Dir, sub))
+		if err != nil {
+			return nil, err
+		}
+		for _, e := range ents {
+			b, err := os.ReadFile(filepath.Join(st.Dir, sub, e.Name()))
+			if err != nil {
+				return nil, err
+			}
+			out[sub+"/"+e.Name()] = b
+		}
+	}
+	return out, nil
+}
+
+func installedIntact(st Status) bool {
+	_, err := VerifyInstalled(st, nil)
+	return err == nil
+}
+
+// keep is the status a refused install reports: the pack that stays.
+func keep(cur *Status) Status {
+	if cur == nil {
+		return Status{}
+	}
+	return *cur
+}
+
+// gc removes pack dirs other than the active one and the one it replaced (kept
+// so an operator can diff or roll back by hand). Best effort.
+func gc(root string, active Status, prev *Status) {
 	ents, err := os.ReadDir(root)
 	if err != nil {
 		return
 	}
-	keepSet := map[string]bool{}
-	for _, k := range keep {
-		if k != 0 {
-			keepSet["v"+strconv.FormatUint(k, 10)] = true
-		}
-	}
 	for _, e := range ents {
-		n := e.Name()
-		if !e.IsDir() || keepSet[n] || len(n) < 2 || n[0] != 'v' {
+		dir := filepath.Join(root, e.Name())
+		if !e.IsDir() || !packDirName.MatchString(e.Name()) || dir == active.Dir || (prev != nil && dir == prev.Dir) {
 			continue
 		}
-		if _, err := strconv.ParseUint(n[1:], 10, 64); err != nil {
-			continue
-		}
-		_ = os.RemoveAll(filepath.Join(root, n))
+		_ = os.RemoveAll(dir)
 	}
+}
+
+// writeJSON replaces name with v in one rename.
+func writeJSON(name string, v any) error {
+	b, err := json.Marshal(v)
+	if err != nil {
+		return err
+	}
+	tmp := filepath.Join(filepath.Dir(name), "."+filepath.Base(name)+".tmp")
+	if err := writeFileSync(tmp, b, 0o644); err != nil {
+		return err
+	}
+	return os.Rename(tmp, name)
 }
 
 func writeFileSync(name string, b []byte, mode os.FileMode) error {

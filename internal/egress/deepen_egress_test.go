@@ -633,7 +633,7 @@ func TestDeepenEgress_UpstreamErrorMapping(t *testing.T) {
 
 	newUpstream := func(t *testing.T, egressAddr string) *upstream {
 		t.Helper()
-		p, err := StartLocalProxy(context.Background(), egressAddr, bearer, Options{Insecure: true, DialTimeout: 3 * time.Second})
+		p, err := StartLocalProxy(context.Background(), egressAddr, bearer, Options{TLSConfig: anyCertTLS(), DialTimeout: 3 * time.Second})
 		if err != nil {
 			t.Fatalf("StartLocalProxy: %v", err)
 		}
@@ -682,7 +682,8 @@ func TestDeepenEgress_UpstreamErrorMapping(t *testing.T) {
 		// once in 60 runs the handshake itself ran out and the error named it instead.
 		u.dialTO = 2 * time.Second
 		_, err := u.Dial(context.Background(), "example.com:443")
-		assertClean(t, err, "the Whisper egress did not answer the CONNECT for example.com:443 within 2s")
+		// The exact match also proves the destination is not named.
+		assertClean(t, err, "the Whisper egress did not answer the CONNECT within 2s")
 	})
 	t.Run("egress answers with something that is not HTTP", func(t *testing.T) {
 		u := newUpstream(t, deepenegress_garbageTLSEgress(t))
@@ -746,27 +747,15 @@ func TestDeepenEgress_HostNormalization(t *testing.T) {
 		t.Fatalf("SNI = %q, want egress.example", u2.tlsConf.ServerName)
 	}
 
-	// A caller-supplied TLS config is used as-is when Insecure is off...
+	// A caller-supplied TLS config is used as-is.
 	conf := &tls.Config{ServerName: "custom.example", MinVersion: tls.VersionTLS12}
 	u3 := start(t, "egress.example:443", Options{TLSConfig: conf})
 	if u3.tlsConf != conf {
-		t.Fatal("a caller TLS config must be used as-is (same pointer) when Insecure is off")
+		t.Fatal("a caller TLS config must be used as-is (same pointer)")
 	}
-	// ...and Insecure clones it: the flag lands on the clone, NEVER mutates the
-	// caller's config (a mutated shared config would silently disable
-	// verification for every other user of it).
-	u4 := start(t, "egress.example:443", Options{TLSConfig: conf, Insecure: true})
-	if u4.tlsConf == conf {
-		t.Fatal("Insecure must clone the caller's TLS config, not mutate it in place")
-	}
-	if !u4.tlsConf.InsecureSkipVerify {
-		t.Fatal("Insecure did not set InsecureSkipVerify on the clone")
-	}
-	if conf.InsecureSkipVerify {
-		t.Fatal("Insecure mutated the CALLER's TLS config - the shared-config foot-gun")
-	}
-	if u4.tlsConf.ServerName != "custom.example" {
-		t.Fatalf("the clone lost ServerName: %q", u4.tlsConf.ServerName)
+	// Without one, the certificate is always verified.
+	if u.tlsConf.InsecureSkipVerify || u2.tlsConf.InsecureSkipVerify {
+		t.Fatal("the default TLS config must verify the egress certificate")
 	}
 
 	u5 := start(t, "egress.example:443", Options{DialTimeout: 7 * time.Second})

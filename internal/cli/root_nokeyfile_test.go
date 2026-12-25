@@ -4,6 +4,7 @@
 package cli
 
 import (
+	"context"
 	"encoding/json"
 	"io"
 	"os"
@@ -94,6 +95,15 @@ func TestGuidedNoKeyFileSwitchNamesItAndNeverSignsIn(t *testing.T) {
 	}
 }
 
+// A test's home reads its key file even when the shell that ran the tests set the switch.
+func TestHermeticHomeClearsTheNoKeyFileSwitch(t *testing.T) {
+	t.Setenv(client.NoKeyFileEnv, "1")
+	deepencli_hermeticEnv(t)
+	if client.KeyFileDisabled() {
+		t.Fatalf("%s is still set in a hermetic home", client.NoKeyFileEnv)
+	}
+}
+
 // config says the key file is not read, so a key_source of none beside a key file explains
 // itself. Without the switch the row is absent.
 func TestConfigNamesTheNoKeyFileSwitch(t *testing.T) {
@@ -123,5 +133,67 @@ func TestConfigNamesTheNoKeyFileSwitch(t *testing.T) {
 	}
 	if out := config(false); !strings.Contains(out, "key_file_read") || !strings.Contains(out, client.NoKeyFileEnv+" is set") {
 		t.Fatalf("the table must name the switch: %q", out)
+	}
+}
+
+// status, whoami and whale status name the variable to set beside a missing key while the
+// switch is on: a sign-in would save the key where the switch forbids reading it. With the
+// switch off they still point to `whisper login`.
+func TestStatusLinesNameTheKeyVariableUnderTheSwitch(t *testing.T) {
+	deepencli_hermeticEnv(t)
+	for _, on := range []bool{false, true} {
+		want, never := "not set - run: whisper login", client.NoKeyFileEnv
+		if on {
+			t.Setenv(client.NoKeyFileEnv, "1")
+			want, never = "not set - put a key in WHISPER_API_KEY ("+client.NoKeyFileEnv+" is set)", "whisper login"
+		}
+		for name, run := range map[string]func() error{
+			"status": func() error { return deepencli_exec(t, newStatusCmd()) },
+			"whoami": func() error { return deepencli_exec(t, newWhoamiCmd()) },
+			"whale status": func() error {
+				renderWhaleStatus(buildWhaleStatus(context.Background(), "", true, false), true, true, false)
+				return nil
+			},
+		} {
+			deepencli_globals(t, globalFlags{})
+			var err error
+			stdout, stderr := captureStd(t, func() { err = run() })
+			if err != nil {
+				t.Errorf("%s, switch %v: %v", name, on, err)
+			}
+			if out := stdout + stderr; !strings.Contains(out, want) || strings.Contains(out, never) {
+				t.Errorf("%s, switch %v: want %q and no %q, got:\n%s", name, on, want, never, out)
+			}
+		}
+	}
+}
+
+// The other hints for a missing or refused key follow the switch too, and keep their usual
+// words without it.
+func TestKeyHintsFollowTheSwitch(t *testing.T) {
+	deepencli_hermeticEnv(t)
+	hints := map[string]func() string{
+		"a rejected key": func() string { return friendly(&client.ProblemError{Status: 401, Title: "Unauthorized"}) },
+		"resolver":       func() string { return errResolverNeedsKey().Error() },
+		"mcp":            mcpNoKeyErr,
+		"a whale name": func() string {
+			_, err := resolveWhaleNode(context.Background(), nil, "web")
+			if err == nil {
+				return "no error"
+			}
+			return err.Error()
+		},
+	}
+	for _, on := range []bool{false, true} {
+		want, never := "whisper login", client.NoKeyFileEnv
+		if on {
+			t.Setenv(client.NoKeyFileEnv, "1")
+			want, never = never, want
+		}
+		for name, hint := range hints {
+			if got := hint(); !strings.Contains(got, want) || strings.Contains(got, never) || on && !strings.Contains(got, "WHISPER_API_KEY") {
+				t.Errorf("%s, switch %v: want %q and no %q, got %q", name, on, want, never, got)
+			}
+		}
 	}
 }

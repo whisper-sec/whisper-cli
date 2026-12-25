@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net"
 	"net/netip"
 	"strconv"
@@ -44,6 +45,7 @@ type adoptPlan struct {
 	custody    string // the hosted key the inception was signed over
 	birth      bool   // the automatic birth pin of an agent this process created, not the user's --adopt-key
 	declined   bool   // the birth was declined before anything was sent (declineBirth)
+	unread     error  // the control API was away when the birth read the history, so nothing is known
 	retried    int    // a birth's resends of the same statement, after a deferral that may clear
 	sel        string // the handle the connect ran with, which names the kept recovery too
 	kept       bool   // the recovery is kept on this host (KeepRecovery) until it takes effect
@@ -151,6 +153,9 @@ func planBirth(cx context.Context, c *client.Client, args map[string]any, kp *id
 		// a service that answers no key history (an image older than it): the unsigned form, as
 		// before; one that requires the signed form refuses it with a 4xx, which records nothing
 		plan.unsigned = "the service answered no key history (" + refusalCode(err) + ")"
+	case err != nil && controlIsAway(err):
+		// says nothing about the agent or the key: connectTierEnvelope decides by its connect
+		plan.unread = err
 	case err != nil:
 		declineBirth(args, kp, refusalCode(err), "its key history could not be read ("+err.Error()+")", false)
 		plan.declined = true
@@ -250,14 +255,29 @@ func refusalCode(err error) string {
 // key-event arguments stripped from args so nothing names it again, and the stored key (with the
 // next key it committed to) removed when the service provably recorded nothing for it. keep leaves
 // them on this host: an answer that may still have recorded the key must never lose its only holder.
+// So does a birth connect sent earlier whose answer was lost, whatever a later try is told.
 func declineBirth(args map[string]any, kp *idkey.Keypair, code, why string, keep bool) {
 	addr := agentArg(args)
+	keep = keep || birthMayBePublished(addr)
 	identityNote("%s", birthDeclinedNote(addr, code, why, keep))
 	if keep {
 		forgetNewborn(addr)
 	} else {
 		declineNewborn(addr, kp)
 	}
+	stripBirth(args)
+}
+
+// withoutBirth is args with this host's key and the key-event arguments left out: the connect the
+// agent makes with its hosted key.
+func withoutBirth(args map[string]any) map[string]any {
+	bare := maps.Clone(args)
+	stripBirth(bare)
+	return bare
+}
+
+// stripBirth takes this host's key and the key-event arguments out of args.
+func stripBirth(args map[string]any) {
 	delete(args, "identity_public_key")
 	delete(args, "adopt_identity_key")
 	stripBirthArgs(args)

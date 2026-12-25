@@ -179,6 +179,24 @@ func KeyFileDisabled() bool {
 	return true
 }
 
+// NoKeyAdvice returns usual, a sentence's own advice to sign in, or the one thing that helps
+// while the switch is set: signing in would save the key where the switch forbids reading it.
+func NoKeyAdvice(usual string) string {
+	if KeyFileDisabled() {
+		return "put a key in WHISPER_API_KEY (" + NoKeyFileEnv + " is set)"
+	}
+	return usual
+}
+
+// NoKeyHint is the advice a status line shows beside a missing key.
+func NoKeyHint() string { return NoKeyAdvice("run: whisper login") }
+
+// noKeyError is the refusal of a call that needs a key; need opens its sentence.
+func noKeyError(need string) *ProblemError {
+	return &ProblemError{Status: 401, Title: "no key",
+		Detail: need + " - " + NoKeyAdvice("run 'whisper login', set WHISPER_API_KEY, or pass --key")}
+}
+
 // readKeyFileFn is the key-file read, a variable so a test can prove the file is never
 // opened while the switch is set.
 var readKeyFileFn = secfile.ReadFileTrusted

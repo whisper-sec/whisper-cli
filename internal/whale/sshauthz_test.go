@@ -23,6 +23,7 @@ import (
 	"github.com/miekg/dns"
 	xssh "golang.org/x/crypto/ssh"
 
+	"github.com/whisper-sec/whisper-cli/internal/testenv"
 	"github.com/whisper-sec/whisper-cli/internal/trustverify"
 )
 
@@ -334,11 +335,8 @@ func TestATimeoutIsADenial(t *testing.T) {
 	f.block = true
 	cx, cancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
 	defer cancel()
-	start := time.Now()
+	testenv.HangGuard(t)
 	mustDeny(t, Authorize(cx, f, pol(), req(k)), "out of time")
-	if time.Since(start) > 5*time.Second {
-		t.Fatal("the decision outlived its deadline")
-	}
 }
 
 func TestRootIsAdmittedOnlyWhenNamed(t *testing.T) {

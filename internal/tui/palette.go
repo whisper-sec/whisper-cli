@@ -9,6 +9,8 @@ import (
 	"github.com/charmbracelet/bubbles/textinput"
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
+
+	"github.com/whisper-sec/whisper-cli/internal/client"
 )
 
 // command is one palette entry: a title, an op-preview (what control verb it runs), and
@@ -46,7 +48,7 @@ func (p *palette) commands() []command {
 		{"create agent", "op:identity / op:register", func(a *App) (tea.Model, tea.Cmd) { return a.openCreate() }},
 		{"connect (egress)", "op:connect {tier:socks5}", func(a *App) (tea.Model, tea.Cmd) { return a.openConnect() }},
 		{"kill / revoke agent", "op:identity{release} / op:revoke", func(a *App) (tea.Model, tea.Cmd) { return a.openKill() }},
-		{"RDAP lookup", "rdap.whisper.online/ip", func(a *App) (tea.Model, tea.Cmd) { return a.openRDAP() }},
+		{"RDAP lookup", strings.TrimPrefix(client.DefaultRDAPBase(), "https://") + "/ip", func(a *App) (tea.Model, tea.Cmd) { return a.openRDAP() }},
 		{"watch selected agent", "narrow SSE + backfill", func(a *App) (tea.Model, tea.Cmd) {
 			a.mode = modeAgents
 			a.layout()

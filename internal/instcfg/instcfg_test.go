@@ -4,10 +4,12 @@
 package instcfg
 
 import (
+	"errors"
 	"net/netip"
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -162,6 +164,9 @@ operator: { contact_domain: example.org }
 	}
 	if got := strings.Join(inst.Nameservers, " "); got != "a.example.net b.example.net" {
 		t.Fatalf("nameservers = %s", got)
+	}
+	if inst.DoHHost != "doh.example.net" || !inst.Owns("whois.example.net") || inst.Owns("whisper.online") {
+		t.Fatalf("doh host = %s", inst.DoHHost)
 	}
 	if inst.RDAPHost != "whois.example.net" {
 		t.Fatalf("rdap host = %s", inst.RDAPHost)
@@ -328,8 +333,8 @@ func TestOnlyThePublicValuesArePublic(t *testing.T) {
 	}
 }
 
-// The server's block rules (V6 and the agent plane's reservation), which the client must give
-// the same answer to. AgentPlaneTest pins the same values on the server side.
+// The server's block rules (the length bounds and the agent plane's reservation), which the
+// client must give the same answer to: the server's own tests pin the same values.
 func TestBlockMathsMatchesTheServer(t *testing.T) {
 	doc := func(network string) string {
 		return "installation: { name: lab, base_domain: example.net }\nnetwork: { " + network + " }\n"
@@ -337,9 +342,9 @@ func TestBlockMathsMatchesTheServer(t *testing.T) {
 	cases := []struct {
 		network, service, reserved string
 	}{
-		// the corp plane: a /35, the service /64 derived, its /48 reserved
-		{"agent_prefix: 2a04:2a00:a000::/35", "2a04:2a00:a000:53::/64", "2a04:2a00:a000::/48"},
-		// the widest and the narrowest planes V6 allows
+		// a /35: the service /64 derived, its /48 reserved
+		{"agent_prefix: 2001:db8:a000::/35", "2001:db8:a000:53::/64", "2001:db8:a000::/48"},
+		// the widest and the narrowest planes the bounds allow
 		{"agent_prefix: 2001::/16", "2001:0:0:53::/64", "2001::/48"},
 		{"agent_prefix: 2001:db8:a::/48", "2001:db8:a:53::/64", "2001:db8:a:53::/64"},
 		// a stated service /64 is honoured, and the /48 that holds it is the one reserved
@@ -409,5 +414,98 @@ func assertRefusedDocument(t *testing.T, path, want string) {
 	}
 	if _, err := ReadDocument(path); err == nil {
 		t.Errorf("ReadDocument(%s) read it", path)
+	}
+}
+
+// The rule for where a key may go: nowhere outside the installation it belongs to.
+func TestWhereAKeyMayGo(t *testing.T) {
+	lab, err := Parse([]byte(smallDoc + "dns: { nameservers: [a.example.org] }\nhosts: { rdap: whois.example.org, doh: q.example.org }\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	refused := Public()
+	refused.Warning = "the env installation document was refused"
+	here := []string{"localhost", "127.0.0.1", "::1", "[::1]"}
+	public := []string{"whisper.online", "graph.whisper.online", "2a04:2a01::1", "2a04:2a00::53"}
+	for _, c := range []struct {
+		name          string
+		inst          Installation
+		takes, denies []string
+	}{
+		{"public", Public(), slices.Concat(here, public, []string{"whisper.security", "example.com", "192.0.2.1"}), nil},
+		{"another", lab,
+			slices.Concat(here, []string{"example.net", "Control.Example.NET.", "a.example.org", "whois.example.org", "q.example.org", "2001:db8:a000::1", "[2001:db8:a000::1]"}),
+			slices.Concat(public, []string{"", "notexample.net", "example.net.example.com", "b.example.org", "2001:db8:c000::1", "192.0.2.1"})},
+		{"a refused document", refused, here, slices.Concat(public, []string{"", "rdap.whisper.online", "doh.whisper.online", "ns1.whisper.online", "example.net"})},
+	} {
+		for _, host := range c.takes {
+			if err := c.inst.Refuses(host); err != nil {
+				t.Errorf("%s: %q is refused: %v", c.name, host, err)
+			}
+		}
+		for _, host := range c.denies {
+			err := c.inst.Refuses(host)
+			if !errors.Is(err, ErrOutside) {
+				t.Errorf("%s: %q gives %v, want ErrOutside", c.name, host, err)
+				continue
+			}
+			why := "installation lab, whose first server is a.example.org"
+			if c.inst.Warning != "" {
+				why = c.inst.Warning
+			}
+			if !strings.Contains(err.Error(), why) {
+				t.Errorf("%s: the refusal of %q does not say %q: %v", c.name, host, why, err)
+			}
+		}
+	}
+}
+
+func TestInProfileReadsTheAccountsOwnFile(t *testing.T) {
+	t.Setenv(EnvVar, PublicName) // the environment is this process's, not that account's
+	SetManagedPath("")
+	t.Cleanup(func() { SetManagedPath("") })
+	dir := t.TempDir()
+	file := filepath.Join(dir, "installation.yaml")
+
+	if got := InProfile(file); !got.Same(Public()) || got.Warning != "" || got.Document() != "" {
+		t.Fatalf("no file: %+v, want the public installation", got)
+	}
+	if err := os.WriteFile(file, []byte(smallDoc), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	got := InProfile(file)
+	if got.Name != "lab" || got.Warning != "" || got.Document() != file {
+		t.Fatalf("a file: %+v from %q", got, got.Document())
+	}
+	copied, err := Load(file)
+	if err != nil || !got.Same(copied) || got.Same(Public()) {
+		t.Fatalf("the same values from two places are the same installation: %+v, %v", copied, err)
+	}
+	SetManagedPath(file)
+	if got := InProfile(filepath.Join(dir, "absent.yaml")); got.Name != "lab" || got.Document() != "" {
+		t.Fatalf("the managed document is every account's: %+v from %q", got, got.Document())
+	}
+	SetManagedPath("")
+	// A directory under that name cannot be read as a file by any account, on any system.
+	if got := InProfile(dir); !got.IsPublic() || !strings.Contains(got.Warning, dir) || got.Refuses("graph.whisper.online") == nil {
+		t.Fatalf("an unreadable file: %+v, want no key to go anywhere", got)
+	}
+}
+
+func TestTheDoHHost(t *testing.T) {
+	for hosts, want := range map[string]string{
+		"":                               "doh.example.net",
+		"hosts: { rdap: r.example.org }": "doh.example.net",
+		"hosts: { doh: Q.Example.org. }": "q.example.org",
+	} {
+		if inst, err := Parse([]byte(smallDoc + hosts)); err != nil || inst.DoHHost != want {
+			t.Errorf("%q: DoH host %q (%v), want %q", hosts, inst.DoHHost, err, want)
+		}
+	}
+	for _, key := range []string{"doh", "rdap"} {
+		_, err := Parse([]byte(smallDoc + "hosts: { " + key + ": \"no host\" }"))
+		if err == nil || !strings.Contains(err.Error(), "hosts."+key+` "no host" is not a host name`) {
+			t.Errorf("hosts.%s that is no host name: %v", key, err)
+		}
 	}
 }

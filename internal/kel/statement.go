@@ -303,7 +303,13 @@ func ParseSPKI(spkiDER []byte) (*ecdsa.PublicKey, error) {
 
 // VerifySignature checks a strict-DER, low-S ECDSA P-256/SHA-256 signature by the key in spkiDER
 // over statement.
+//
+// A slot that opens 0xd2 is a COSE_Sign1 proof over SHA-256 of the statement, checked by the same
+// key; the two forms sign different bytes, so neither replays as the other.
 func VerifySignature(spkiDER, statement, signatureDER []byte) SignatureCheck {
+	if FormOf(signatureDER) == FormCOSE {
+		return verifyCOSE(spkiDER, statement, signatureDER)
+	}
 	key, err := ParseSPKI(spkiDER)
 	if err != nil {
 		return SigMalformedKey

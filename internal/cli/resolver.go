@@ -17,6 +17,7 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/whisper-sec/whisper-cli/internal/client"
+	"github.com/whisper-sec/whisper-cli/internal/instcfg"
 	"github.com/whisper-sec/whisper-cli/internal/resolverprofile"
 	"github.com/whisper-sec/whisper-cli/internal/secfile"
 )
@@ -63,8 +64,9 @@ var (
 // that can never answer. A clear, helpful no - nothing touched, non-zero exit.
 func errResolverNeedsKey() error {
 	return fmt.Errorf("Tier-2 DNS applies your per-tenant policy, so it needs a Whisper key - "+
-		"get one free at %s, then run `whisper resolver` (save the key with `whisper login <key>`; "+
-		"preview the exact profile without a key: `whisper resolver --print`)", apiKeysURL())
+		"%s, then run `whisper resolver` (%s; "+
+		"preview the exact profile without a key: `whisper resolver --print`)",
+		keyAdvice(), client.NoKeyAdvice("save the key with `whisper login <key>`"))
 }
 
 // defaultResolverProbe53 answers "is the dedicated :53 resolver reachable from
@@ -177,7 +179,8 @@ func newResolverCmd() *cobra.Command {
 			"YOUR tenant's DNS policy applied. One command applies the best resolver\n" +
 			"profile for this OS, and `whisper resolver --off` puts everything back.\n\n" +
 			"Tier-2 resolution is per-tenant (the answers follow your policy), so applying\n" +
-			"needs a Whisper key - get one free at " + client.APIKeysURL + ".\n" +
+			"needs a Whisper key - get one free at " + client.APIKeysURL + "\n" +
+			"(from the operator, on an installation of your own).\n" +
 			"--print previews every profile without a key and changes nothing. A\n" +
 			"resolve-only device token is minted once and reused; --off revokes it.\n\n" +
 			"  whisper resolver             apply the best profile for this OS (needs a key)\n" +
@@ -290,14 +293,14 @@ func runResolver(o resolverOpts) error {
 
 	var notes []string
 	st := loadResolverState()
-	doh := firstNonBlank(st.DoHURL, resolverprofile.BareDoHURL)
+	doh := firstNonBlank(st.DoHURL, bareDoH())
 	resolverIP := st.ResolverIP
 	if o.print {
 		// A dry run mints and allocates NOTHING (no side effects, keyed or
 		// not); it shows the exact shape with clearly-marked stand-ins.
 		mintPlanned := st.DoHURL == ""
 		if mintPlanned {
-			doh = "https://doh.whisper.online/YOUR-DEVICE-TOKEN/dns-query"
+			doh = strings.TrimSuffix(bareDoH(), "dns-query") + "YOUR-DEVICE-TOKEN/dns-query"
 		}
 		allocPlanned := resolverIP == "" && (mode == resolverprofile.ModeDNS53 || prefer53)
 		if allocPlanned {
@@ -308,7 +311,7 @@ func runResolver(o resolverOpts) error {
 			notes = append(notes, "Linux default: the dedicated :53 resolver (no forwarder needed); apply verifies it answers first and falls back to the encrypted DoH forwarder profile when it does not (force that with --doh)")
 		}
 		if !keyed {
-			notes = append(notes, "applying needs a Whisper key (Tier-2 DNS applies YOUR per-tenant policy) - get one free at "+apiKeysURL()+", then run `whisper resolver`")
+			notes = append(notes, "applying needs a Whisper key (Tier-2 DNS applies YOUR per-tenant policy) - "+keyAdvice()+", then run `whisper resolver`")
 		}
 		if mintPlanned {
 			notes = append(notes, "dry run: apply will mint a resolve-only device token (op:register {device:true}) and use its real DoH URL in place of YOUR-DEVICE-TOKEN")
@@ -431,7 +434,7 @@ func runResolverOff(o resolverOpts, osName string) error {
 	p := resolverprofile.Profile{
 		Mode:        mode,
 		OS:          osName,
-		DohTemplate: firstNonBlank(st.DoHURL, resolverprofile.BareDoHURL),
+		DohTemplate: firstNonBlank(st.DoHURL, bareDoH()),
 	}
 	if st.ResolverIP != "" {
 		p.ResolverIPs = st.resolverIPs()
@@ -827,4 +830,12 @@ func renderResolverApplied(r resolverprofile.Rendered, route *resolverprofile.Ro
 // proxy in the way is a failure to reach the plane, not a statement that the device is gone.
 func isRevokeMatchedNothing(err error) bool {
 	return client.IsNotFound(err)
+}
+
+// bareDoH is the DoH endpoint of the installation in effect, without a device token.
+func bareDoH() string {
+	if inst := instcfg.Current(); !inst.IsPublic() {
+		return "https://" + inst.DoHHost + "/dns-query"
+	}
+	return resolverprofile.BareDoHURL
 }

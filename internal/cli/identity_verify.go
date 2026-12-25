@@ -27,6 +27,7 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/whisper-sec/whisper-cli/internal/client"
+	"github.com/whisper-sec/whisper-cli/internal/instcfg"
 	"github.com/whisper-sec/whisper-cli/internal/kel"
 	"github.com/whisper-sec/whisper-cli/internal/secfile"
 	"github.com/whisper-sec/whisper-cli/internal/trustverify"
@@ -191,7 +192,11 @@ func (d validatorDNS) ServedPinsFrom(ctx context.Context, f string, s []string) 
 	return d.v.ServedPinsFrom(ctx, f, s)
 }
 func (d validatorDNS) LedgerKeys(ctx context.Context) ([]client.LedgerKey, error) {
-	return d.v.LedgerKeys(ctx, "")
+	zone := "" // the public installation's
+	if inst := instcfg.Current(); !inst.IsPublic() {
+		zone = inst.BaseDomain
+	}
+	return d.v.LedgerKeys(ctx, zone)
 }
 
 // verifyClock, verifyDNS and verifyServedLogKeys are seams for tests.

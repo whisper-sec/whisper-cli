@@ -4,6 +4,7 @@
 package cli
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -233,6 +234,7 @@ func acquireRunSession(c *client.Client, agent, agentFile, tier string) (*egress
 	opts := agentPickOpts{
 		agent: agent, agentFile: agentFile, create: g.create, name: g.name,
 		useProject: true, defaultNames: enrollHostNames, command: "whisper run",
+		wait: newControlWait(c, nil),
 	}
 	// A session already running here is this host's only when the run reads this host's own agent
 	// file: --agent-file names another file, and a connect for the default one is not its agent.
@@ -319,16 +321,16 @@ func acquireRunSession(c *client.Client, agent, agentFile, tier string) (*egress
 		// proxy - the proxy keeps its own Background-rooted lifetime (see
 		// egress.StartLocalProxy) and only Stop() ends it. So cancelling cx here leaves
 		// the proxy LIVE for the child below.
-		cx, cancel := ctx()
-		var cerr error
-		if !isAutoTier(selTier) {
-			// An explicit --tier is still honoured exactly, with no silent downgrade:
-			// a person who names a tier is owed that tier or a clear failure.
-			sess, cerr = connectTierAttempt(cx, c, base, selTier, sel, 0)
-		} else {
-			sess, cerr = negotiateConnect(cx, c, base, sel, 0)
-		}
-		cancel() // ends ONLY the control ctx; the proxy stays up (its lifetime is Stop(), below)
+		cerr := opts.wait.do(func(cx context.Context) (aerr error) {
+			if !isAutoTier(selTier) {
+				// An explicit --tier is still honoured exactly, with no silent downgrade:
+				// a person who names a tier is owed that tier or a clear failure.
+				sess, aerr = connectTierAttempt(cx, c, base, selTier, sel, 0)
+			} else {
+				sess, aerr = negotiateConnect(cx, c, base, sel, 0)
+			}
+			return aerr
+		}) // do ends ONLY the control ctx; the proxy stays up (its lifetime is Stop(), below)
 		if cerr != nil {
 			return nil, cerr
 		}

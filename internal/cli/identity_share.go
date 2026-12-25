@@ -75,7 +75,7 @@ func verifyBase() string {
 	if u := strings.TrimRight(strings.TrimSpace(g.verifyURL), "/"); u != "" {
 		return u
 	}
-	return client.DefaultVerifyURL
+	return client.DefaultRDAPBase()
 }
 
 // buildIdentityShare assembles the card. The state is what the check said at this moment:

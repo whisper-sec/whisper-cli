@@ -74,3 +74,50 @@ func (k *Keypair) SignEnrolment(addr netip.Addr, wgPublicKey string, window int6
 	}
 	return base64.StdEncoding.EncodeToString(sig), nil
 }
+
+// enrolRenewalLabel is the key-separation label for a node's renewal of its own
+// Whalenet enrolment. It is part of the signed bytes, so the signature can never be
+// replayed as any other object the same key signs.
+const enrolRenewalLabel = "whalenet-v1/enrol-renewal"
+
+// EnrolRenewalStatement builds the exact bytes a node signs to renew its enrolment:
+//
+//	"whalenet-v1/enrol-renewal" 0x00 <16 address bytes> 0x00 <not_after, decimal epoch ms> 0x00 <window>
+//
+// notAfterMs is the lapse the plane last stated for this node, so a renewal names the one
+// lapse it moves and renews nothing twice; window is EnrolmentWindow's quantum. The server
+// builds the same bytes to verify the signature, and a shared vector pins both.
+func EnrolRenewalStatement(addr netip.Addr, notAfterMs, window int64) []byte {
+	a := addr.As16()
+	out := make([]byte, 0, len(enrolRenewalLabel)+1+16+1+20+1+20)
+	out = append(out, enrolRenewalLabel...)
+	out = append(out, 0)
+	out = append(out, a[:]...)
+	out = append(out, 0)
+	out = append(out, strconv.FormatInt(notAfterMs, 10)...)
+	out = append(out, 0)
+	out = append(out, strconv.FormatInt(window, 10)...)
+	return out
+}
+
+// SignEnrolRenewal returns the base64 ECDSA-P256/SHA-256 DER signature over
+// EnrolRenewalStatement: the value of op:list{kind:'whale',view:'peers'}'s
+// enrol_renewal.signature. Only the identity key can make it, which is why a leaked API
+// credential alone cannot keep a node enrolled.
+func (k *Keypair) SignEnrolRenewal(addr netip.Addr, notAfterMs, window int64) (string, error) {
+	if k == nil || k.Private == nil {
+		return "", errors.New("no identity key to sign with")
+	}
+	if !addr.IsValid() || !addr.Is6() || addr.Is4In6() {
+		return "", errors.New("a renewal binds an IPv6 /128")
+	}
+	if notAfterMs < 0 { // 0 is a node with no expiry set, and its first renewal sets one
+		return "", errors.New("no enrolment lapse to renew")
+	}
+	digest := sha256.Sum256(EnrolRenewalStatement(addr, notAfterMs, window))
+	sig, err := ecdsa.SignASN1(rand.Reader, k.Private, digest[:])
+	if err != nil {
+		return "", errors.New("could not sign the enrolment renewal")
+	}
+	return base64.StdEncoding.EncodeToString(sig), nil
+}

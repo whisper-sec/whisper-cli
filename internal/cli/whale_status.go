@@ -16,6 +16,7 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/whisper-sec/whisper-cli/internal/client"
+	"github.com/whisper-sec/whisper-cli/internal/wgtun"
 	"github.com/whisper-sec/whisper-cli/internal/whale"
 )
 
@@ -90,6 +91,9 @@ type whaleSelf struct {
 	Tenant     string `json:"tenant,omitempty"`
 	KeyPresent bool   `json:"key_present"`
 	KeySource  string `json:"key_source,omitempty"`
+	// Enrolment is this node's Whalenet enrolment: enrolled until a date, expired since one, or
+	// pending approval. Nil when the plane states none (not a whale node, or a box from before expiry).
+	Enrolment *whaleEnrolment `json:"enrolment,omitempty"`
 }
 
 // whaleStatusPeer is one fleet member plus what we know about the path to it.
@@ -129,6 +133,9 @@ type whaleStatusView struct {
 	// the same reading a person gets rather than having to re-derive it.
 	SnapshotNote string   `json:"snapshot_note,omitempty"`
 	Notes        []string `json:"notes,omitempty"`
+	// Names is this node's members-only fleet-name state, as its live tunnel published it:
+	// the domains that answer here, how many hosts it may resolve, and each domain's OS route.
+	Names *wgtun.PathNamesRecord `json:"names,omitempty"`
 }
 
 // buildWhaleStatus assembles the view. Every leg is fail-open: an unreachable control
@@ -167,6 +174,13 @@ func buildWhaleStatus(cx context.Context, agentFile string, wantPeers, probe boo
 	if view.Self.Address == "" {
 		view.Self.Address = client.ReadAgentFile(agentFile)
 	}
+	// The fleet names are a property of this host's live tunnel, read from its own record,
+	// so they show on a keyless run too.
+	if view.Self.Address != "" {
+		if rec, ok := wgtun.ReadPathStateFor("", view.Self.Address); ok && rec.Names != nil {
+			view.Names = rec.Names
+		}
+	}
 	// `whale serve` brings its own tunnel up in-process rather than joining the persistent
 	// session `whisper connect` installs, so this host can be carrying real traffic on a routable
 	// /128 in the same minute these cells read `not connected` and `none yet - run: whisper
@@ -186,13 +200,19 @@ func buildWhaleStatus(cx context.Context, agentFile string, wantPeers, probe boo
 
 	if !view.Self.KeyPresent {
 		view.Notes = append(view.Notes,
-			"no key in effect, so your fleet is not listed - run `whisper login` to see it")
+			"no key in effect, so your fleet is not listed - "+client.NoKeyAdvice("run `whisper login`")+" to see it")
 		return view
 	}
 	c, cerr := resolveClient(false, false)
 	if cerr != nil || c == nil {
 		view.Notes = append(view.Notes, "could not build a control-plane client, so your fleet is not listed")
 		return view
+	}
+	view.Self.Enrolment = readWhaleEnrolment(cx, c, view.Self.Address)
+	if e := view.Self.Enrolment; e != nil && e.State == "expired" {
+		view.Notes = append(view.Notes, "this node's Whalenet enrolment lapsed at "+e.NotAfter+": it still "+
+			"resolves and reaches the internet, but holds no peers and no peer holds it. Its registrant "+
+			"brings it back with `whisper whale approve`.")
 	}
 	peers, ferr := whaleFleet(cx, c)
 	if ferr != nil {
@@ -337,7 +357,7 @@ func indexByteSafe(s string, b byte) int {
 // that keeps the PATH column from being read as a promise.
 func renderWhaleStatus(view whaleStatusView, showSelf, showPeers, probed bool) {
 	if showSelf {
-		keyCell := "not set - run: whisper login"
+		keyCell := "not set - " + client.NoKeyHint()
 		if view.Self.KeyPresent {
 			keyCell = "set (" + view.Self.KeySource + ")"
 		}
@@ -356,7 +376,19 @@ func renderWhaleStatus(view whaleStatusView, showSelf, showPeers, probed bool) {
 			[]string{"connection", view.Self.Connection + connSuffix(view.Self)},
 			[]string{"key", keyCell},
 		)
+		if cell, _ := whaleNamesCell(view.Names); cell != "" {
+			rows = append(rows, []string{"names", cell})
+		}
+		if cell := enrolmentCell(view.Self.Enrolment); cell != "" {
+			rows = append(rows, []string{"enrolment", cell})
+		}
 		printTable([]string{"NODE", ""}, rows)
+		if _, notes := whaleNamesCell(view.Names); len(notes) > 0 {
+			fmt.Fprintln(os.Stdout)
+			for _, n := range notes {
+				whaleNote("%s", n)
+			}
+		}
 	}
 
 	if showPeers && len(view.Peers) > 0 {
@@ -506,4 +538,29 @@ func renderWhaleAccepting(rows []whaleAccept) {
 	if public {
 		whaleNote("a port here admits THE INTERNET. `whisper service install --no-accept`, or stopping the connection, ends it.")
 	}
+}
+
+// whaleNamesCell renders the fleet-name block: the NODE table cell (the domains and how many hosts
+// this node may resolve) and one note per domain this host does not route, in the words the ADR
+// gives `whale status` ("names: <fleet>.internal is already used on this host"). Empty for a node
+// with no fleet names.
+func whaleNamesCell(n *wgtun.PathNamesRecord) (string, []string) {
+	if n == nil || len(n.Domains) == 0 && len(n.Routes) == 0 {
+		return "", nil
+	}
+	cell := "none"
+	if len(n.Domains) > 0 {
+		hosts := "hosts"
+		if n.Hosts == 1 {
+			hosts = "host"
+		}
+		cell = strings.Join(n.Domains, ", ") + fmt.Sprintf(" (%d %s, members only)", n.Hosts, hosts)
+	}
+	var notes []string
+	for _, r := range n.Routes {
+		if r.State != "routed" && r.Note != "" {
+			notes = append(notes, r.Note)
+		}
+	}
+	return cell, notes
 }

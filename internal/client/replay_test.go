@@ -4,9 +4,11 @@
 package client
 
 import (
+	"bytes"
 	"context"
 	"crypto/tls"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -14,6 +16,7 @@ import (
 	"net/http/httptrace"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -21,7 +24,7 @@ import (
 	"golang.org/x/net/http2/hpack"
 )
 
-// The HTTP/2 transport must never resend a control write the server may already have processed: a
+// A control write the server may already have processed must never be sent twice over HTTP/2: a
 // PROTOCOL_ERROR reset after the request was read is answered with an error, not a resend.
 
 // h2ResetServer is an HTTP/2 server that reads every request to its end, records it, and then rejects
@@ -33,9 +36,11 @@ type h2ResetServer struct {
 	mu     sync.Mutex
 	reqs   []string // the body of each request the server saw in full, in order
 	seen   chan struct{}
+	conns  atomic.Int32 // HTTP/2 connections opened to the server
 }
 
-// The ways a server rejects a stream that the HTTP/2 transport retries on its own.
+// The ways a server rejects a stream. The HTTP/2 transport resends after the last two on its own; Go 1.27
+// stopped doing so after a PROTOCOL_ERROR, which it now returns to its caller.
 var (
 	rejectProtocolError = func(fr *http2.Framer, id uint32) error { return fr.WriteRSTStream(id, http2.ErrCodeProtocol) }
 	rejectRefusedStream = func(fr *http2.Framer, id uint32) error { return fr.WriteRSTStream(id, http2.ErrCodeRefusedStream) }
@@ -69,6 +74,7 @@ func (s *h2ResetServer) serve(c *tls.Conn) {
 	if _, err := io.ReadFull(c, preface); err != nil || string(preface) != http2.ClientPreface {
 		return
 	}
+	s.conns.Add(1)
 	fr := http2.NewFramer(c, c)
 	fr.ReadMetaHeaders = hpack.NewDecoder(4096, nil)
 	if fr.WriteSettings() != nil {
@@ -141,10 +147,10 @@ func (s *h2ResetServer) client() *Client {
 	return New(Config{ControlURL: s.srv.URL, HTTPClient: s.srv.Client(), Cred: Credential{Value: "k", Source: SourceFlag}})
 }
 
-// The harness itself: without the guard, the HTTP/2 transport does resend the reset POST. Without this
+// The harness itself: without the guard, the HTTP/2 transport does resend the refused POST. Without this
 // the tests below could pass against a server that never triggers the retry at all.
 func TestH2Reset_UnguardedTransportResendsThePost(t *testing.T) {
-	s := newH2ResetServer(t)
+	s := newH2RejectServer(t, rejectRefusedStream)
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	errc := make(chan error, 1)
@@ -157,7 +163,7 @@ func TestH2Reset_UnguardedTransportResendsThePost(t *testing.T) {
 		errc <- err
 	}()
 	if !s.waitSeen(2, 8*time.Second) {
-		t.Fatalf("the bare HTTP/2 transport sent the POST %d time(s), want a resend after the PROTOCOL_ERROR reset",
+		t.Fatalf("the bare HTTP/2 transport sent the POST %d time(s), want a resend after the REFUSED_STREAM reset",
 			len(s.requests()))
 	}
 	cancel()
@@ -215,7 +221,7 @@ func TestH2Reset_ReplayableRequestsKeepTheTransportRetry(t *testing.T) {
 	}
 	for name, mk := range cases {
 		t.Run(name, func(t *testing.T) {
-			s := newH2ResetServer(t)
+			s := newH2RejectServer(t, rejectRefusedStream)
 			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 			defer cancel()
 			errc := make(chan error, 1)
@@ -235,8 +241,8 @@ func TestH2Reset_ReplayableRequestsKeepTheTransportRetry(t *testing.T) {
 	}
 }
 
-// A whisper.agents read keeps the transport's resend after each kind of reset the HTTP/2 transport
-// retries, and a write sent the same way does not: the read changes nothing, so sending it again is safe.
+// A whisper.agents read is resent after each kind of reset, by the transport or by the guard, and a write
+// sent the same way is not: the read changes nothing, so sending it again is safe.
 func TestAgents_H2ResetResendsAReadButNotAWrite(t *testing.T) {
 	rejects := map[string]func(fr *http2.Framer, id uint32) error{
 		"GOAWAY":         rejectGoAway,
@@ -256,7 +262,7 @@ func TestAgents_H2ResetResendsAReadButNotAWrite(t *testing.T) {
 			if !s.waitSeen(2, 8*time.Second) {
 				cancel()
 				err := <-errc
-				t.Fatalf("the list was sent %d time(s) (err=%v), want the transport's resend kept", len(s.requests()), err)
+				t.Fatalf("the list was sent %d time(s) (err=%v), want it resent", len(s.requests()), err)
 			}
 			cancel()
 			if err := <-errc; errors.Is(err, ErrNotResent) {
@@ -279,6 +285,195 @@ func TestAgents_H2ResetResendsAReadButNotAWrite(t *testing.T) {
 				t.Fatalf("the server saw %q, want one register", got)
 			}
 		})
+	}
+}
+
+// answerH2 serves a stream in full: a 200 with body, or with none (a HEAD must not get one).
+func answerH2(fr *http2.Framer, id uint32, body string) error {
+	var hdr bytes.Buffer
+	enc := hpack.NewEncoder(&hdr)
+	for _, f := range []hpack.HeaderField{{Name: ":status", Value: "200"}, {Name: "content-type", Value: "application/json"}} {
+		if err := enc.WriteField(f); err != nil {
+			return err
+		}
+	}
+	if err := fr.WriteHeaders(http2.HeadersFrameParam{StreamID: id, BlockFragment: hdr.Bytes(), EndHeaders: true, EndStream: body == ""}); err != nil || body == "" {
+		return err
+	}
+	return fr.WriteData(id, true, []byte(body))
+}
+
+// newH2ResetThenAnswerServer resets the first stream with PROTOCOL_ERROR and answers the rest with body.
+func newH2ResetThenAnswerServer(t *testing.T, body string) *h2ResetServer {
+	var n atomic.Int32
+	return newH2RejectServer(t, func(fr *http2.Framer, id uint32) error {
+		if n.Add(1) == 1 {
+			return rejectProtocolError(fr, id)
+		}
+		return answerH2(fr, id, body)
+	})
+}
+
+// okEnvelope is a control reply that decodes.
+const okEnvelope = `{"ok":true,"status":200,"result":{}}`
+
+// readCases are the reads the guard resends: every op on the allowlist, and a bare GET and HEAD.
+func readCases() map[string]func(ctx context.Context, s *h2ResetServer) error {
+	cases := map[string]func(ctx context.Context, s *h2ResetServer) error{}
+	for op := range readOnlyOps {
+		cases["op "+op] = func(ctx context.Context, s *h2ResetServer) error {
+			_, err := s.client().Agents(ctx, op, nil)
+			return err
+		}
+	}
+	for _, method := range []string{http.MethodGet, http.MethodHead} {
+		cases[method] = func(ctx context.Context, s *h2ResetServer) error {
+			req, err := http.NewRequestWithContext(ctx, method, s.srv.URL, nil)
+			if err != nil {
+				return err
+			}
+			resp, err := s.client().http.Do(req)
+			if err == nil {
+				resp.Body.Close()
+			}
+			return err
+		}
+	}
+	return cases
+}
+
+// A read whose stream is reset with PROTOCOL_ERROR is sent once more, whole, on a new connection, and the
+// caller gets the answer. Go 1.27's transport no longer does that, so the guard does.
+func TestRead_H2ProtocolErrorResetIsResentOnceOnANewConnection(t *testing.T) {
+	for name, send := range readCases() {
+		t.Run(name, func(t *testing.T) {
+			body := okEnvelope
+			if name == http.MethodGet || name == http.MethodHead {
+				body = ""
+			}
+			s := newH2ResetThenAnswerServer(t, body)
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			if err := send(ctx, s); err != nil {
+				t.Fatalf("err = %v, want the second send answered", err)
+			}
+			got := s.requests()
+			if len(got) != 2 || got[0] != got[1] {
+				t.Fatalf("the server saw %q, want the same read twice", got)
+			}
+			if n := s.conns.Load(); n != 2 {
+				t.Fatalf("the read used %d connection(s), want the second send on a new one", n)
+			}
+		})
+	}
+}
+
+// Once, not until the timeout: a second reset reaches the caller as an error that says so, and never as
+// one that claims the server may have applied something.
+func TestRead_ASecondH2ProtocolErrorResetIsReported(t *testing.T) {
+	for name, send := range readCases() {
+		t.Run(name, func(t *testing.T) {
+			s := newH2ResetServer(t)
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			err := send(ctx, s)
+			if !errors.Is(err, ErrReadReset) || errors.Is(err, ErrNotResent) {
+				t.Fatalf("err = %v, want ErrReadReset and not ErrNotResent", err)
+			}
+			if !protocolErrorReset(err) {
+				t.Fatalf("err = %v, want the reset itself still in the chain", err)
+			}
+			if ctx.Err() != nil {
+				t.Fatalf("the read returned only when its context ended: %v", ctx.Err())
+			}
+			if got := s.requests(); len(got) != 2 {
+				t.Fatalf("the server saw the read %d times, want exactly two", len(got))
+			}
+		})
+	}
+}
+
+// A server that would answer a second send does not get one for a write.
+func TestWrite_H2ProtocolErrorResetIsNeverResent(t *testing.T) {
+	writes := map[string]func(ctx context.Context, c *Client) error{
+		"op register": func(ctx context.Context, c *Client) error {
+			_, err := c.Agents(ctx, "register", map[string]any{"name": "bot"})
+			return err
+		},
+		"raw Cypher": func(ctx context.Context, c *Client) error {
+			_, err := c.Query(ctx, "CALL whisper.agents({op:'list'})")
+			return err
+		},
+	}
+	for name, send := range writes {
+		t.Run(name, func(t *testing.T) {
+			s := newH2ResetThenAnswerServer(t, okEnvelope)
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			if err := send(ctx, s.client()); !errors.Is(err, ErrNotResent) || errors.Is(err, ErrReadReset) {
+				t.Fatalf("err = %v, want ErrNotResent", err)
+			}
+			if got := s.requests(); len(got) != 1 {
+				t.Fatalf("the server saw the write %d times, want once: %q", len(got), got)
+			}
+		})
+	}
+}
+
+// An Idempotency-Key makes a POST replayable for net/http, not a read, and other methods are not reads.
+func TestIsRead(t *testing.T) {
+	mk := func(method string) *http.Request {
+		req, _ := http.NewRequest(method, "https://example.invalid/", strings.NewReader("x"))
+		return req
+	}
+	keyed := mk(http.MethodPost)
+	keyed.Header.Set("Idempotency-Key", "k")
+	for _, tc := range []struct {
+		name string
+		req  *http.Request
+		want bool
+	}{
+		{"GET", mk(http.MethodGet), true},
+		{"HEAD", mk(http.MethodHead), true},
+		{"POST marked as a read", mk(http.MethodPost).WithContext(withReplayOK(context.Background())), true},
+		{"POST", mk(http.MethodPost), false},
+		{"POST with an Idempotency-Key", keyed, false},
+		{"PUT", mk(http.MethodPut), false},
+		{"DELETE", mk(http.MethodDelete), false},
+	} {
+		if got := isRead(tc.req); got != tc.want {
+			t.Errorf("%s: isRead = %v, want %v", tc.name, got, tc.want)
+		}
+	}
+}
+
+// Any other failure of a read is returned as it is, after one send.
+func TestSendRead_ResendsOnlyAfterAProtocolError(t *testing.T) {
+	boom := errors.New("boom")
+	sends := 0
+	g := &replayGuard{base: roundTripFunc(func(*http.Request) (*http.Response, error) {
+		sends++
+		return nil, boom
+	})}
+	req, _ := http.NewRequest(http.MethodGet, "https://example.invalid/", nil)
+	if _, err := g.RoundTrip(req); !errors.Is(err, boom) || sends != 1 {
+		t.Fatalf("err = %v after %d send(s), want boom after one", err, sends)
+	}
+}
+
+// Only a PROTOCOL_ERROR stream error counts, however deep it is wrapped.
+func TestProtocolErrorReset(t *testing.T) {
+	for _, tc := range []struct {
+		err  error
+		want bool
+	}{
+		{fmt.Errorf("send: %w", h2StreamError{StreamID: 1, Code: h2ProtocolError}), true},
+		{h2StreamError{StreamID: 1, Code: uint32(http2.ErrCodeInternal)}, false},
+		{io.ErrUnexpectedEOF, false},
+	} {
+		if got := protocolErrorReset(tc.err); got != tc.want {
+			t.Errorf("protocolErrorReset(%v) = %v, want %v", tc.err, got, tc.want)
+		}
 	}
 }
 
