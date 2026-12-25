@@ -392,6 +392,25 @@ func TestT2Resolver_OffRevertsAndRevokes(t *testing.T) {
 	}
 }
 
+// With two-person approval on, the revoke waits. Each run would record one more request, so --off
+// says to wait, not to retry, and keeps the state for the run after the approval.
+func TestT2Resolver_OffHeldForASecondKeyDoesNotSayRetry(t *testing.T) {
+	t2rSetup(t, "linux", &t2rFakeApplier{host: resolverprofile.Host{ResolvedActive: true}})
+	p := &wdPlane{revoke: heldAnswer}
+	srv := p.server(t)
+	defer srv.Close()
+	g.controlURL, g.key = srv.URL, "whisper_live_test"
+	saveResolverState(resolverState{Token: t2rTok, Address: t2rAddr, DoHURL: t2rDoH, Mode: "doh", OS: "linux"})
+
+	_, stderr, err := t2rRun(t, "--off")
+	if err == nil || !strings.Contains(stderr, "waits for a second key") || strings.Contains(stderr, "to retry") {
+		t.Fatalf("a held revoke: err %v, stderr %q", err, stderr)
+	}
+	if _, serr := os.Stat(resolverStatePathFn()); serr != nil {
+		t.Fatalf("the state must stay for the run after the approval: %v", serr)
+	}
+}
+
 func TestT2Resolver_OffKeylessIsIdempotentNoOp(t *testing.T) {
 	// Nothing applied, no key: --off still succeeds (guards make the revert a
 	// no-op) and no control-plane call is made.

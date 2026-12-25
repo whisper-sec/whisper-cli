@@ -67,7 +67,7 @@ func TestEnroll3435_ReusedAgentByHostNameStoresTheReissuedKey(t *testing.T) {
 }
 
 // An older server (or any refusal) leaves the host keyless: the account key goes,
-// the host reports keylessly, and one line says what happened and what to do.
+// the host does not report, and one line says what happened and what to do.
 func TestEnroll3435_RekeyFailureFallsBackToKeylessWithOneLine(t *testing.T) {
 	testenv.HermeticHome(t)
 	withServiceContext(t, rootWithSensor())
@@ -95,8 +95,19 @@ func TestEnroll3435_RekeyFailureFallsBackToKeylessWithOneLine(t *testing.T) {
 	writeHostKeyNote(&buf, res.agent, res.hostKey)
 	out := buf.String()
 	if strings.Count(out, "\n") != 1 || !strings.Contains(out, "could not reissue") ||
-		!strings.Contains(out, "does not offer op:rekey") || !strings.Contains(out, "keylessly") {
+		!strings.Contains(out, "does not offer op:rekey") || !strings.Contains(out, "does not report") {
 		t.Fatalf("want one clear line, got %q", out)
+	}
+}
+
+// A reissue ends the key of every other host that runs this agent, so both lines say it.
+func TestAReissueSaysWhatItDoesToAnotherHost(t *testing.T) {
+	for _, shared := range []bool{true, false} {
+		var buf bytes.Buffer
+		writeHostKeyNote(&buf, "ag_1", hostKeyOutcome{path: "/k", stored: true, rekeyed: true, shared: shared})
+		if out := buf.String(); strings.Count(out, "\n") != 1 || !strings.Contains(out, "another host with this agent loses its connection") {
+			t.Fatalf("shared=%v: %q", shared, out)
+		}
 	}
 }
 
@@ -121,7 +132,7 @@ func TestEnroll3435_ReusedAgentRekeyFailureStillBinds(t *testing.T) {
 	}
 }
 
-// A host that already holds its agent's own key calls nothing on a re-run, forced or not.
+// A host that already holds its agent's own key asks one thing on a re-run: whether that key still works.
 func TestEnroll3435_HostHoldingItsAgentKeyAsksForNothing(t *testing.T) {
 	testenv.HermeticHome(t)
 	withServiceContext(t, rootWithSensor())
@@ -131,11 +142,12 @@ func TestEnroll3435_HostHoldingItsAgentKeyAsksForNothing(t *testing.T) {
 		t.Fatal(err)
 	}
 	*seen = nil
+	asked := withAgentKeyAnswer(t, nil)
 	if _, err := runEnroll("", false); err != nil {
 		t.Fatal(err)
 	}
-	if len(*seen) != 0 {
-		t.Fatalf("a host holding its agent key must call nothing; ops %v", opsSeen(*seen))
+	if len(*seen) != 0 || len(*asked) != 1 {
+		t.Fatalf("a host holding its agent key asks only whether it works; ops %v, asked %v", opsSeen(*seen), *asked)
 	}
 	if rekeyHostKey(t) != "whisper_live_oncekey" {
 		t.Fatalf("the agent key must be untouched, got %q", rekeyHostKey(t))
@@ -230,6 +242,7 @@ func TestEnroll3435_ReissuedKeyIsKeptBesideTheMarker(t *testing.T) {
 		t.Fatalf("want the reissued key kept for %q, got %q %q %v", first.agent, agent, key, ok)
 	}
 	*seen = nil
+	withAgentKeyAnswer(t, nil)
 	if _, err := runEnroll("", false); err != nil || len(*seen) != 0 {
 		t.Fatalf("a second re-run must ask nothing; ops %v %v", opsSeen(*seen), err)
 	}

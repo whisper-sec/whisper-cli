@@ -465,6 +465,62 @@ func TestInitWiresLaunch(t *testing.T) {
 	b.stopStream()
 }
 
+// An act the account's two-person approval holds answers ok with a waiting request. Nothing has
+// changed, so no card may say "agent revoked" or "identity ready".
+func TestRunWriteAnActThatWaitsForASecondKeyIsNotDone(t *testing.T) {
+	const id = "wa_00112233445566778899"
+	for op, kind := range map[string]string{"revoke": "withdraw", "identity": "release"} {
+		t.Run(op, func(t *testing.T) {
+			c, _ := deepentui_control(t, 202, `{"ok":true,"status":202,"result":{"columns":["status","request","action","agent","expires_at"],`+
+				`"rows":[["pending_approval","`+id+`","`+kind+`","a1","2026-12-25T01:00:00Z"]]}}`)
+			m := runWrite(c, op, map[string]any{"agent": "a1"})().(writeResultMsg)
+			if m.err == nil || m.pending == nil || m.summary != nil || !strings.Contains(m.err.Error(), id) {
+				t.Fatalf("a held act must be an error naming its request: %+v", m)
+			}
+			a := newTestApp(t, 100, 30)
+			if _, cmd := a.onWriteResult(m); cmd != nil || a.overlay != overlayResult {
+				t.Fatal("the waiting card is open, and nothing changed, so nothing is refreshed")
+			}
+			for _, done := range []string{"agent revoked", "identity ready"} {
+				if strings.Contains(a.result, done) {
+					t.Fatalf("the card says %q:\n%s", done, a.result)
+				}
+			}
+			for _, want := range []string{"nothing has changed yet", "approvals approve " + id, "approvals cancel " + id} {
+				if !strings.Contains(a.result, want) {
+					t.Fatalf("the card does not say %q:\n%s", want, a.result)
+				}
+			}
+		})
+	}
+	// A row whose status only looks alike carries no request, so it is an ordinary answer.
+	c, _ := deepentui_control(t, 200, deepentui_env(`"agent","status"`, `["a1","pending_approval"]`))
+	if m := runWrite(c, "connect", map[string]any{"agent": "a1"})().(writeResultMsg); m.err != nil || m.pending != nil {
+		t.Fatalf("not a held act: %+v", m)
+	}
+}
+
+// The card spells out what does not print, and gives a command only for a request id it can read.
+func TestTheWaitingCardShowsValuesClean(t *testing.T) {
+	r := client.ApprovalRequest{Request: "wa_00112233445566778899", Kind: "withdraw", Agent: "a1\x1b[2K\r\n\u202e", Address: "2a04:2a01:9::aa\x1b", ExpiresAt: "t\u009b"}
+	card := renderPendingCard(r)
+	if strings.ContainsAny(card, "\x1b\r\u202e\u009b") || !strings.Contains(card, `"a1\x1b[2K\r\n\u202e"`) || !strings.Contains(card, `"2a04:2a01:9::aa\x1b"`) {
+		t.Fatalf("the card must spell the values out: %q", card)
+	}
+	if !strings.Contains(card, "approvals approve "+r.Request) {
+		t.Fatalf("the card must say what to run: %q", card)
+	}
+	r.Others = 2
+	if card = renderPendingCard(r); !strings.Contains(card, "names 2 more") {
+		t.Fatalf("the card must say that more is waiting: %q", card)
+	}
+	r.Request = "wa_1; rm x"
+	if card = renderPendingCard(r); strings.Contains(card, "approvals approve") || strings.Contains(card, "approvals cancel") ||
+		!strings.Contains(card, "whisper identity approvals\n") || !strings.Contains(card, "nothing has changed yet") {
+		t.Fatalf("an id of another form goes in no command: %q", card)
+	}
+}
+
 // TestRunWriteRevokeThatMatchedNothingIsNotARevoke is the TUI half of the revoke-verdict fix. The plane answers a
 // revoke that matched nothing with a 404 NOT_FOUND; an older plane answered it with an ok row
 // whose status is not_found, and the TUI opened its "agent revoked" card for that. Both are now

@@ -9,6 +9,7 @@ import (
 	"net/netip"
 	"strings"
 	"testing"
+	"time"
 
 	"golang.zx2c4.com/wireguard/conn"
 	"golang.zx2c4.com/wireguard/device"
@@ -114,6 +115,79 @@ func TestCheckInAfterAFailoverStaysOnTheSurvivor(t *testing.T) {
 	}
 	if tn.cfg.Primary() != c || tn.fo.Enabled() {
 		t.Fatalf("an answer without the active node is followed: %v", tn.cfg.Primary())
+	}
+}
+
+// A tunnel called dead sends nothing, so the failover's own step is off: the dead path tries the
+// other node itself. The filter stays closed throughout; only a handshake opens it.
+func TestARefusingTunnelTriesEveryNodeInTurn(t *testing.T) {
+	tn, a, b := failoverTunnel(t)
+	dead := newDeadPath()
+	now := time.Unix(1_800_000_000, 0)
+	for i, want := range []wgtun.Node{b, a, b, a, b} {
+		tn.refusing(now, &dead)
+		if tn.cfg.Primary() != want || tn.fo.Active() != want {
+			t.Fatalf("pass %d asked %v, want %v", i, tn.cfg.Primary(), want)
+		}
+		dump, err := tn.dev.IpcGet()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if n := strings.Count(dump, "public_key="); n != 1 || !strings.Contains(dump, "public_key="+want.ServerPublicKeyHex) {
+			t.Fatalf("pass %d: the node asked must be the only box peer (%d peers)", i, n)
+		}
+		// Within its turn the node is left to answer.
+		tn.refusing(now.Add(nudgeEvery-time.Second), &dead)
+		if tn.cfg.Primary() != want {
+			t.Fatalf("pass %d: the node was left before its turn was over", i)
+		}
+		now = now.Add(nudgeEvery)
+	}
+}
+
+// The renewal still names the node that is down first. That node gets one turn, then the survivor.
+func TestARenewalNamingTheDeadNodeDoesNotPinTheTunnelToIt(t *testing.T) {
+	tn, a, b := failoverTunnel(t)
+	renewals := 0
+	tn.renew = func() (wgtun.Config, error) {
+		renewals++
+		return wgtun.Config{Address: tSelf, Endpoint: a.Endpoint, ServerPublicKeyHex: a.ServerPublicKeyHex,
+			Nodes: []wgtun.Node{a, b}}, nil
+	}
+	now := time.Unix(1_800_000_000, 0)
+	dead := newDeadPath()
+	dead.nextRenew = now
+	tn.refusing(now, &dead)
+	if renewals != 1 || tn.cfg.Primary() != a {
+		t.Fatalf("after %d renewals the tunnel asks %v; the renewed node gets its turn", renewals, tn.cfg.Primary())
+	}
+	tn.refusing(now.Add(nudgeEvery), &dead)
+	if renewals != 1 || tn.cfg.Primary() != b {
+		t.Fatalf("after %d renewals the tunnel asks %v, want the survivor", renewals, tn.cfg.Primary())
+	}
+}
+
+// A renewal that fails does not hold up the next node, and one node alone is nudged as before.
+func TestARefusingTunnelWithAFailedRenewalOrOneNode(t *testing.T) {
+	tn, a, b := failoverTunnel(t)
+	tn.renew = func() (wgtun.Config, error) { return wgtun.Config{}, ErrRenewRefused }
+	now := time.Unix(1_800_000_000, 0)
+	dead := newDeadPath()
+	dead.nextRenew = now
+	tn.refusing(now, &dead)
+	if tn.cfg.Primary() != b || !dead.renewRefused || !dead.nextRenew.Equal(now.Add(renewMax)) {
+		t.Fatalf("asked %v, refused %v, next renewal in %s", tn.cfg.Primary(), dead.renewRefused, dead.nextRenew.Sub(now))
+	}
+
+	one, a1, _ := failoverTunnel(t)
+	one.cfg.Nodes = nil
+	one.fo = one.newFailover()
+	dead = newDeadPath()
+	for i := 0; i < 2*rebindEvery; i++ {
+		one.refusing(now.Add(time.Duration(i)*nudgeEvery), &dead)
+	}
+	if one.cfg.Primary() != a1 || a1 != a || dead.nudges != 2*rebindEvery {
+		t.Fatalf("one node: asked %v, %d nudges", one.cfg.Primary(), dead.nudges)
 	}
 }
 

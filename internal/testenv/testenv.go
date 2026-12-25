@@ -38,6 +38,9 @@ var credentialEnv = []string{
 	"WHISPER_KEY",
 	"WHISPER_BEARER",
 	"WHISPER_TOKEN",
+	// Not a credential, but it decides whether the key file supplies one: a shell that sets
+	// it would otherwise turn every key-file test off.
+	"WHISPER_NO_KEY_FILE",
 }
 
 // HermeticHome points every per-user directory this module can resolve at a fresh

@@ -495,6 +495,11 @@ func newConfigCmd() *cobra.Command {
 			if activeSysPolicy.Origin != "" {
 				cfg["managed_policy"] = activeSysPolicy.Origin
 			}
+			// Named only when the switch is set, like managed_policy, so a key_source of none
+			// beside a key file that is right there explains itself.
+			if client.KeyFileDisabled() {
+				cfg["key_file_read"] = false
+			}
 			if g.jsonOut {
 				emitJSONValue(cfg)
 				return nil
@@ -512,6 +517,9 @@ func newConfigCmd() *cobra.Command {
 			}
 			if p, ok := cfg["managed_policy"].(string); ok {
 				rows = append(rows, []string{"managed_policy", p})
+			}
+			if _, ok := cfg["key_file_read"]; ok {
+				rows = append(rows, []string{"key_file_read", "false (" + client.NoKeyFileEnv + " is set)"})
 			}
 			printTable([]string{"SETTING", "VALUE"}, rows)
 			return nil

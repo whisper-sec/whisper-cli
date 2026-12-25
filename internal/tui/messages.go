@@ -51,6 +51,9 @@ type writeResultMsg struct {
 	// nothingRevoked marks an op:revoke that matched no agent of this account: err
 	// says so, and the fleet is refreshed because the row the operator picked is stale.
 	nothingRevoked bool
+	// pending is the request an act became because the account asks for two people: nothing has
+	// changed yet, and err says so.
+	pending *client.ApprovalRequest
 }
 
 // toastMsg shows a transient status line (an error detail or a success note).

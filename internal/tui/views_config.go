@@ -66,7 +66,11 @@ func (v *configView) view(w, h int) string {
 	row("key", maskKey(cred.Value))
 	row("source", string(orSource(cred.Source)))
 	row("scheme", authScheme(cred))
-	row("key file", client.DefaultKeyFile())
+	keyFile := client.DefaultKeyFile()
+	if client.KeyFileDisabled() {
+		keyFile += th.Dim.Render("   (not read: " + client.NoKeyFileEnv + " is set)")
+	}
+	row("key file", keyFile)
 	b.WriteString("\n")
 
 	b.WriteString(th.Accent.Render("appearance") + "\n")

@@ -95,7 +95,7 @@ func TestEnrollAsAnAdministratorBindsWhereTheSensorServiceReads(t *testing.T) {
 }
 
 // A second run from the same shell is free: the marker is where the service reads it, so
-// the run says it is already bound and calls nothing.
+// the run says it is already bound and asks only whether the kept key still works.
 func TestEnrollAsAnAdministratorIsIdempotentOnTheServicesMarker(t *testing.T) {
 	testenv.HermeticHome(t)
 	sys := systemProfileDir(t)
@@ -107,6 +107,7 @@ func TestEnrollAsAnAdministratorIsIdempotentOnTheServicesMarker(t *testing.T) {
 	}
 	before, _ := os.ReadFile(filepath.Join(sys, "bound"))
 	*seen = nil
+	withAgentKeyAnswer(t, nil)
 
 	res, err := runEnroll("", false)
 	if err != nil || !res.already {

@@ -164,7 +164,8 @@ func runGuided(opts guidedOptions, gio guidedIO) error {
 
 // guidedClient resolves the credential for the guided flow. A missing key on a TTY runs
 // the login flow (device-flow or paste) inline, then re-resolves; a missing key with no
-// TTY is the ONE hard exit - a friendly usage error, never a hang or a help dump.
+// TTY, or with WHISPER_NO_KEY_FILE set, is the ONE hard exit - a friendly error,
+// never a hang or a help dump.
 func guidedClient(opts guidedOptions, gio guidedIO) (*client.Client, error) {
 	c, err := resolveClient(false, false)
 	if err != nil {
@@ -173,7 +174,11 @@ func guidedClient(opts guidedOptions, gio guidedIO) (*client.Client, error) {
 	if c != nil && !c.Credential().IsZero() {
 		return c, nil
 	}
-	// No key.
+	// No key. With WHISPER_NO_KEY_FILE set, signing in cannot help: it saves the key where the
+	// switch says not to look. So say that and stop, on a terminal or not.
+	if client.KeyFileDisabled() {
+		return nil, noKeyProblem()
+	}
 	if !opts.tty {
 		return nil, &client.ProblemError{Status: 401, Title: "no key",
 			Detail: "no API key yet - set WHISPER_API_KEY or run: whisper login"}

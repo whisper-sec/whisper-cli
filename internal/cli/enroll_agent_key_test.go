@@ -29,6 +29,15 @@ func withConnectionSharing(t *testing.T, shares bool) {
 	saved := connectionSharesKeyFn
 	connectionSharesKeyFn = func(serviceIdentityContext, string) bool { return shares }
 	t.Cleanup(func() { connectionSharesKeyFn = saved })
+	withConnectionRunning(t, false, "its installed unit cannot be read")
+}
+
+// withConnectionRunning answers whether the connection service runs this host's agent.
+func withConnectionRunning(t *testing.T, runs bool, why string) {
+	t.Helper()
+	saved := connectionRunsAgentFn
+	connectionRunsAgentFn = func(string, string) (bool, string) { return runs, why }
+	t.Cleanup(func() { connectionRunsAgentFn = saved })
 }
 
 func writeKey(t *testing.T, path, key string) {
@@ -215,7 +224,7 @@ func TestEnroll3432_AKeyWrittenOverTheAgentKeyIsNotTheAgents(t *testing.T) {
 	if heldAgentKey(kp) != "" {
 		t.Fatal("a key written over the agent key must not read as the agent's")
 	}
-	o, err := settleHostKey(rootWithSensor(), kp, "ag_1")
+	o, err := settleHostKey(rootWithSensor(), kp, "ag_1", "")
 	if err != nil || !o.stored || keyAt(kp) != "whisper_live_agent" {
 		t.Fatalf("the agent key must replace the account key over it: %+v %v", o, err)
 	}
@@ -229,7 +238,7 @@ func TestEnroll3432_AnotherAgentsKeyIsNotKeptForThisBinding(t *testing.T) {
 		t.Fatal(err)
 	}
 	writeKey(t, kp, "whisper_live_other")
-	o, _ := settleHostKey(rootWithSensor(), kp, "ag_this")
+	o, _ := settleHostKey(rootWithSensor(), kp, "ag_this", "")
 	if !o.removed || exists(kp) {
 		t.Fatalf("another agent's key must not stay beside this binding: %+v", o)
 	}

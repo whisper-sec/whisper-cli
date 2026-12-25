@@ -11,6 +11,7 @@ import (
 
 	"github.com/whisper-sec/whisper-cli/internal/client"
 	"github.com/whisper-sec/whisper-cli/internal/model"
+	"github.com/whisper-sec/whisper-cli/internal/testenv"
 	"github.com/whisper-sec/whisper-cli/internal/tui/theme"
 )
 
@@ -451,6 +452,27 @@ func TestConfigHelpers(t *testing.T) {
 	}
 	if authScheme(client.Credential{Value: "whisper_x"}) != "X-API-Key" {
 		t.Error("an owner key rides X-API-Key")
+	}
+}
+
+// TestConfigFrameSaysTheKeyFileIsNotRead: with WHISPER_NO_KEY_FILE set the CONFIG tab says why
+// the key file beside it supplies nothing, and without it the note is absent.
+func TestConfigFrameSaysTheKeyFileIsNotRead(t *testing.T) {
+	testenv.HermeticHome(t)
+	frame := func() string {
+		a := New(Options{Client: client.New(client.Config{}), ThemeName: theme.Whisper, Version: "test"})
+		a.Update(tea.WindowSizeMsg{Width: 400, Height: 40})
+		a.loading = false
+		a.mode = modeConfig
+		a.layout()
+		return strip(a.View())
+	}
+	if out := frame(); strings.Contains(out, "not read") {
+		t.Fatalf("without the switch the note is absent; frame:\n%s", out)
+	}
+	t.Setenv(client.NoKeyFileEnv, "1")
+	if out := frame(); !strings.Contains(out, "(not read: "+client.NoKeyFileEnv+" is set)") {
+		t.Fatalf("the key file must be marked not read; frame:\n%s", out)
 	}
 }
 

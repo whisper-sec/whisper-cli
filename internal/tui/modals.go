@@ -12,6 +12,7 @@ import (
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/huh"
 
+	"github.com/whisper-sec/whisper-cli/internal/client"
 	"github.com/whisper-sec/whisper-cli/internal/model"
 )
 
@@ -185,6 +186,12 @@ func (a *App) yankSelected() (tea.Model, tea.Cmd) {
 
 // onWriteResult renders a write op's outcome as a result card (or a toast on error).
 func (a *App) onWriteResult(m writeResultMsg) (tea.Model, tea.Cmd) {
+	if m.pending != nil {
+		// A card, not a toast: the request and the command to approve it must stay readable.
+		a.overlay = overlayResult
+		a.result = renderPendingCard(*m.pending)
+		return a, nil
+	}
 	if m.err != nil {
 		a.setToast(friendlyErr(m.err), true)
 		if m.nothingRevoked {
@@ -199,6 +206,27 @@ func (a *App) onWriteResult(m writeResultMsg) (tea.Model, tea.Cmd) {
 	a.result = renderWriteCard(m)
 	// refresh the fleet after any mutation
 	return a, loadFleet(a.client)
+}
+
+// renderPendingCard is the card of an act that waits for a second key of the account.
+func renderPendingCard(r client.ApprovalRequest) string {
+	var b strings.Builder
+	b.WriteString("waiting for a second key - nothing has changed yet\n\n")
+	for _, kv := range [][2]string{{"request", r.Request}, {"act", r.Kind}, {"agent", r.Agent}, {"address", r.Address}, {"expires", r.ExpiresAt}} {
+		if kv[1] != "" {
+			fmt.Fprintf(&b, "  %-18s %s\n", kv[0], client.Shown(kv[1]))
+		}
+	}
+	if !client.IsApprovalRequestID(r.Request) {
+		b.WriteString("\nThis is not a request id this version reads. To see what is waiting:\n  whisper identity approvals\n")
+		return b.String()
+	}
+	b.WriteString("\nSomeone holding another key of this account runs:\n  whisper identity approvals approve " + r.Request + "\n")
+	b.WriteString("To take it back:\n  whisper identity approvals cancel " + r.Request + "\n")
+	if r.Others > 0 {
+		fmt.Fprintf(&b, "The answer names %d more. To see what is waiting:\n  whisper identity approvals\n", r.Others)
+	}
+	return b.String()
 }
 
 // renderWriteCard formats a successful write's result. For op:register it loudly flags

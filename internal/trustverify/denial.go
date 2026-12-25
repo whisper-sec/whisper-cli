@@ -63,7 +63,7 @@ func (v *Validator) validateOrDeny(ctx context.Context, fetch fetchFunc, name st
 	}
 	ttl, err := v.proveAbsent(ctx, msg.Ns, name, qtype)
 	if err != nil {
-		return nil, fmt.Errorf("dnssec: %s is not answered and its absence is not proven: %v", what, err)
+		return nil, fmt.Errorf("dnssec: %s is not answered and its absence is not proven: %w", what, err)
 	}
 	return &proven{absent: true, ttl: ttl}, nil
 }
@@ -89,26 +89,35 @@ func (d *denialSet) note(sig *dns.RRSIG) {
 // original TTL and the negative TTL of RFC 2308 section 5, the lesser of the zone's signed SOA
 // MINIMUM and the SOA record's own (original) TTL. A lag window built on it is never too short
 // for a cache that keeps to RFC 2308 (serve-stale, RFC 8767, aside).
+//
+// When the proof fails while a key lookup one of its records needed brought nothing back, the
+// error carries that lookup (a fetchError), whatever the order of the records: the record left
+// unread might have proved the absence, so the outcome is undecided, not failed.
 func (v *Validator) proveAbsent(ctx context.Context, auth []dns.RR, qname string, qtype uint16) (time.Duration, error) {
 	d := &denialSet{}
+	var chainErr error // why a denial record did not verify; see keepChainErr
 	for _, rr := range auth {
 		owner := dns.CanonicalName(rr.Header().Name)
 		switch r := rr.(type) {
 		case *dns.NSEC:
-			if zone, sig := v.verifiedBy(ctx, auth, owner, dns.TypeNSEC, []dns.RR{r}, qname); sig != nil {
-				if d.zone != "" && d.zone != zone {
-					return 0, fmt.Errorf("the denial mixes records signed by %s and %s", d.zone, zone)
-				}
-				d.zone = zone
-				d.nsec = append(d.nsec, r)
-				d.note(sig)
+			zone, sig, err := v.verifiedBy(ctx, auth, owner, dns.TypeNSEC, []dns.RR{r}, qname)
+			if sig == nil {
+				chainErr = keepChainErr(chainErr, err)
+				continue
 			}
+			if d.zone != "" && d.zone != zone {
+				return 0, fmt.Errorf("the denial mixes records signed by %s and %s", d.zone, zone)
+			}
+			d.zone = zone
+			d.nsec = append(d.nsec, r)
+			d.note(sig)
 		case *dns.NSEC3:
 			if r.Flags > 1 {
 				continue // RFC 5155 section 8.2: a flag other than Opt-Out makes the record one to ignore
 			}
-			zone, sig := v.verifiedBy(ctx, auth, owner, dns.TypeNSEC3, []dns.RR{r}, qname)
+			zone, sig, err := v.verifiedBy(ctx, auth, owner, dns.TypeNSEC3, []dns.RR{r}, qname)
 			if sig == nil {
+				chainErr = keepChainErr(chainErr, err)
 				continue
 			}
 			// An NSEC3 owner is one hash label directly under the zone that signed it.
@@ -124,6 +133,9 @@ func (v *Validator) proveAbsent(ctx context.Context, auth []dns.RR, qname string
 		}
 	}
 	if len(d.nsec) == 0 && len(d.nsec3) == 0 {
+		if chainErr != nil {
+			return 0, fmt.Errorf("no signed NSEC or NSEC3 record that verifies: %w", chainErr)
+		}
 		return 0, fmt.Errorf("no signed NSEC or NSEC3 record that verifies")
 	}
 	if len(d.nsec) > 0 && len(d.nsec3) > 0 {
@@ -135,6 +147,9 @@ func (v *Validator) proveAbsent(ctx context.Context, auth []dns.RR, qname string
 	} else {
 		err = proveNSEC(d.nsec, d.zone, qname, qtype)
 	}
+	if err != nil && isFetchError(chainErr) {
+		return 0, fmt.Errorf("%v, and another denial record could not be checked: %w", err, chainErr)
+	}
 	if err != nil {
 		return 0, err
 	}
@@ -144,7 +159,7 @@ func (v *Validator) proveAbsent(ctx context.Context, auth []dns.RR, qname string
 		if !ok || dns.CanonicalName(soa.Hdr.Name) != d.zone {
 			continue
 		}
-		_, sig := v.verifiedBy(ctx, auth, d.zone, dns.TypeSOA, []dns.RR{soa}, qname)
+		_, sig, _ := v.verifiedBy(ctx, auth, d.zone, dns.TypeSOA, []dns.RR{soa}, qname)
 		if sig == nil {
 			continue
 		}
@@ -156,28 +171,31 @@ func (v *Validator) proveAbsent(ctx context.Context, auth []dns.RR, qname string
 }
 
 // verifiedBy returns the zone and RRSIG that prove rrset (owner, qtype) out of section, or a nil
-// RRSIG. The signing zone must enclose both the record and qname.
+// RRSIG and why no signature verified (a nil error when none was there to try). The signing zone
+// must enclose both the record and qname.
 func (v *Validator) verifiedBy(ctx context.Context, section []dns.RR, owner string, qtype uint16, rrset []dns.RR,
-	qname string) (string, *dns.RRSIG) {
+	qname string) (string, *dns.RRSIG, error) {
 	budget := newVerifyBudget() // the KeyTrap bounds (CVE-2023-50387) hold for a denial's records too
 	chased := 0
+	var chainErr error
 	for _, sig := range rrsigsCovering(section, owner, qtype) {
 		zone := dns.CanonicalName(sig.SignerName)
 		if !signerMayCover(sig, owner, qtype) || !dns.IsSubDomain(zone, qname) {
 			continue
 		}
 		if chased++; chased > maxSigsPerRRset {
-			return "", nil
+			return "", nil, tooManySigs(owner, qtype)
 		}
 		keys, err := v.keyForZone(ctx, zone)
-		if err != nil {
-			continue
+		if err == nil {
+			err = v.verifyWithKeys(sig, rrset, keys, budget)
 		}
-		if v.verifyWithKeys(sig, rrset, keys, budget) == nil {
-			return zone, sig
+		if err == nil {
+			return zone, sig, nil
 		}
+		chainErr = keepChainErr(chainErr, err)
 	}
-	return "", nil
+	return "", nil, chainErr
 }
 
 func hasType(bitmap []uint16, t uint16) bool {

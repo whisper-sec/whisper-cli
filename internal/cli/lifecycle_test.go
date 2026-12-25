@@ -308,13 +308,14 @@ func TestAgentNotFound_TheWitnessedOneIsPlain_TheUnwitnessedOneSaysTheCaveat(t *
 		return `{"ok":false,"status":404,"result":null,"error":{"code":"NOT_FOUND","message":"agent not found",` +
 			`"retryable":false` + r + `}}`
 	}
-	p := &lifecyclePlane{agent: notFound("no_record")}
+	none := func(string) string { return listPage() } // the 404 is checked against the account's labels
+	p := &lifecyclePlane{agent: notFound("no_record"), list: none}
 	p.serve(t)
 	err, _, _ := runCmd(t, "agent", "agent-q")
 	if err == nil || strings.Contains(friendly(err), "being updated") {
 		t.Fatalf("a witnessed 404 is the plain answer, got %v", err)
 	}
-	p2 := &lifecyclePlane{agent: notFound("")}
+	p2 := &lifecyclePlane{agent: notFound(""), list: none}
 	p2.serve(t)
 	err, _, _ = runCmd(t, "agent", "agent-q")
 	if err == nil || !strings.Contains(friendly(err), "being updated") {

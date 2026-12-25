@@ -264,6 +264,50 @@ func TestFailoverHandshakeErrorIsLoggedNotFatal(t *testing.T) {
 	}
 }
 
+// A tunnel already called dead sends nothing, so Step never acts; Rotate walks every node.
+func TestFailoverRotateWalksEveryNodeWithNoTraffic(t *testing.T) {
+	b := newFakeBox(nodeA, nodeC) // A and B dead
+	f := NewFailover([]Node{nodeA, nodeB, nodeC}, FailoverOptions{})
+	run(f, b, time.Minute, nil)
+	if len(b.calls) != 0 {
+		t.Fatalf("with no traffic Step has nothing to act on; calls %v", b.calls)
+	}
+	for i, want := range []Node{nodeB, nodeC, nodeA, nodeB} {
+		if n, ok := f.Rotate(b); !ok || n != want || f.Active() != want || b.active != want {
+			t.Fatalf("rotation %d went to %v (%v), want %v", i, n, ok, want)
+		}
+	}
+	// On the live node the handshake completes, and Step carries on from there without a move.
+	f.Rotate(b)
+	moves := f.Moves()
+	run(f, b, time.Minute, func(int) { b.send(300) })
+	if f.Active() != nodeC || f.Moves() != moves {
+		t.Fatalf("the live node is kept once it answers: active %v, %d moves after", f.Active(), f.Moves()-moves)
+	}
+}
+
+func TestFailoverRotateSingleNodeAndNilDoNothing(t *testing.T) {
+	b := newFakeBox(nodeA)
+	if _, ok := NewFailover([]Node{nodeA}, FailoverOptions{}).Rotate(b); ok || len(b.calls) != 0 {
+		t.Fatalf("one node has nowhere to rotate to; calls %v", b.calls)
+	}
+	var nilF *Failover
+	if _, ok := nilF.Rotate(b); ok {
+		t.Fatal("a nil failover is off")
+	}
+}
+
+func TestFailoverRotateGoesOnPastANodeTheDeviceRefused(t *testing.T) {
+	b := newFakeBox(nodeA, nodeC)
+	var logs []string
+	f := NewFailover([]Node{nodeA, nodeB, nodeC}, FailoverOptions{Logf: func(s string, a ...any) { logs = append(logs, fmt.Sprintf(s, a...)) }})
+	f.Rotate(errBox{b})
+	f.Rotate(b)
+	if f.Active() != nodeC || len(logs) != 1 || strings.Contains(logs[0], nodeB.ServerPublicKeyHex) {
+		t.Fatalf("active %v, logs %q", f.Active(), logs)
+	}
+}
+
 func TestDataBytes(t *testing.T) {
 	for _, c := range []struct {
 		sent uint64

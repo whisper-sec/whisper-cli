@@ -8,8 +8,8 @@ import "time"
 // failover.go moves a silent Tier-1 tunnel to a surviving node within 15 s, with no
 // op:connect. Every node holds the agent's peer, so all the tunnel has to do is notice its
 // box went quiet and hand-shake with the next one. The 210 s dead-tunnel path and the renewal
-// after it stay as they were: they are the last resort for the case this cannot fix (no node
-// answers, or the peer is gone everywhere).
+// after it are the last resort, for the case this cannot fix (no node answers, or the peer is
+// gone everywhere); that path keeps trying every node in turn, through Rotate.
 //
 // Why the handshake age alone cannot be the trigger: an idle, healthy tunnel can read a
 // handshake up to about 190 s old (defaultDeadAfter), so a 15 s bound has to start from
@@ -192,6 +192,24 @@ func (f *Failover) Step(now time.Time, dev FailoverDevice) (Node, bool) {
 	}
 	f.probe(now, dev, cur)
 	return Node{}, false
+}
+
+// Rotate moves the tunnel to the next node now, with no suspicion to settle first, and asks it
+// for a handshake. It is for a tunnel already called dead, whose filter lets nothing out: Step
+// waits for the agent's traffic to go unanswered, and there is none. Repeated calls walk every
+// node in turn, so a node that is up is always tried. The next Step starts from a new baseline.
+func (f *Failover) Rotate(dev FailoverDevice) (Node, bool) {
+	if !f.Enabled() {
+		return Node{}, false
+	}
+	f.active = (f.active + 1) % len(f.nodes)
+	f.moves++
+	f.reset()
+	next := f.nodes[f.active]
+	if err := dev.Handshake(next); err != nil {
+		f.opt.Logf("whisper: could not ask the next Whisper box for a handshake; trying another shortly")
+	}
+	return next, true
 }
 
 // probe asks the active node for a fresh handshake.

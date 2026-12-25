@@ -256,12 +256,14 @@ func runEnroll(name string, force bool) (enrollResult, error) {
 		// installer makes is where it goes, and where the host gets its agent's own key: a host
 		// sensor that has none kept asks op:rekey, once, with the account key it is about to drop
 		// (or this user's). The only call on this path, made only then; a host that holds its
-		// agent key stays local, and a failed call still answers "bound", keyless.
+		// agent key asks one bounded read, whether that key still works, and a failed call still
+		// answers "bound".
 		if kp := hostKeyPath(target); kp != "" {
 			dir := filepath.Dir(markerPath)
 			rekeyed, failed := false, ""
-			if wantsReissue(target.ctx, kp, dir, prev.Agent) {
-				if cs := enrollRekeyClients(target, kp); len(cs) > 0 {
+			want, dead := wantsReissue(target.ctx, kp, dir, prev.Agent, prev.Addr.String())
+			if want {
+				if cs := safeToReissueWith(target.ctx, kp, enrollRekeyClients(target, kp)...); len(cs) > 0 {
 					var key string
 					if key, failed = reissueAgentKeyFrom(cs, prev.Addr.String(), prev.Agent); key != "" {
 						if kerr := saveAgentKey(dir, prev.Agent, key); kerr != nil {
@@ -272,8 +274,9 @@ func runEnroll(name string, force bool) (enrollResult, error) {
 					}
 				}
 			}
-			res.hostKey, _ = settleHostKey(target.ctx, kp, prev.Agent)
+			res.hostKey, _ = settleHostKey(target.ctx, kp, prev.Agent, prev.Addr.String())
 			res.hostKey.rekeyed, res.hostKey.rekeyFailed = rekeyed && res.hostKey.stored, failed
+			res.hostKey.dead = dead && !rekeyed && heldAgentKey(kp) != ""
 		}
 		return res, nil
 	}
@@ -367,10 +370,13 @@ func runEnroll(name string, force bool) (enrollResult, error) {
 	// An agent this host re-uses comes with no key; when the host sensor has none of it kept,
 	// ask for its own with the account key this run binds with. A failure leaves the host
 	// keyless, with one line.
-	rekeyFailed := ""
-	if res.reused && res.agentKey == "" && wantsReissue(target.ctx, hostKeyPath(target),
-		filepath.Dir(markerPath), res.agent) {
-		res.agentKey, rekeyFailed = reissueAgentKey(c, res.addr, res.agent)
+	rekeyFailed, keptDead := "", false
+	if res.reused && res.agentKey == "" {
+		want, dead := wantsReissue(target.ctx, hostKeyPath(target), filepath.Dir(markerPath), res.agent, res.addr)
+		keptDead = dead
+		if want && len(safeToReissueWith(target.ctx, hostKeyPath(target), c)) > 0 {
+			res.agentKey, rekeyFailed = reissueAgentKey(c, res.addr, res.agent)
+		}
 	}
 	rekeyed := res.reused && res.agentKey != ""
 	// The minted agent key is kept first, beside the marker, before anything that could
@@ -386,12 +392,13 @@ func runEnroll(name string, force bool) (enrollResult, error) {
 	}
 	res.agentKey = "" // kept on disk; never carried further in memory than it must be
 	if kp := hostKeyPath(target); kp != "" {
-		hk, kerr := settleHostKey(target.ctx, kp, res.agent)
+		hk, kerr := settleHostKey(target.ctx, kp, res.agent, res.addr)
 		if kerr != nil {
 			return enrollResult{}, fmt.Errorf("bound %s as agent %s but could not give the host sensor its agent"+
 				" key at %s: %w", res.addr, firstNonBlank(res.agent, "(unnamed)"), kp, kerr)
 		}
 		hk.rekeyed, hk.rekeyFailed = rekeyed && hk.stored, rekeyFailed
+		hk.dead = keptDead && !rekeyed && heldAgentKey(kp) != ""
 		res.hostKey = hk
 	}
 	if target.service {
@@ -471,8 +478,8 @@ func writeServiceBindNote(w io.Writer, res enrollResult) {
 	fmt.Fprintf(w, "whisper: recorded for the %s service, which runs as %s, at %s\n",
 		res.target.ctx.Service, res.target.ctx.Account, res.target.marker)
 	if _, ok := readKeyFile(res.target.key); !ok && !res.hostKey.removed && res.hostKey.rekeyFailed == "" {
-		fmt.Fprintf(w, "whisper: the %s service has no API key at %s; it reports keylessly over its own /128"+
-			" (an account key is never given to a host)\n", res.target.ctx.Service, res.target.key)
+		fmt.Fprintf(w, "whisper: the %s service has no API key at %s; it does not report until 'whisper"+
+			" enroll' gives it its agent's own (an account key is never given to a host)\n", res.target.ctx.Service, res.target.key)
 	}
 }
 
