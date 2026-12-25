@@ -31,8 +31,7 @@ const DefaultText2CypherURL = "https://mcp.whisper.security/api/v1/text2cypher/g
 // serves). Keyed. Returns the verbatim JSON body.
 func (c *Client) GraphStats(ctx context.Context) (json.RawMessage, error) {
 	if c.cred.IsZero() {
-		return nil, &ProblemError{Status: 401, Title: "no key",
-			Detail: "stats need an API key - run 'whisper login', set WHISPER_API_KEY, or pass --key"}
+		return nil, noKeyError("stats need an API key")
 	}
 	// The stats resource sits next to the query endpoint: /api/query -> /api/query/stats.
 	statsURL := strings.TrimRight(c.controlURL, "/") + "/stats"
@@ -77,8 +76,7 @@ type Text2CypherRequest struct {
 // ...}). Keyed. Returns the verbatim JSON body so the caller can pass it through.
 func (c *Client) Text2Cypher(ctx context.Context, t2cURL string, r Text2CypherRequest) (json.RawMessage, error) {
 	if c.cred.IsZero() {
-		return nil, &ProblemError{Status: 401, Title: "no key",
-			Detail: "text2cypher needs an API key - run 'whisper login', set WHISPER_API_KEY, or pass --key"}
+		return nil, noKeyError("text2cypher needs an API key")
 	}
 	if strings.TrimSpace(t2cURL) == "" {
 		t2cURL = DefaultText2CypherURL

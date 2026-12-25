@@ -11,7 +11,6 @@ import (
 	"runtime"
 	"strings"
 	"testing"
-	"time"
 )
 
 // networkd_test.go holds the placed-device check to networkd's own reading of its files. The files under
@@ -795,11 +794,9 @@ func unquoteShell(t *testing.T, w string) string {
 func TestASearchTooLargeIsTakenToFindAName(t *testing.T) {
 	avoid := networkFile{names: []string{"x*", "*a????????????", "*b????????????", "*c????????????"}, unmanaged: true, conds: map[string]netCond{}}
 	bad := networkFile{path: "/etc/systemd/network/50-x.network", names: []string{"x*"}, ipMasquerade: "both", conds: map[string]netCond{}}
-	start := time.Now()
 	paths := findPlacedPaths([]networkFile{avoid, bad}, map[string]bool{}, stockHost, hostForwarding{}, false, placeKinds[:1])
-	if took := time.Since(start); took > 20*time.Second {
-		t.Fatalf("the search took %s", took)
-	}
+	// No clock: a search that ran to its end would have named a device here or found none at all, and only one that
+	// stopped at maxWitnessNodes returns a path with no name.
 	if len(paths) != 1 || paths[0].device.name != "" {
 		t.Fatalf("a search past its bound found %v", paths)
 	}

@@ -233,7 +233,9 @@ func bringUpEnforced(o enforcedBringUp) (_ *enforcedUp, err error) {
 	// person did not name: an enforced run replaces that agent's peer. It does not make one on its
 	// own either, because it runs as root and root's saved agent file is not the one the invoker's
 	// next command reads; the refusal names `whisper run` as the user, --agent and --name.
+	wait := newControlWait(c, nil)
 	pick, err := pickAgent(c, agentPickOpts{
+		wait:  wait,
 		agent: agent, agentFile: agentFile, create: g.create, name: g.name,
 		useProject: true, noCreate: true, noSave: true, command: o.command,
 		trustFile: invokerFile(target, defaultProjectTrustFile(), projectTrustLeaf),
@@ -284,11 +286,17 @@ func bringUpEnforced(o enforcedBringUp) (_ *enforcedUp, err error) {
 	u.early, u.logf = early, logf
 
 	base := enforcedConnectBase(sel)
-	cx, cancel := ctx()
+	wait.stopped = early.interrupted // from here a signal is caught, so the wait has to look
+	var env *client.Envelope
+	var keys *connectKeys
 	// direct=false: the enforced device installs no direct peers, so this connect declares
 	// nowhere to be dialed, and neither does any renewal of it.
-	env, keys, err := connectTierEnvelope(cx, c, base, tierWireGuard, sel, false)
-	cancel()
+	wgOnce := &oneWireGuardKey{}
+	err = wait.do(func(cx context.Context) (aerr error) {
+		cx = wgOnce.on(cx) // every try offers the same WireGuard key
+		env, keys, aerr = connectTierEnvelope(cx, c, base, tierWireGuard, sel, false)
+		return aerr
+	})
 	if err != nil {
 		return nil, err
 	}
@@ -426,7 +434,7 @@ func echoInsideRetry(ctx context.Context, ns *enforce.Namespace, family string) 
 func echoInside(ctx context.Context, ns *enforce.Namespace, family string) (string, error) {
 	echo := g.echoURL
 	if echo == "" {
-		echo = client.DefaultEchoURL
+		echo = client.DefaultEcho(g.controlURL)
 	}
 	dial := func(ctx context.Context, _, addr string) (net.Conn, error) {
 		host, port, err := net.SplitHostPort(addr)

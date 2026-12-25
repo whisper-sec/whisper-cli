@@ -132,7 +132,7 @@ func TestMCP_KeylessListingIsExactlyWhatAnswersWithoutAKey(t *testing.T) {
 		}
 		r := drive(t, callLine(100+i, name, args))
 		text, isError := toolText(t, r[0])
-		refused := isError && text == mcpNoKeyErr
+		refused := isError && text == mcpNoKeyErr()
 		switch {
 		case !isError:
 			answers = append(answers, name)
@@ -167,8 +167,8 @@ func TestMCP_NoKeyErrorNamesEveryKeylessTool(t *testing.T) {
 	pinKeyState(t, "", "")
 	names, _ := listToolNames(t)
 	for _, n := range names {
-		if !strings.Contains(mcpNoKeyErr, n) {
-			t.Errorf("the no-key refusal must name the keyless tool %q: %q", n, mcpNoKeyErr)
+		if !strings.Contains(mcpNoKeyErr(), n) {
+			t.Errorf("the no-key refusal must name the keyless tool %q: %q", n, mcpNoKeyErr())
 		}
 	}
 }

@@ -26,17 +26,39 @@ var lookupsNotRecorded = []string{
 	"checks made without Whisper: anyone can validate the published records from the DNS root on their own machine, and that never reaches Whisper",
 }
 
-// whoChecked is the grouped feed: one group per masked source, newest lookup first.
+// whoChecked is the grouped feed: one group per masked source, newest lookup first, and the same
+// lookups rolled up by network.
 type whoChecked struct {
-	Address     string            `json:"address"`
-	Since       string            `json:"since,omitempty"`
-	Groups      []whoCheckedGroup `json:"groups"`
-	NotRecorded []string          `json:"not_recorded"`
+	Address     string              `json:"address"`
+	Since       string              `json:"since,omitempty"`
+	Groups      []whoCheckedGroup   `json:"groups"`
+	Networks    []whoCheckedNetwork `json:"networks"`
+	NotRecorded []string            `json:"not_recorded"`
 }
 
 type whoCheckedGroup struct {
-	Source  string           `json:"source"`
+	Source string `json:"source"`
+	sourceNetwork
 	Lookups []whoCheckedLine `json:"lookups"`
+}
+
+// sourceNetwork is the network a source belongs to: its origin AS number and country. A part that
+// is not known is absent from the JSON, never empty or zero.
+type sourceNetwork struct {
+	SrcASN client.ASNumber `json:"src_asn,omitempty"`
+	SrcCC  string          `json:"src_cc,omitempty"`
+}
+
+// whoCheckedNetwork is one AS number and country: the sources in it and how many lookups they
+// made. The entry with neither key holds the sources whose network is not known.
+type whoCheckedNetwork struct {
+	sourceNetwork
+	Sources []string `json:"sources"`
+	Lookups int      `json:"lookups"`
+}
+
+func networkOf(r client.IdentityLookup) sourceNetwork {
+	return sourceNetwork{SrcASN: r.SrcASN, SrcCC: strings.ToUpper(strings.TrimSpace(r.SrcCC))}
 }
 
 type whoCheckedLine struct {
@@ -61,6 +83,8 @@ func newIdentityLookupsCmd() *cobra.Command {
 			"computer's agent. The feed is keyless; a name or agent id needs a key to look up its address.\n" +
 			"Checks through the verify service, token checks and identity document reads are rows too, with\n" +
 			"no recorded source.\n\n" +
+			"With --json each source carries its network's src_asn and src_cc where they are known, and\n" +
+			"\"networks\" rolls the lookups up by them.\n\n" +
 			"--follow keeps watching and prints each new check as it happens: from the live stream when\n" +
 			"there is a key, else by reading the public feed every few seconds. With --json it writes one\n" +
 			"JSON object per line: the snapshot, then a row per check.\n\n" +
@@ -140,10 +164,11 @@ func selectedIdentityAddr(c *client.Client, target, agentFile, usage string) (ne
 }
 
 // groupLookups groups the feed by masked source, groups ordered by their newest lookup and
-// lookups newest first, each line worded as what happened rather than as a count.
+// lookups newest first, each line worded as what happened rather than as a count. The networks
+// are the groups rolled up by AS number and country, in the same order.
 func groupLookups(addr netip.Addr, since string, rows []client.IdentityLookup) whoChecked {
 	view := whoChecked{Address: addr.String(), Since: strings.TrimSpace(since), Groups: []whoCheckedGroup{},
-		NotRecorded: lookupsNotRecorded}
+		Networks: []whoCheckedNetwork{}, NotRecorded: lookupsNotRecorded}
 	sorted := append([]client.IdentityLookup(nil), rows...)
 	sort.SliceStable(sorted, func(i, j int) bool { return sorted[i].TS > sorted[j].TS })
 	index := map[string]int{}
@@ -158,7 +183,22 @@ func groupLookups(addr netip.Addr, since string, rows []client.IdentityLookup) w
 			index[src] = i
 			view.Groups = append(view.Groups, whoCheckedGroup{Source: src, Lookups: []whoCheckedLine{}})
 		}
+		// One source is one network, so its newest row that names it names it for the group.
+		if grp := &view.Groups[i]; src != noSource && grp.sourceNetwork == (sourceNetwork{}) {
+			grp.sourceNetwork = networkOf(r)
+		}
 		view.Groups[i].Lookups = append(view.Groups[i].Lookups, lookupLine(src, r))
+	}
+	byNetwork := map[sourceNetwork]int{}
+	for _, grp := range view.Groups {
+		i, ok := byNetwork[grp.sourceNetwork]
+		if !ok {
+			i = len(view.Networks)
+			byNetwork[grp.sourceNetwork] = i
+			view.Networks = append(view.Networks, whoCheckedNetwork{sourceNetwork: grp.sourceNetwork})
+		}
+		view.Networks[i].Sources = append(view.Networks[i].Sources, grp.Source)
+		view.Networks[i].Lookups += len(grp.Lookups)
 	}
 	return view
 }

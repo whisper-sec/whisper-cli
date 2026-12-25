@@ -25,6 +25,28 @@ type Resolver interface {
 	Query(ctx context.Context, name string, qtype uint16) (*dns.Msg, error)
 }
 
+// negativeTrustAnchors are the names this validator never validates (RFC 7646). internal. is the
+// private-use top-level name members-only fleet names live under: the root proves it does not
+// exist, so a member's own local answer for <host>.<fleet>.internal is, by design, unsigned and
+// contradicted by the root. Judging it against the root would call every member answer bogus.
+var negativeTrustAnchors = []string{"internal."}
+
+// ErrNegativeTrustAnchor is returned for a name under a negative trust anchor: there is nothing to
+// validate, and the answer is the local member answer, insecure by design rather than bogus.
+var ErrNegativeTrustAnchor = errors.New("the name is under a negative trust anchor (RFC 7646): " +
+	"fleet names under .internal are answered locally and are never DNSSEC-validated")
+
+// UnderNegativeTrustAnchor reports whether name is a negative trust anchor or under one.
+func UnderNegativeTrustAnchor(name string) bool {
+	n := dns.CanonicalName(strings.TrimSpace(name))
+	for _, a := range negativeTrustAnchors {
+		if n == a || strings.HasSuffix(n, "."+a) {
+			return true
+		}
+	}
+	return false
+}
+
 // Validator is an in-process DNSSEC stub validator (RFC 4033-4035). It establishes the
 // chain of trust from the IANA root anchor down to any signed RRset, verifying every
 // signature itself. It NEVER trusts a resolver's AD flag.
@@ -68,6 +90,11 @@ func (v *Validator) ValidateRRSet(ctx context.Context, name string, qtype uint16
 // itself, not just the records it covered.
 func (v *Validator) ValidateRRSetSigned(ctx context.Context, name string, qtype uint16) ([]dns.RR, *dns.RRSIG, error) {
 	name = dns.CanonicalName(name)
+	if UnderNegativeTrustAnchor(name) {
+		// Never fetched and never judged against the root: the root's signed denial of internal.
+		// would make every member answer read as bogus, which is exactly what an NTA prevents.
+		return nil, nil, fmt.Errorf("dnssec: %s %s: %w", dns.TypeToString[qtype], name, ErrNegativeTrustAnchor)
+	}
 	msg, err := v.res.Query(ctx, name, qtype)
 	if err != nil {
 		return nil, nil, fmt.Errorf("dnssec: fetching %s %s: %w", dns.TypeToString[qtype], name, err)

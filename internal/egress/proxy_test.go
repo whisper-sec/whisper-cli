@@ -282,11 +282,35 @@ func halfWriteBackend(t *testing.T, firstResp string, got chan<- string) string 
 	return ln.Addr().String()
 }
 
+// anyCertTLS accepts a fake egress's self-signed certificate. It lives in test code only: the
+// proxy itself has no switch that turns certificate verification off.
+func anyCertTLS() *tls.Config {
+	return &tls.Config{InsecureSkipVerify: true, MinVersion: tls.VersionTLS12}
+}
+
+// TestProxy_DefaultOptionsRefuseAnUnverifiableEgress: with no TLS config the certificate is
+// verified, so a self-signed egress gets neither the CONNECT nor the bearer.
+func TestProxy_DefaultOptionsRefuseAnUnverifiableEgress(t *testing.T) {
+	fe := newFakeEgress(t, echoBackend(t), nil)
+	p, err := StartLocalProxy(context.Background(), fe.addr(), "et_unverified", Options{DialTimeout: 5 * time.Second})
+	if err != nil {
+		t.Fatalf("StartLocalProxy: %v", err)
+	}
+	defer p.Stop()
+	if c, derr := socks5Dial(p.Addr(), "example.test:443"); derr == nil {
+		c.Close()
+		t.Fatal("a self-signed egress was accepted with default options")
+	}
+	if got := fe.auths(); len(got) != 0 {
+		t.Fatalf("the bearer reached an egress whose certificate does not verify (%d CONNECTs)", len(got))
+	}
+}
+
 // startProxy boots the local forward proxy pointed at the fake egress with TLS verify
 // disabled (the fake uses a self-signed cert).
 func startProxy(t *testing.T, egressAddr, bearer string) *Proxy {
 	t.Helper()
-	p, err := StartLocalProxy(context.Background(), egressAddr, bearer, Options{Insecure: true, DialTimeout: 5 * time.Second})
+	p, err := StartLocalProxy(context.Background(), egressAddr, bearer, Options{TLSConfig: anyCertTLS(), DialTimeout: 5 * time.Second})
 	if err != nil {
 		t.Fatalf("StartLocalProxy: %v", err)
 	}
@@ -474,7 +498,7 @@ func TestProxy_PinnedPort(t *testing.T) {
 	var p *Proxy
 	want := testenv.NumberedPort(t, func(port int) error {
 		var err error
-		p, err = StartLocalProxy(context.Background(), fe.addr(), "et_pin", Options{Insecure: true, Port: port})
+		p, err = StartLocalProxy(context.Background(), fe.addr(), "et_pin", Options{TLSConfig: anyCertTLS(), Port: port})
 		if err != nil && strings.Contains(err.Error(), "already in use") {
 			return fmt.Errorf("%w: %w", testenv.ErrPortTaken, err)
 		}
@@ -489,7 +513,7 @@ func TestProxy_PinnedPort(t *testing.T) {
 	}
 
 	// A SECOND proxy pinned to the SAME (now-taken) port must fail with a clear in-use error.
-	_, err2 := StartLocalProxy(context.Background(), fe.addr(), "et_pin2", Options{Insecure: true, Port: want})
+	_, err2 := StartLocalProxy(context.Background(), fe.addr(), "et_pin2", Options{TLSConfig: anyCertTLS(), Port: want})
 	if err2 == nil {
 		t.Fatal("pinning an already-bound port must error")
 	}
@@ -501,7 +525,7 @@ func TestProxy_PinnedPort(t *testing.T) {
 func TestProxy_EndpointShapeAndStop(t *testing.T) {
 	backend := echoBackend(t)
 	fe := newFakeEgress(t, backend, nil)
-	p, err := StartLocalProxy(context.Background(), fe.addr(), "et_x", Options{Insecure: true})
+	p, err := StartLocalProxy(context.Background(), fe.addr(), "et_x", Options{TLSConfig: anyCertTLS()})
 	if err != nil {
 		t.Fatalf("StartLocalProxy: %v", err)
 	}
@@ -538,7 +562,7 @@ func TestProxy_SurvivesControlCtxCancel(t *testing.T) {
 	fe := newFakeEgress(t, backend, nil)
 
 	controlCtx, cancelControl := context.WithCancel(context.Background())
-	p, err := StartLocalProxy(controlCtx, fe.addr(), "et_lifetime", Options{Insecure: true, DialTimeout: 5 * time.Second})
+	p, err := StartLocalProxy(controlCtx, fe.addr(), "et_lifetime", Options{TLSConfig: anyCertTLS(), DialTimeout: 5 * time.Second})
 	if err != nil {
 		t.Fatalf("StartLocalProxy: %v", err)
 	}
@@ -587,7 +611,7 @@ func TestProxy_InFlightTunnelSurvivesControlCtxCancel(t *testing.T) {
 	fe := newFakeEgress(t, backend, nil)
 
 	controlCtx, cancelControl := context.WithCancel(context.Background())
-	p, err := StartLocalProxy(controlCtx, fe.addr(), "et_inflight", Options{Insecure: true, DialTimeout: 5 * time.Second})
+	p, err := StartLocalProxy(controlCtx, fe.addr(), "et_inflight", Options{TLSConfig: anyCertTLS(), DialTimeout: 5 * time.Second})
 	if err != nil {
 		t.Fatalf("StartLocalProxy: %v", err)
 	}

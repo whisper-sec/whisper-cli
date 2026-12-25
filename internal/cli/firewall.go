@@ -399,6 +399,9 @@ func scopeSentence(text string) (scope, message, how string) {
 	if how == "" {
 		how = "Sign in with your account's own key, or ask an account administrator to grant " + scope +
 			" to this key in the Whisper console (" + consoleURL() + ")."
+		if keyFromOperator() {
+			how = "Ask the operator of this installation for a key with " + scope + "."
+		}
 	}
 	how += " Whisper never adds a scope to a key by itself."
 	return scope, message, how

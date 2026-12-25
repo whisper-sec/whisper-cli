@@ -2,11 +2,12 @@
 // Copyright (c) 2026 viaGraph B.V. (Whisper Security)
 module github.com/whisper-sec/whisper-cli
 
-go 1.26.12
+go 1.27.5
 
 retract [v1.0.0, v1.0.1] // v1.0.0 was published by mistake; v1.0.1 only carries the retraction. The 0.x line continues.
 
 require (
+	filippo.io/edwards25519 v1.2.0
 	github.com/charmbracelet/bubbles v1.0.0
 	github.com/charmbracelet/bubbletea v1.3.10
 	github.com/charmbracelet/huh v1.0.0
@@ -18,12 +19,9 @@ require (
 	github.com/smallstep/pkcs7 v0.2.3
 	github.com/spf13/cobra v1.10.2
 	golang.org/x/crypto v0.60.0
+	golang.org/x/net v0.64.0
 	golang.org/x/sys v0.50.0
 	golang.zx2c4.com/wireguard v0.0.0-20260522210424-ecfc5a8d5446
-)
-
-require (
-	golang.org/x/net v0.64.0
 	gopkg.in/yaml.v3 v3.0.1
 	gvisor.dev/gvisor v0.0.0-20250503011706-39ed1f5ac29c
 )

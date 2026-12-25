@@ -25,6 +25,9 @@ type ProblemError struct {
 	Reason  string `json:"reason,omitempty"`
 	Agent   string `json:"agent,omitempty"`
 	Address string `json:"address,omitempty"`
+
+	// away says why this problem means the control API is away, "" when it is an answer (ControlAway).
+	away string
 }
 
 // Error renders the most helpful single line we have: prefer detail, then title, then

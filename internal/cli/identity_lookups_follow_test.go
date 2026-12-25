@@ -170,6 +170,27 @@ func TestFollow_NoKeyPollsTheFeedAndShowsOnlyNewRowsOldestFirst(t *testing.T) {
 	}
 }
 
+// A followed row carries its network where the feed names it, and neither key where it does not.
+func TestFollow_ARowCarriesItsNetworkWhereItIsKnown(t *testing.T) {
+	var got followCollect
+	f := newLookupsFollower(followAddr, got.add)
+	f.offer(client.IdentityLookup{TS: followBase + 1, QType: "PTR", Source: "auth-zone", ClientSrc: "2001:db8:1::/48", SrcASN: 64500, SrcCC: "NL"})
+	f.offer(client.IdentityLookup{TS: followBase + 2, QType: "PTR", Source: "auth-zone", ClientSrc: "192.0.2.0/24"})
+	f.offer(client.IdentityLookup{TS: followBase + 3, QType: "VERIFY", Source: "verify", SrcASN: 64501, SrcCC: "FR"})
+	if len(got.evs) != 3 {
+		t.Fatalf("%d events, want three rows", len(got.evs))
+	}
+	for i, known := range []bool{true, false, false} {
+		b, err := json.Marshal(got.evs[i])
+		if err != nil {
+			t.Fatal(err)
+		}
+		if strings.Contains(string(b), `"src_asn":64500,"src_cc":"NL"`) != known || strings.Contains(string(b), `"src_`) != known {
+			t.Errorf("row %d = %s, network known = %v", i, b, known)
+		}
+	}
+}
+
 func TestFollow_AStreamThatDropsIsCoveredByThePollAndReconnects(t *testing.T) {
 	var got followCollect
 	f := newLookupsFollower(followAddr, got.add)

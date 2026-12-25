@@ -159,7 +159,7 @@ func (a *App) openDrillEvent(e model.Event, ok bool) (tea.Model, tea.Cmd) {
 }
 
 // openRDAP shows the RDAP deep link for the selected agent (a copy-ready card; the
-// actual fetch is a step-C enrichment - here we surface the public URL).
+// actual fetch is a step-C enrichment - here we surface the URL at this installation's RDAP).
 func (a *App) openRDAP() (tea.Model, tea.Cmd) {
 	sel, ok := a.SelectedAgent()
 	if !ok || sel.Address == "" {
@@ -167,7 +167,7 @@ func (a *App) openRDAP() (tea.Model, tea.Cmd) {
 		return a, nil
 	}
 	a.result = "RDAP (public, no auth):\n\n" +
-		"  https://rdap.whisper.online/ip/" + sel.Address + "\n\n" +
+		"  " + client.DefaultRDAPBase() + "/ip/" + sel.Address + "\n\n" +
 		"open in a browser to verify this agent's identity, ownership, and history."
 	a.overlay = overlayResult
 	return a, nil

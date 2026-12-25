@@ -8,6 +8,7 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/whisper-sec/whisper-cli/internal/client"
 	"github.com/whisper-sec/whisper-cli/internal/idkey"
 )
 
@@ -35,7 +36,27 @@ import (
 var (
 	newbornMu sync.Mutex
 	newborn   = map[netip.Addr]*idkey.Keypair{}
+	// birthSent holds the agents whose birth connect was sent and got no answer: their key may be
+	// published, so no later decline removes it.
+	birthSent = map[netip.Addr]bool{}
 )
+
+// noteBirthSent records that a birth connect for addr ended with err.
+func noteBirthSent(addr string, err error) {
+	if a, ok := newbornAddr(addr); ok && client.MayHaveArrived(err) {
+		newbornMu.Lock()
+		birthSent[a] = true
+		newbornMu.Unlock()
+	}
+}
+
+// birthMayBePublished reports whether an earlier birth connect for addr may have been carried out.
+func birthMayBePublished(addr string) bool {
+	a, ok := newbornAddr(addr)
+	newbornMu.Lock()
+	defer newbornMu.Unlock()
+	return ok && birthSent[a]
+}
 
 // newbornAddr reads a selector as the /128 it names, or false.
 func newbornAddr(sel string) (netip.Addr, bool) {
@@ -112,6 +133,7 @@ func forgetNewborn(addr string) {
 	if a, ok := newbornAddr(addr); ok {
 		newbornMu.Lock()
 		delete(newborn, a)
+		delete(birthSent, a)
 		newbornMu.Unlock()
 	}
 }

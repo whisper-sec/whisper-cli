@@ -193,6 +193,12 @@ func refuseUnsafeDir(dir, root string) error {
 	return nil
 }
 
+// valueError is one value a section's reader could not take. It names the key and what the key
+// accepts, so Load passes it on as it is instead of calling the whole file corrupt.
+type valueError struct{ msg string }
+
+func (e *valueError) Error() string { return e.msg }
+
 // Load reads + decodes `.whisper/config` at p.ConfigFile. A missing file returns (nil, nil) -
 // "no project config" is not an error; the caller decides whether that is fatal. A present but
 // malformed file IS an error (a clear, actionable one - never an opaque decode panic).
@@ -215,6 +221,10 @@ func Load(p Paths) (*Config, error) {
 	b = bytes.TrimPrefix(b, []byte{0xEF, 0xBB, 0xBF})
 	var c Config
 	if err := json.Unmarshal(b, &c); err != nil {
+		var ve *valueError
+		if errors.As(err, &ve) {
+			return nil, fmt.Errorf("%s: %w", p.ConfigFile, err) // the file is sound; one value in it is not
+		}
 		return nil, fmt.Errorf("%s is corrupt (rewrite it, or re-run the `whisper init` that wrote it, with --force): %w", p.ConfigFile, err)
 	}
 	// Liberal-accept: normalise the tier; default a blank one to socks5.

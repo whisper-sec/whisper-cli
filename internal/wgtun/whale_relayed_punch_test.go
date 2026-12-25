@@ -746,7 +746,7 @@ func TestRelayedPunch_ATimedOutPunchStaysRelayedSilentAndLeaksNothing(t *testing
 	}
 }
 
-// TestRelayedPunch_APublicHostAnswersANattedPeerFromTheAdvice is the one-sided PUBLIC pair. The node behind
+// TestRelayedPunch_APublicHostAnswersANattedPeerFromTheAdvice is the pair with only ONE public end. The node behind
 // the NAT is offered direct-public for the host whose observed endpoint is its declared one, and dials
 // it untimed. The public host's row for the NATed node is relayed, and its only
 // statement of that node's key is the punch advice. Without it the public host's device does not know

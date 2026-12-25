@@ -198,8 +198,8 @@ func (e *Event) checkV2() error {
 		if len(e.Signature) != 0 {
 			return errors.New("kel: a rec is never signed")
 		}
-	} else if len(e.Signature) != 0 && !IsCanonicalSignature(e.Signature) {
-		return errors.New("kel: a key-event signature is strict DER, low S, P-256")
+	} else if err := storableProof(e.Signature, e.Kind, e.Authority, e.NewKey); err != nil {
+		return err
 	}
 	return nil
 }
@@ -273,7 +273,7 @@ func ParseEvent(b []byte) (*Event, error) {
 		if e.BindNonce, err = r.text(64, true); err != nil {
 			return nil, err
 		}
-		if e.Signature, err = r.bytes(MaxSignatureDER); err != nil {
+		if e.Signature, err = r.bytes(MaxCOSE); err != nil { // a DER signature, or a COSE proof
 			return nil, err
 		}
 	} else if e.Prior == "" || strings.TrimSpace(e.Prior) == "" {

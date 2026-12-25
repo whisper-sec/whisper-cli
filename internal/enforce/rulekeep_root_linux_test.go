@@ -24,6 +24,8 @@ import (
 	"unsafe"
 
 	"golang.org/x/sys/unix"
+
+	"github.com/whisper-sec/whisper-cli/internal/testenv"
 )
 
 // rulekeep_root_linux_test.go runs, as root, what systemd-networkd does to a live containment's rules,
@@ -532,6 +534,7 @@ func TestTheKeeperHoldsTheAddressRefusedWhileDeletionsGoOn(t *testing.T) {
 // it holds its guard, waits for it and then removes the rules, and nothing puts one back after that.
 // The teardown never waits on it for long.
 func TestTheKeeperWritesNothingOnceSealed(t *testing.T) {
+	testenv.HangGuard(t)
 	needRoot(t)
 	for i := 0; i < 30; i++ {
 		ns, hr, _ := keptRoute(t, tSelf6)
@@ -546,16 +549,11 @@ func TestTheKeeperWritesNothingOnceSealed(t *testing.T) {
 				break
 			}
 		}
-		start := time.Now()
 		ns.Close()
-		closed := time.Since(start)
 		select {
 		case <-ns.keeper.done:
 		default:
 			t.Fatal("the keeper still runs after Close")
-		}
-		if closed > 2*time.Second {
-			t.Fatalf("round %d: Close took %s", i, closed)
 		}
 		time.Sleep(50 * time.Millisecond)
 		v6, v4 := listRules(t)

@@ -52,11 +52,11 @@ func holdKey(t *testing.T, handle string) *idkey.Keypair {
 func clearNewborn(t *testing.T) {
 	t.Helper()
 	newbornMu.Lock()
-	newborn = map[netip.Addr]*idkey.Keypair{}
+	newborn, birthSent = map[netip.Addr]*idkey.Keypair{}, map[netip.Addr]bool{}
 	newbornMu.Unlock()
 	t.Cleanup(func() {
 		newbornMu.Lock()
-		newborn = map[netip.Addr]*idkey.Keypair{}
+		newborn, birthSent = map[netip.Addr]*idkey.Keypair{}, map[netip.Addr]bool{}
 		newbornMu.Unlock()
 	})
 }

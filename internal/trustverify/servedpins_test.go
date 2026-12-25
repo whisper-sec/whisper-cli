@@ -468,13 +468,32 @@ func TestADNSKEYSetSignedUnderAnotherNameIsNotTheZones(t *testing.T) {
 	}
 }
 
+// listenBothOnOnePort binds TCP and UDP on one loopback port. A test that binds only the TCP half leaves the UDP
+// half to whoever takes it next, and with packages testing in parallel that can be another test's DNS server.
+func listenBothOnOnePort(t *testing.T) (net.Listener, net.PacketConn) {
+	t.Helper()
+	var last error
+	for i := 0; i < 50; i++ {
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Skip("no loopback TCP")
+		}
+		pc, err := net.ListenPacket("udp", ln.Addr().String())
+		if err == nil {
+			return ln, pc
+		}
+		last = err // the UDP half of this port is taken: another port
+		_ = ln.Close()
+	}
+	t.Fatalf("no loopback port with both halves free: %v", last)
+	return nil, nil
+}
+
 // A network that drops UDP/53 still carries TCP: a resolver with no UDP answer is asked again over
 // TCP before the next one.
 func TestAResolverWithNoUDPAnswerIsAskedOverTCP(t *testing.T) {
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Skip("no loopback TCP")
-	}
+	ln, pc := listenBothOnOnePort(t)
+	defer func() { _ = pc.Close() }() // held, and never answered, for the whole query
 	srv := &dns.Server{Listener: ln, Handler: dns.HandlerFunc(func(w dns.ResponseWriter, r *dns.Msg) {
 		m := new(dns.Msg)
 		m.SetReply(r)
@@ -485,8 +504,21 @@ func TestAResolverWithNoUDPAnswerIsAskedOverTCP(t *testing.T) {
 	defer func() { _ = srv.Shutdown() }()
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	msg, err := NewNetResolver(ln.Addr().String()).Query(ctx, "example.", dns.TypeA) // nothing listens on UDP there
+	r := NewNetResolver(ln.Addr().String()).(*netResolver)
+	r.udp.Timeout = 250 * time.Millisecond // no answer can come, so a short wait decides nothing but the test's length
+	msg, err := r.Query(ctx, "example.", dns.TypeA)
 	if err != nil || msg == nil || len(msg.Answer) != 1 {
-		t.Fatalf("the TCP retry answers: %v", err)
+		t.Fatalf("the TCP retry answers: %v, %v", msg, err)
+	}
+	// UDP was asked first: its query is waiting, unread, in the socket this test holds.
+	_ = pc.SetReadDeadline(time.Now().Add(5 * time.Second))
+	buf := make([]byte, 4096)
+	n, _, err := pc.ReadFrom(buf)
+	if err != nil {
+		t.Fatalf("no query came over UDP: %v", err)
+	}
+	q := new(dns.Msg)
+	if err := q.Unpack(buf[:n]); err != nil || len(q.Question) != 1 || q.Question[0].Name != "example." {
+		t.Fatalf("the UDP datagram is not the query: %v, %v", q, err)
 	}
 }

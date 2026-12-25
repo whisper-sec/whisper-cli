@@ -274,7 +274,7 @@ func colorEnabled() bool {
 
 // promptForKey reads one line from the terminal (the key-ladder last rung).
 func promptForKey() (string, error) {
-	fmt.Fprintf(os.Stderr, "Enter your Whisper API key (get one at %s): ", apiKeysURL())
+	fmt.Fprintf(os.Stderr, "Enter your Whisper API key (%s): ", keyAdvice())
 	sc := bufio.NewScanner(os.Stdin)
 	if sc.Scan() {
 		return strings.TrimSpace(sc.Text()), nil
@@ -287,6 +287,12 @@ func promptForKey() (string, error) {
 // problems are mapped to one calm sentence; everything else falls back to the problem's
 // own (already secret-free, helpful) detail, then the wrapped message.
 func friendly(err error) string {
+	// A wait that ran out names what did not answer and for how long; checked first because it
+	// may wrap, or be wrapped in, any of the errors below.
+	var gone *controlAwayError
+	if errors.As(err, &gone) {
+		return gone.Error()
+	}
 	// A recorded connect refusal renders as its own line (reason, then fix), which is the
 	// sentence the panel shows too. Checked first because it wraps a problem.
 	var refused *connectRefusedError
@@ -358,7 +364,7 @@ func mapProblem(pe *client.ProblemError) string {
 		if isApprovalRefusal(pe) {
 			return ""
 		}
-		return "your key was not accepted - run: whisper login"
+		return "your key was not accepted - " + client.NoKeyHint()
 	case 404:
 		// Not every 404 is an agent lookup: a local "no .whisper/config here" or
 		// another resource can 404 too, and answering those with "that agent

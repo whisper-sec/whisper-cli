@@ -232,6 +232,11 @@ func runEnroll(name string, force bool) (enrollResult, error) {
 		return enrollResult{}, terr
 	}
 	markerPath := target.marker
+	if target.ctx.Installed { // the service reads that profile, and not this process's environment
+		if err := carryInstallation(instcfg.Current(), filepath.Dir(markerPath)); err != nil {
+			return enrollResult{}, err
+		}
+	}
 
 	// The identity being replaced, read before anything changes, so a forced re-bind can tell
 	// the saved agent it pinned last time from one a person picked.
@@ -305,6 +310,17 @@ func runEnroll(name string, force bool) (enrollResult, error) {
 		from, keyPath, ok := sudoInvokerKeyForFn(target)
 		if !ok {
 			return enrollResult{}, err
+		}
+		// A key does not say which installation it is for. A user without a document has not chosen one, and the
+		// installation of this account decides then, because somebody chose it for this account.
+		if in := profileInstallation(filepath.Dir(keyPath)); in.Warning != "" ||
+			!in.IsPublic() && in.BaseDomain != instcfg.Current().BaseDomain {
+			doc := filepath.Join(filepath.Dir(keyPath), installationFile)
+			if in.Warning == "" {
+				_, doc, _ = strings.Cut(in.Source, " ") // the machine's managed document can be the one that counts
+			}
+			return enrollResult{}, usageErr("%s's key belongs to another installation than this account; run "+
+				"'sudo whisper enroll --installation %s'", from, pasteWord(doc))
 		}
 		if c, err = resolveClientFrom(true, false, keyPath); err != nil {
 			return enrollResult{}, err

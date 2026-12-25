@@ -52,15 +52,50 @@ func (k *Keypair) Commitment() string {
 	return c
 }
 
+// WhalenetPrefix is the prefix only whalenet objects carry, which keeps the two signers apart. SignStatement
+// refuses bytes that begin with it, so no key-event statement can ever be made to read as a whalenet
+// object such as a tunnel binding, and SignWhalenet signs nothing else.
+const WhalenetPrefix = "whalenet-v1/"
+
+// ErrReservedPrefix is a key-event statement that begins with the whalenet prefix.
+var ErrReservedPrefix = errors.New("idkey: refusing to sign a statement that begins with " + WhalenetPrefix)
+
 // SignStatement signs a key-event statement: ECDSA P-256 over SHA-256, strict DER, low S.
+//
+// It refuses bytes that begin with the whalenet prefix: the same
+// key signs whalenet objects over label || 0x00 || payload, and a key-event statement must never be
+// readable as one of them.
 func (k *Keypair) SignStatement(statement []byte) ([]byte, error) {
 	if k == nil || k.Private == nil {
 		return nil, errors.New("idkey: no key to sign with")
+	}
+	if strings.HasPrefix(string(statement), WhalenetPrefix) {
+		return nil, ErrReservedPrefix
 	}
 	sum := sha256.Sum256(statement)
 	der, err := ecdsa.SignASN1(rand.Reader, k.Private, sum[:])
 	if err != nil {
 		return nil, errors.New("idkey: could not sign the key event")
+	}
+	return kel.LowS(der)
+}
+
+// SignWhalenet signs a whalenet object: ECDSA P-256 over SHA-256 of label || 0x00 || payload, strict DER,
+// low S. The label names the object type and must carry the whalenet prefix and
+// no NUL, so the bytes this signs can never be read as another type's, nor as a key-event statement.
+func (k *Keypair) SignWhalenet(label string, payload []byte) ([]byte, error) {
+	if k == nil || k.Private == nil {
+		return nil, errors.New("idkey: no key to sign with")
+	}
+	if !strings.HasPrefix(label, WhalenetPrefix) || len(label) == len(WhalenetPrefix) || strings.ContainsRune(label, 0) {
+		return nil, fmt.Errorf("idkey: %q is not a whalenet label", label)
+	}
+	msg := make([]byte, 0, len(label)+1+len(payload))
+	msg = append(append(append(msg, label...), 0), payload...)
+	sum := sha256.Sum256(msg)
+	der, err := ecdsa.SignASN1(rand.Reader, k.Private, sum[:])
+	if err != nil {
+		return nil, errors.New("idkey: could not sign the whalenet object")
 	}
 	return kel.LowS(der)
 }

@@ -945,11 +945,15 @@ func punchDoc(p Peer, c Candidate, keepalive int) string {
 // It CREATES the peer, unlike punchDoc, so it is only ever written for a peer the tunnel tracks
 // with the peer-write lock held (Tunnel.quietDirectPeer, SetDirectPeers' arm): a quiet raced
 // against a removal must not bring the removed peer back.
-func quietDoc(p Peer, endpoint string) string {
+//
+// The peer comes back with the pre-shared key it held (pskHex, "" for none), because the remove takes
+// the key with it and a peer written back without one would fail every handshake of a PSK pair.
+func quietDoc(p Peer, endpoint, pskHex string) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "public_key=%s\n", p.PublicKeyHex)
 	b.WriteString("remove=true\n")
 	fmt.Fprintf(&b, "public_key=%s\n", p.PublicKeyHex)
+	b.WriteString(pskLine(pskHex))
 	if endpoint != "" {
 		fmt.Fprintf(&b, "endpoint=%s\n", endpoint)
 	}

@@ -71,9 +71,8 @@ func stubLockedDaemonLog(t *testing.T) *lockedLog {
 // runSupervisedDaemonStoppedMidConnect runs the installed unit's daemon body against a stub control
 // plane whose egress verify, which runs INSIDE the first connect attempt, lands the stop and then
 // answers verdict. No hold has begun and no record exists when the stop arrives: the window in
-// which a released build missed the stop 5 times out of 5. It returns how long the daemon took to
-// end after the stop.
-func runSupervisedDaemonStoppedMidConnect(t *testing.T, sendStop func(), verdict error) (time.Duration, error) {
+// which a released build missed the stop 5 times out of 5. It returns what the daemon ended with.
+func runSupervisedDaemonStoppedMidConnect(t *testing.T, sendStop func(), verdict error) error {
 	t.Helper()
 	stubSessionsDir(t)
 	stubMachineDir(t)
@@ -81,18 +80,16 @@ func runSupervisedDaemonStoppedMidConnect(t *testing.T, sendStop func(), verdict
 	srv := recordingServer(t, []agentChoice{{name: "scout", addr: "2a04:2a01:9::abcd"}}, nil)
 	defer srv.Close()
 	deepencli_globals(t, globalFlags{controlURL: srv.URL, key: "whisper_live_test", quiet: true, timeout: 5 * time.Second})
-	// The refused and down holds would wait a minute; the stop must not depend on that.
+	// The refused and down holds would wait an hour; the stop must not depend on that.
 	prevRefused, prevDown := refusedRetryEvery, downRetryEvery
 	t.Cleanup(func() { refusedRetryEvery, downRetryEvery = prevRefused, prevDown })
-	refusedRetryEvery, downRetryEvery = time.Minute, time.Minute
+	refusedRetryEvery, downRetryEvery = time.Hour, time.Hour
 
-	var stoppedAt time.Time
 	saved := verifyEgress
 	verifyEgress = func(_ context.Context, _ *client.Client, s *egressSession) error {
 		if n := len(readSessionRecords()); n != 0 {
 			t.Errorf("a record existed before the first connect attempt finished: %d", n)
 		}
-		stoppedAt = time.Now()
 		sendStop()
 		if verdict != nil {
 			return verdict
@@ -103,9 +100,7 @@ func runSupervisedDaemonStoppedMidConnect(t *testing.T, sendStop func(), verdict
 	t.Cleanup(func() { verifyEgress = saved })
 
 	var err error
-	var took time.Duration
 	testenv.NumberedPort(t, func(port int) error {
-		stoppedAt = time.Time{}
 		p := projcfg.PathsFor(t.TempDir())
 		done := make(chan error, 1)
 		go func() {
@@ -113,16 +108,15 @@ func runSupervisedDaemonStoppedMidConnect(t *testing.T, sendStop func(), verdict
 		}()
 		select {
 		case err = <-done:
-		case <-time.After(15 * time.Second):
+		case <-time.After(time.Minute):
 			t.Fatal("the daemon did not end after a stop that landed during its first connect attempt")
 		}
 		if lost := pinnedPortLost(err); lost != nil {
 			return lost
 		}
-		took = time.Since(stoppedAt)
 		return nil
 	})
-	return took, err
+	return err
 }
 
 // The regression, as measured on a released build: a service stop that lands while the
@@ -132,12 +126,9 @@ func runSupervisedDaemonStoppedMidConnect(t *testing.T, sendStop func(), verdict
 func TestAServiceStopDuringTheFirstConnectAttemptEndsTheDaemon(t *testing.T) {
 	stubDaemonStopSignals(t)
 	log := stubLockedDaemonLog(t)
-	took, err := runSupervisedDaemonStoppedMidConnect(t, stopAllHolds, nil)
+	err := runSupervisedDaemonStoppedMidConnect(t, stopAllHolds, nil)
 	if err != nil {
 		t.Fatalf("a stopped daemon ends cleanly: %v", err)
-	}
-	if took > 5*time.Second {
-		t.Fatalf("the daemon took %s to end after the stop; the bar is 5 s", took)
 	}
 	if n := len(readSessionRecords()); n != 0 {
 		t.Fatalf("a daemon stopped before its hold left %d session record(s) behind", n)
@@ -152,13 +143,10 @@ func TestAServiceStopDuringTheFirstConnectAttemptEndsTheDaemon(t *testing.T) {
 func TestAServiceStopBeforeARefusalComesBackPublishesNothing(t *testing.T) {
 	stubDaemonStopSignals(t)
 	stubLockedDaemonLog(t)
-	took, err := runSupervisedDaemonStoppedMidConnect(t, stopAllHolds,
+	err := runSupervisedDaemonStoppedMidConnect(t, stopAllHolds,
 		&client.ProblemError{Status: 403, Detail: "agent revoked"})
 	if err != nil {
 		t.Fatalf("a stopped daemon ends cleanly: %v", err)
-	}
-	if took > 5*time.Second {
-		t.Fatalf("the daemon took %s to end after the stop; the bar is 5 s", took)
 	}
 	if n := len(readSessionRecords()); n != 0 {
 		t.Fatalf("a refused record was published after the stop: %d record(s)", n)
@@ -170,13 +158,10 @@ func TestAServiceStopBeforeARefusalComesBackPublishesNothing(t *testing.T) {
 func TestAServiceStopDuringAFailingAttemptPublishesNoDownRecord(t *testing.T) {
 	stubDaemonStopSignals(t)
 	stubLockedDaemonLog(t)
-	took, err := runSupervisedDaemonStoppedMidConnect(t, stopAllHolds,
+	err := runSupervisedDaemonStoppedMidConnect(t, stopAllHolds,
 		&client.ProblemError{Status: 502, Detail: "your traffic isn't going through Whisper yet"})
 	if err != nil {
 		t.Fatalf("a stopped daemon ends cleanly: %v", err)
-	}
-	if took > 5*time.Second {
-		t.Fatalf("the daemon took %s to end after the stop; the bar is 5 s", took)
 	}
 	if n := len(readSessionRecords()); n != 0 {
 		t.Fatalf("a down record was published after the stop: %d record(s)", n)
@@ -188,12 +173,9 @@ func TestAServiceStopDuringAFailingAttemptPublishesNoDownRecord(t *testing.T) {
 func TestASIGTERMDuringTheFirstConnectAttemptEndsTheDaemon(t *testing.T) {
 	sig := stubDaemonStopSignals(t)
 	stubLockedDaemonLog(t)
-	took, err := runSupervisedDaemonStoppedMidConnect(t, func() { sig <- syscall.SIGTERM }, nil)
+	err := runSupervisedDaemonStoppedMidConnect(t, func() { sig <- syscall.SIGTERM }, nil)
 	if err != nil {
 		t.Fatalf("a stopped daemon ends cleanly: %v", err)
-	}
-	if took > 5*time.Second {
-		t.Fatalf("the daemon took %s to end after SIGTERM; the bar is 5 s", took)
 	}
 	if n := len(readSessionRecords()); n != 0 {
 		t.Fatalf("a daemon stopped by SIGTERM before its hold left %d record(s)", n)
@@ -229,18 +211,15 @@ func TestTheDaemonStopIsStickyAcrossLaterHolds(t *testing.T) {
 	stopAllHolds() // lands before any hold exists
 	select {
 	case <-stop:
-	case <-time.After(3 * time.Second):
+	case <-time.After(time.Minute):
 		t.Fatal("the daemon's stop did not close")
 	}
 	prev := refusedRetryEvery
 	t.Cleanup(func() { refusedRetryEvery = prev })
-	refusedRetryEvery = time.Minute
-	start := time.Now()
+	refusedRetryEvery = time.Hour
+	testenv.HangGuard(t)
 	if !holdRefused("2a04:2a01:9::1", 41996, &client.ProblemError{Status: 403, Detail: "revoked"}, stop) {
 		t.Fatal("a hold that begins after the stop is stopped at once")
-	}
-	if time.Since(start) > time.Second {
-		t.Fatalf("the hold waited %s on a stop that had already landed", time.Since(start))
 	}
 	if n := len(readSessionRecords()); n != 0 {
 		t.Fatalf("a hold begun after the stop published %d record(s)", n)

@@ -137,11 +137,11 @@ func NewRootCommand() *cobra.Command {
 	pf.StringVar(&g.name, "name", "", "the agent of that name, or the name a created agent gets (whisper, run, claude, connect)")
 	pf.BoolVar(&g.create, "create", false, "make a new agent called --name instead of using an existing one (whisper, run, claude, connect)")
 	pf.StringVar(&g.agent, "agent", "", "select an existing agent by id or /128 (global selector)")
-	pf.StringVar(&g.controlURL, "control-url", "", "override the control endpoint (default "+client.DefaultControlURL+")")
+	pf.StringVar(&g.controlURL, "control-url", "", "override the control endpoint (default: the installation's, "+client.DefaultControlURL+" for the public one)")
 	pf.StringVar(&g.monitorURL, "monitor-url", "", "override the monitor SSE endpoint")
 	pf.StringVar(&g.rdapURL, "rdap-url", "", "override the RDAP endpoint (default: the installation's, "+client.DefaultRDAPURL+" for the public one)")
 	pf.StringVar(&g.verifyURL, "verify-url", "", "override the verify-identity endpoint (default: the installation's RDAP host, "+client.DefaultVerifyURL+" for the public one)")
-	pf.StringVar(&g.echoURL, "echo-url", "", "override the egress source-IP echo endpoint (default "+client.DefaultEchoURL+")")
+	pf.StringVar(&g.echoURL, "echo-url", "", "override the egress source-IP echo endpoint (default: the installation's, "+client.DefaultEchoURL+" for the public one)")
 	pf.StringVar(&g.consoleURL, "console-url", "", "override the console endpoint for device login (default "+client.DefaultConsoleURL+")")
 	pf.StringVar(&g.keyFile, "key-file", "", "override the key file (default ~/.config/whisper/key); set "+client.NoKeyFileEnv+"=1 to never read a key file or the keychain")
 	pf.DurationVar(&g.timeout, "timeout", 30*time.Second, "per-call timeout")
@@ -189,6 +189,7 @@ func NewRootCommand() *cobra.Command {
 		newLogoutCmd(),
 		newConfigCmd(),
 		newWhaleCmd(),
+		newRelayCmd(),
 		newAlertsCmd(),
 		newRulePackCmd(),
 		newPanelCmd(),
@@ -387,7 +388,7 @@ func noKeyProblem() *client.ProblemError {
 	}
 	return &client.ProblemError{Status: 401, Title: "no key",
 		Detail: "no API key - run 'whisper login', set WHISPER_API_KEY, or pass --key " +
-			"(get one at " + apiKeysURL() + ")"}
+			"(" + keyAdvice() + ")"}
 }
 
 // keyLadderPromptAllowed decides whether the last rung of the key ladder - asking the
@@ -405,7 +406,7 @@ func keyLadderPromptAllowed(promptOK, interactive bool) bool {
 
 // ctx returns a context bounded by the global timeout (for non-streaming calls). It reads
 // the package globals, so a goroutine that outlives its command must not call it: read
-// callTimeout once when the goroutine starts instead.
+// callTimeout() once when the goroutine starts instead.
 func ctx() (context.Context, context.CancelFunc) {
 	return context.WithTimeout(context.Background(), callTimeout())
 }
@@ -460,7 +461,7 @@ func bestEffortTenant(c *client.Client) string {
 	defer cancel()
 	// The header says "tenant", so it shows the CALLER'S handle, asked for by name.
 	// It used to show the first agent's, derived off that agent's fqdn, which is a different
-	// handle whenever the caller holds registered agents - the same substitution whoami
+	// handle whenever the caller holds registered agents, the same substitution whoami
 	// made, in a place a reader is even less likely to question it.
 	own, _, err := callerTenant(cx, c)
 	if err != nil {

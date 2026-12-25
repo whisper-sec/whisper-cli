@@ -51,7 +51,7 @@ func newIdentityRecordCmd() *cobra.Command {
 			}
 			rdapBase := strings.TrimSpace(g.rdapURL)
 			if rdapBase == "" {
-				rdapBase = client.DefaultRDAPURL
+				rdapBase = client.DefaultRDAPBase()
 			}
 			cx, cancel := ctx()
 			defer cancel()

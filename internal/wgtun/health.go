@@ -22,9 +22,11 @@ import (
 func (t *Tunnel) monitor() {
 	tick := time.NewTicker(t.healthEvery)
 	defer tick.Stop()
-	// The monitor owns the published path record (pathstate.go): it is the only place that has
-	// just read the device, so it is the only place entitled to write down what the paths ARE.
-	// It is also therefore the right place to remove the record when the tunnel goes away.
+	// The monitor decides the published path record (pathstate.go): it is the only place that has
+	// just read the device, so it is the only place entitled to say what the paths ARE. The
+	// publisher goroutine writes it (publishSoon), and makes the monitor's route-removing writes
+	// after it (unrouteAfterPublish), so no fsync holds up a pass. The monitor still removes
+	// the record when the tunnel goes away.
 	defer func() {
 		if t.monitorExit != nil {
 			t.monitorExit()
@@ -249,6 +251,8 @@ func (t *Tunnel) directPass(now time.Time, read deviceRead) {
 // end does on the pass (promote, hold, punch, kick) follows it, and is stamped and scheduled at after.
 func (t *Tunnel) directPassAt(before, after time.Time, read deviceRead) {
 	t.reconcileDirectPeersAt(before, after, read.handshakes, read.received, read.allowed)
+	// Leases expire after the reconcile, so a handshake this very read observed renews the lease before it is judged.
+	t.expireLeases(after)
 	t.keepHeard(before, after, read.sent)
 }
 

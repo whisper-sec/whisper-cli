@@ -329,6 +329,83 @@ function Save-WhisperKey([string]$Exe, [string]$Key) {
     }
 }
 
+# Invoke-WhisperCli: run the CLI, keep what it printed, and judge it by its exit code alone.
+# Windows PowerShell 5.1 turns every line a native command writes to a redirected stderr into an
+# error record, and under 'Stop' the first one ends the call. The CLI writes its progress to
+# stderr, so a bind that worked looked like one that failed. 'Continue' holds inside this function
+# only. Returns .Code (-1 when the binary could not be started) and .Lines, trimmed.
+function Invoke-WhisperCli([string]$Exe, [string[]]$CliArgs) {
+    $ErrorActionPreference = 'Continue'
+    $PSNativeCommandUseErrorActionPreference = $false
+    try {
+        $out = @(& $Exe @CliArgs 2>&1 | ForEach-Object { ([string]$_).Trim() } | Where-Object { $_ })
+        return [pscustomobject]@{ Code = $LASTEXITCODE; Lines = $out }
+    } catch {
+        return [pscustomobject]@{ Code = -1; Lines = @([string]$_.Exception.Message) }
+    }
+}
+
+# Get-WhisperReason: the last line a failed run printed, as the reason to repeat.
+function Get-WhisperReason($Run) {
+    if ($Run.Lines.Count) { return ([string]$Run.Lines[$Run.Lines.Count - 1] -replace '^whisper:\s*', '') }
+    return "exit code $($Run.Code)"
+}
+
+# Get-WhisperKeySource: which API key `whisper enroll` will bind with, in the CLI's own order, or
+# $null when there is none. It names the place and never the key. With WHISPER_NO_KEY_FILE set the
+# CLI does not open the key file, so the file does not count here either.
+function Get-WhisperKeySource([string]$KeyFile) {
+    foreach ($n in @('WHISPER_API_KEY', 'WHISPER_KEY')) {
+        if (-not [string]::IsNullOrWhiteSpace([Environment]::GetEnvironmentVariable($n, 'Process'))) { return "the API key in $n" }
+    }
+    $off = ([string][Environment]::GetEnvironmentVariable('WHISPER_NO_KEY_FILE', 'Process')).Trim()
+    if ($off -and $off -notin @('0', 'false', 'no', 'off')) { return $null }
+    if ($KeyFile -and (Test-Path -LiteralPath $KeyFile -PathType Leaf)) { return "the API key saved in $KeyFile" }
+    return $null
+}
+
+# Connect-WhisperHost: bind this host to its /128 with `whisper enroll`, saying first which key it
+# binds with and then how it went. Returns $true when the host is bound. With no key a host that is
+# already bound stays bound (enroll calls nothing then); any other is refused, and the line says
+# where a key can come from. A failed bind never fails the install.
+function Connect-WhisperHost([string]$Exe, [string]$KeyFile) {
+    $source = Get-WhisperKeySource $KeyFile
+    if ($source) { Say "binding this host with $source" }
+    $run = Invoke-WhisperCli $Exe @('enroll')
+    if ($run.Code -eq 0) {
+        $line = @($run.Lines | Where-Object { $_ -match '^whisper: (already )?bound ' })
+        if ($line.Count) { Say ($line[0] -replace '^whisper:\s*', '') } else { Say 'this host is bound' }
+        return $true
+    }
+    if (-not $source) {
+        Say "this host is not bound: there is no API key to bind it with. Set WHISPER_KEY, or run: whisper login. Then run: whisper enroll"
+        return $false
+    }
+    Say "couldn't bind this host with $source ($(Get-WhisperReason $run)) - whisper is installed; bind later with: whisper enroll"
+    return $false
+}
+
+# Test-WhisperPlainBase: is this download base made only of characters a plain URL uses? Only such a
+# base may stand inside a printed command. PowerShell ends a quoted string at the curly quotes
+# U+2018 to U+201B as well as at ', so this lists what may pass, not what must be escaped.
+function Test-WhisperPlainBase([string]$Base) {
+    return $Base -cmatch '\A[A-Za-z0-9._~:/%\[\]-]+\z'
+}
+
+# Get-WhisperElevatedLine: the one command that finishes a sensor install from an elevated
+# PowerShell: it puts whisper where only administrators can change it, binds the host and starts the
+# service. A key that is saved for this account is found again by the elevated run; without one
+# ($NeedKey) the line carries a quoted placeholder for it, never a real key. $Base is the base
+# someone chose with $WhisperCliBase, '' for none. A base from the environment is never passed on:
+# an elevated run ignores that variable, and a line it is told to paste must not bring it back.
+# A base with a character a URL does not need is left out (Test-WhisperPlainBase).
+function Get-WhisperElevatedLine([string]$Base, [bool]$NeedKey) {
+    $line = "`$env:WHISPER_SENSOR='1'; "
+    if ($NeedKey) { $line += "`$env:WHISPER_KEY='{your-key}'; " }
+    if (Test-WhisperPlainBase $Base) { $line += "`$WhisperCliBase='$Base'; " }
+    return $line + 'irm https://get.whisper.online/install.ps1 | iex'
+}
+
 # >>> protected-dir
 # AN ELEVATED SESSION NEVER FOLLOWS A PATH ANOTHER ACCOUNT CONTROLS. Elevated, this script can
 # write where its user cannot, but the same user's unelevated processes still own its profile
@@ -734,15 +811,16 @@ try {
     # through its own guarded path, which refuses a junction or link in the profile; this
     # script's plain write does not make that check.
     # The key goes in on stdin, never as an argument (Save-WhisperKey).
+    $home_ = if ($env:USERPROFILE) { $env:USERPROFILE } else { $HOME }
+    $keyDir = Join-Path (Join-Path $home_ '.config') 'whisper'
+    $keyFile = Join-Path $keyDir 'key'
     if ($env:WHISPER_KEY -and $elevated) {
         $keyWhy = Save-WhisperKey -Exe $dest -Key $env:WHISPER_KEY
         if ($keyWhy) { Say "couldn't save your key ($keyWhy) - run: whisper login" }
     } elseif ($env:WHISPER_KEY) {
-        $home_ = if ($env:USERPROFILE) { $env:USERPROFILE } else { $HOME }
-        $keyDir = Join-Path (Join-Path $home_ '.config') 'whisper'
         New-Item -ItemType Directory -Force -Path $keyDir | Out-Null
         # -NoNewline semantics: the saved key is byte-for-byte what the binary expects.
-        [System.IO.File]::WriteAllText((Join-Path $keyDir 'key'), $env:WHISPER_KEY)
+        [System.IO.File]::WriteAllText($keyFile, $env:WHISPER_KEY)
     }
 
     # --- THE PATH FIX (Windows): append %LOCALAPPDATA%\Whisper\bin to the USER Path
@@ -795,21 +873,28 @@ public static extern System.IntPtr SendMessageTimeout(System.IntPtr hWnd, uint M
     # sets one environment variable gets a managed endpoint with no second step and
     # no Terminal session. It runs the very SAME command a human would, through the
     # binary just installed, so the two routes cannot drift. Installing a Windows
-    # service needs an elevated session; when the shell is not elevated we say the
-    # one command that finishes the job instead of failing the whole install.
-    if ($env:WHISPER_SENSOR -and $env:WHISPER_SENSOR -notin @('0', 'no', 'false', 'off')) {
+    # service needs an elevated session. When the shell is not elevated nothing of it is
+    # started, neither the bind nor the service, and the one command that does all of it
+    # is printed instead.
+    $wantSensor = $env:WHISPER_SENSOR -and $env:WHISPER_SENSOR -notin @('0', 'no', 'false', 'off')
+    if ($wantSensor -and -not $elevated) {
+        $savedKey = Test-Path -LiteralPath $keyFile -PathType Leaf
+        Say 'the host sensor is not installed: a Windows service needs an administrator. To bind this host and start the sensor, run this one line in an elevated PowerShell (Run as administrator):'
+        Say "  $(Get-WhisperElevatedLine -Base ([string]$chosenBase) -NeedKey (-not $savedKey))"
+        if ($chosenBase -and -not (Test-WhisperPlainBase ([string]$chosenBase))) {
+            Say 'That line downloads from the default base: the one in $WhisperCliBase has characters that do not belong in a URL, so it is not repeated here.'
+        } elseif (-not $chosenBase -and $cliBase -ne 'https://get.whisper.online/dl') {
+            Say 'That line downloads from the default base. This run used another one, from WHISPER_CLI_BASE, which an elevated run ignores; to use it there too, set $WhisperCliBase to it first.'
+        }
+    } elseif ($wantSensor) {
         # Bind this host first, as install.sh does: enroll keeps the agent's own key, and the
         # sensor install below gives the service that key and removes the account key.
-        try { $null = & $dest enroll 2>&1 } catch { }
-        $sensorOk = $false
-        try {
-            $null = & $dest service install --now --sensor 2>&1
-            $sensorOk = ($LASTEXITCODE -eq 0)
-        } catch { $sensorOk = $false }
-        if ($sensorOk) {
+        $null = Connect-WhisperHost -Exe $dest -KeyFile $keyFile
+        $run = Invoke-WhisperCli $dest @('service', 'install', '--now', '--sensor')
+        if ($run.Code -eq 0) {
             Say 'sensor service installed + running (whisper-sensor)'
         } else {
-            Say 'couldn''t enable the sensor service - whisper is installed; from an elevated PowerShell run: whisper service install --now --sensor'
+            Say "couldn't enable the sensor service ($(Get-WhisperReason $run)) - whisper is installed; from an elevated PowerShell run: whisper service install --now --sensor"
         }
     }
 

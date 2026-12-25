@@ -11,6 +11,8 @@ import (
 	"time"
 
 	"github.com/miekg/dns"
+
+	"github.com/whisper-sec/whisper-cli/internal/instcfg"
 )
 
 // CheckStatus is the outcome of one verification step.
@@ -418,6 +420,7 @@ func keyAnchorName(k *DNSAnchoredKeys) string {
 // --- small helpers --------------------------------------------------------------------
 
 func fillDefaults(o *Options) {
+	inst := instcfg.Current()
 	if o.Resolver == nil {
 		o.Resolver = NewNetResolver(o.ResolverAddr)
 	}
@@ -428,14 +431,14 @@ func fillDefaults(o *Options) {
 		o.Fetcher = NewHTTPFetcher()
 	}
 	if strings.TrimSpace(o.RDAPBase) == "" {
-		o.RDAPBase = DefaultRDAPBase
+		o.RDAPBase = inst.RDAPURL()
 	}
 	if len(o.JWKSURLs) == 0 {
 		base := strings.TrimRight(o.RDAPBase, "/")
-		o.JWKSURLs = []string{
-			base + "/.well-known/jwks.json",
-			"https://whisper.online/.well-known/jwks.json",
-			"https://agents.whisper.online/.well-known/jwks.json",
+		o.JWKSURLs = []string{base + "/.well-known/jwks.json"}
+		if inst.IsPublic() { // another installation's signatures are checked with its own keys only
+			o.JWKSURLs = append(o.JWKSURLs, "https://whisper.online/.well-known/jwks.json",
+				"https://agents.whisper.online/.well-known/jwks.json")
 		}
 	}
 	if o.RootAnchors == nil {
@@ -443,6 +446,9 @@ func fillDefaults(o *Options) {
 	}
 	if strings.TrimSpace(o.KeyAnchorZone) == "" {
 		o.KeyAnchorZone = DefaultKeyAnchorZone
+		if !inst.IsPublic() {
+			o.KeyAnchorZone = inst.BaseDomain
+		}
 	}
 	if o.Now.IsZero() {
 		o.Now = time.Now()

@@ -16,10 +16,10 @@ import (
 // address.
 
 const (
-	labelAddr      = "2a04:2a01:9::a1"
-	labelOtherAddr = "2a04:2a01:9::b2"
-	labelRow       = `["agents",{"agent":"agent-a1","label":"scout-relay","address":"` + labelAddr + `","state":"active"}]`
-	labelOtherRow  = `["agents",{"agent":"agent-b2","label":"other","address":"` + labelOtherAddr + `","state":"active"}]`
+	labelAddr       = "2a04:2a01:9::a1"
+	secondLabelAddr = "2a04:2a01:9::b2"
+	labelRow        = `["agents",{"agent":"agent-a1","label":"scout-relay","address":"` + labelAddr + `","state":"active"}]`
+	otherRow        = `["agents",{"agent":"agent-b2","label":"other","address":"` + secondLabelAddr + `","state":"active"}]`
 )
 
 // labelPlane answers op:agent for agent-a1 by id (either spelling) or address, with a 404 for
@@ -69,7 +69,7 @@ func TestAgentCmd_TakesEveryNameTheListPrints(t *testing.T) {
 		{"address", labelAddr, 0},
 	} {
 		t.Run(c.name, func(t *testing.T) {
-			p := serveLabelPlane(t, listPage(labelRow, labelOtherRow), false)
+			p := serveLabelPlane(t, listPage(labelRow, otherRow), false)
 			err, out, _ := runCmd(t, "agent", c.sel)
 			if err != nil || !strings.Contains(out, "agent-a1") || !strings.Contains(out, labelAddr) {
 				t.Fatalf("%q must show agent-a1: %v\n%s", c.sel, err, out)
@@ -93,7 +93,7 @@ func TestAgentCmd_ALabelUnderJSONPrintsOneReply(t *testing.T) {
 }
 
 func TestAgentCmd_AnUnknownNameKeepsTheAnswerThatNamesList(t *testing.T) {
-	p := serveLabelPlane(t, listPage(labelRow, labelOtherRow), false)
+	p := serveLabelPlane(t, listPage(labelRow, otherRow), false)
 	err, _, _ := runCmd(t, "agent", "nobody")
 	if err == nil || !strings.Contains(friendly(err), "whisper list") {
 		t.Fatalf("an unknown name must point at whisper list, got %v", err)
@@ -104,10 +104,10 @@ func TestAgentCmd_AnUnknownNameKeepsTheAnswerThatNamesList(t *testing.T) {
 }
 
 func TestAgentCmd_ASharedLabelIsRefusedNamingBoth(t *testing.T) {
-	twin := strings.Replace(labelOtherRow, `"other"`, `"scout-relay"`, 1)
+	twin := strings.Replace(otherRow, `"other"`, `"scout-relay"`, 1)
 	p := serveLabelPlane(t, listPage(labelRow, twin), false)
 	err, _, _ := runCmd(t, "agent", "scout-relay")
-	if err == nil || !isUsageError(err) || !strings.Contains(err.Error(), labelAddr) || !strings.Contains(err.Error(), labelOtherAddr) {
+	if err == nil || !isUsageError(err) || !strings.Contains(err.Error(), labelAddr) || !strings.Contains(err.Error(), secondLabelAddr) {
 		t.Fatalf("a shared label must be refused with both agents named, got %v", err)
 	}
 	if len(p.asked) != 1 {

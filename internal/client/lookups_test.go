@@ -67,3 +67,25 @@ func TestIdentityLookups_EmptyAndRefused(t *testing.T) {
 		t.Fatalf("HTML body = %v, want a non-JSON error", err)
 	}
 }
+
+// The network of a row is a detail: whatever shape it arrives in, the rest of the feed still reads.
+func TestIdentityLookups_ReadsTheNetworkLiberally(t *testing.T) {
+	for raw, want := range map[string]ASNumber{
+		`64500`: 64500, `"64500"`: 64500, `"AS64500"`: 64500, `"as4200000000"`: 4200000000,
+		`null`: 0, `""`: 0, `"unknown"`: 0, `-1`: 0, `4294967296`: 0, `{"n":1}`: 0,
+	} {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			_, _ = w.Write([]byte(`{"lookups":[{"ts":7,"client_src":"2001:db8:1::/48","src_asn":` + raw + `,"src_cc":"NL"},{"ts":8}]}`))
+		}))
+		got, err := New(Config{RDAPURL: srv.URL}).IdentityLookups(context.Background(), netip.MustParseAddr("2a04:2a01:9::1"), "")
+		srv.Close()
+		if err != nil {
+			t.Errorf("src_asn %s: %v", raw, err)
+			continue
+		}
+		if len(got.Lookups) != 2 || got.Lookups[0].SrcASN != want || got.Lookups[0].SrcCC != "NL" ||
+			got.Lookups[1].SrcASN != 0 || got.Lookups[1].SrcCC != "" {
+			t.Errorf("src_asn %s: rows = %+v, want %d", raw, got.Lookups, want)
+		}
+	}
+}

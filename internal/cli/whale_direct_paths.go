@@ -50,6 +50,7 @@ import (
 // 2a04:2a01::/32 and an endpoint that is not loopback, not link-local, not on a tailnet and
 // not our own overlay. A row that fails is skipped and the rest are installed.
 func whalePeerSource() func(context.Context) ([]wgtun.Peer, error) {
+	renewer := &enrolRenewer{}
 	return func(ctx context.Context) ([]wgtun.Peer, error) {
 		c, err := resolveClient(false, false)
 		if err != nil || c == nil || c.Credential().IsZero() {
@@ -63,7 +64,12 @@ func whalePeerSource() func(context.Context) ([]wgtun.Peer, error) {
 		// (wgtun.ParseRendezvous): the punch window of a relayed pair is an absolute instant both ends
 		// must agree on.
 		sent := time.Now()
-		env, err := c.Agents(ctx, "list", map[string]any{"kind": "whale", "view": "peers"})
+		args := map[string]any{"kind": "whale", "view": "peers"}
+		// The node's renewal of its own enrolment rides this read when the last one said it is due.
+		if r := renewer.arg(sent, signEnrolRenewal); r != nil {
+			args["enrol_renewal"] = r
+		}
+		env, err := c.Agents(ctx, "list", args)
 		received := time.Now()
 		if err != nil {
 			return nil, err
@@ -72,12 +78,18 @@ func whalePeerSource() func(context.Context) ([]wgtun.Peer, error) {
 			return nil, errNoPeerAnswer
 		}
 		records := env.Result.Records()
+		if e, ok := enrolmentFromRecords(records); ok {
+			renewer.observe(e, received)
+		}
 		if !peerAnswerIsGood(records) {
 			// The header row exists precisely so a zero can be told apart from a failure. The box
 			// says `roster_unavailable` when it cannot name this node's owner, and an empty list
 			// under that state is a fault, not a fleet of none.
 			return nil, errNoPeerAnswer
 		}
+		// The same good read carries the fleet's members-only names; a failed read (above)
+		// never reaches here, so the names already held keep answering through it.
+		whaleFleetNames.apply(fleetSnapshotFromRows(records))
 		return peersFromRowsRead(records, sent, received), nil
 	}
 }
@@ -147,6 +159,7 @@ func peersFromRowsRead(records []map[string]any, sent, received time.Time) []wgt
 			p, err := wgtun.ParsePeerCandidates(key, candidatesFromRow(item, path), addr, field(item, "name"), path)
 			if err == nil {
 				p.Window = directRowWindow(item, key, clock, sent, received)
+				p.NotAfter = enrolNotAfterOf(item)
 				out = append(out, p)
 				continue
 			}
@@ -154,6 +167,7 @@ func peersFromRowsRead(records []map[string]any, sent, received time.Time) []wgt
 		} else if advised {
 			p, err := relayedPunchPeer(item, clock, sent, received)
 			if err == nil {
+				p.NotAfter = enrolNotAfterOf(item)
 				out = append(out, p)
 				continue
 			}

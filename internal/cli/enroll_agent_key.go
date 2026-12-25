@@ -10,6 +10,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"time"
 
@@ -244,6 +245,14 @@ func dropLegacyMirror(keyPath, key string) {
 	}
 }
 
+// enrollAgain is the enroll command that reaches a host service's profile on this platform.
+func enrollAgain() string {
+	if runtime.GOOS == "windows" {
+		return "'whisper enroll' from an elevated PowerShell"
+	}
+	return "'sudo whisper enroll'"
+}
+
 // writeHostKeyNote is the one line a settle prints about the host's key.
 func writeHostKeyNote(w io.Writer, agent string, o hostKeyOutcome) {
 	who := firstNonBlank(agent, "this host's")
@@ -270,8 +279,8 @@ func writeHostKeyNote(w io.Writer, agent string, o hostKeyOutcome) {
 			" is not kept on the host\n", who, o.path)
 	case o.removed && o.rekeyFailed != "":
 		fmt.Fprintf(w, "whisper: could not reissue agent %s's key (%s), so removed the account API key from %s"+
-			" and the host sensor does not report without a key; run 'sudo whisper enroll' again later to"+
-			" give it its key\n", who, o.rekeyFailed, o.path)
+			" and the host sensor does not report without a key; run %s again later to"+
+			" give it its key\n", who, o.rekeyFailed, o.path, enrollAgain())
 	case o.removed:
 		fmt.Fprintf(w, "whisper: removed the account API key from %s; the host sensor does not report"+
 			" until this host has its agent key (re-run 'whisper enroll' to get it)\n", o.path)
@@ -281,7 +290,8 @@ func writeHostKeyNote(w io.Writer, agent string, o hostKeyOutcome) {
 			o.path, becauseOf(o.keptWhy))
 	case o.rekeyFailed != "":
 		fmt.Fprintf(w, "whisper: could not reissue agent %s's key (%s), so the host sensor does not report"+
-			" without a key; run 'sudo whisper enroll' again later to give it its key\n", who, o.rekeyFailed)
+			" without a key; run %s again later to give it its key\n", who, o.rekeyFailed,
+			enrollAgain())
 	}
 }
 

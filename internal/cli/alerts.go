@@ -357,7 +357,7 @@ func callTimeout() time.Duration {
 func controlHost() string {
 	raw := g.controlURL
 	if raw == "" {
-		raw = client.DefaultControlURL
+		raw = client.DefaultControl()
 	}
 	u, err := url.Parse(raw)
 	if err != nil || u.Host == "" {

@@ -400,7 +400,7 @@ func TestGateCredentialNeverForwardedUpstream(t *testing.T) {
 		seen <- string(b[:n])
 		_, _ = io.WriteString(c, "HTTP/1.1 200 OK\r\n\r\n")
 	})
-	p, err := StartLocalProxy(nil, up, "et_test_bearer", Options{Insecure: true})
+	p, err := StartLocalProxy(nil, up, "et_test_bearer", Options{TLSConfig: anyCertTLS()})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -541,6 +541,43 @@ func TestGateSelfTestFailureTrustsNoLookup(t *testing.T) {
 		t.Fatalf("an untrusted reader's 'owner' answer was believed: % x", got)
 	}
 	if got := exchange(t, p.Addr(), cat([]byte{5, 1, 2}, rfc1929("w", testSecret))); !bytes.Equal(got, []byte{5, 2, 1, 0}) {
+		t.Fatalf("the credential still admits: % x", got)
+	}
+}
+
+// A lookup that finds the socket but no user is a client nobody named: identity never admits it,
+// not even through a share list that says yes to everyone.
+func TestGateAFoundPeerWithNoUserIsRefused(t *testing.T) {
+	f := newGateFixture(t, "u:1000")
+	f.arm(Access{Mode: ShareOwner, Secret: testSecret, Admit: func(peerid.ID) bool { return true }})
+	for _, mine := range []bool{false, true} {
+		f.as(peerid.Unknown, mine, true)
+		if got := exchange(t, f.p.Addr(), []byte{5, 1, 0}); !bytes.Equal(got, []byte{5, 0xFF}) {
+			t.Fatalf("mine=%v: a client with no user was admitted on no-auth: % x", mine, got)
+		}
+	}
+	if busy, miss, untrusted := f.p.UnidentifiedPeers(); busy != 0 || miss != 2 || untrusted != 0 {
+		t.Fatalf("unidentified = busy %d, miss %d, untrusted %d; want 0, 2, 0", busy, miss, untrusted)
+	}
+	if got := exchange(t, f.p.Addr(), cat([]byte{5, 1, 2}, rfc1929("w", testSecret))); !bytes.Equal(got, []byte{5, 2, 1, 0}) {
+		t.Fatalf("the credential still admits: % x", got)
+	}
+}
+
+// A forwarder that cannot name its own user must not take "no user" on both sides for a match.
+func TestGateAForwarderWithNoUserOfItsOwnAdmitsOnlyTheCredential(t *testing.T) {
+	f := newGateFixture(t, peerid.Unknown)
+	if f.p.IdentityAvailable() {
+		t.Fatal("a forwarder with no user of its own reported identity available")
+	}
+	f.arm(Access{Mode: ShareOwner, Secret: testSecret})
+	for _, id := range []peerid.ID{peerid.Unknown, "u:1000"} {
+		f.as(id, true, true)
+		if got := exchange(t, f.p.Addr(), []byte{5, 1, 0}); !bytes.Equal(got, []byte{5, 0xFF}) {
+			t.Fatalf("client %q was admitted on no-auth: % x", id, got)
+		}
+	}
+	if got := exchange(t, f.p.Addr(), cat([]byte{5, 1, 2}, rfc1929("w", testSecret))); !bytes.Equal(got, []byte{5, 2, 1, 0}) {
 		t.Fatalf("the credential still admits: % x", got)
 	}
 }

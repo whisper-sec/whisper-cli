@@ -76,9 +76,9 @@ func TestConnectNat64Prefix_ReachesTheTunnelConfig(t *testing.T) {
 	}
 }
 
-// TestConnectNat64Prefix_AbsentColumnIsPreV1107BehaviourNotAFault: a server that never heard of
+// TestConnectNat64Prefix_AbsentColumnKeepsTheOldGuessNotAFault: a server that never heard of
 // this column must still bring a tunnel up, and the node then guesses exactly as it did before.
-func TestConnectNat64Prefix_AbsentColumnIsPreV1107BehaviourNotAFault(t *testing.T) {
+func TestConnectNat64Prefix_AbsentColumnKeepsTheOldGuessNotAFault(t *testing.T) {
 	res := wireguardResult("")
 	res.Columns = res.Columns[:len(res.Columns)-1]
 	res.Rows[0] = res.Rows[0][:len(res.Rows[0])-1]

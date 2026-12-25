@@ -25,7 +25,9 @@ import (
 // This replaces any dependency on api*.ipify.org (no chatty external dependency
 // on the hot path). Served on any gateway host; rdap is the natural public default.
 // Overridable with --echo-url for pre-prod.
-const DefaultEchoURL = "https://rdap.whisper.online/egress-ip"
+const DefaultEchoURL = "https://rdap.whisper.online" + echoPath
+
+const echoPath = "/egress-ip"
 
 // EchoResult is the decoded keyless echo verdict: the observed source IP the server
 // saw. A caller asserts this equals the selected agent's /128 to prove the egress
@@ -68,7 +70,7 @@ func (c *Client) DirectEgressIP(ctx context.Context) (string, error) {
 // fetchEchoIP GETs the keyless source-IP echo, routed via proxyURL when non-nil (through the
 // Whisper egress) or directly when nil. Returns the observed source IP the server saw.
 func (c *Client) fetchEchoIP(ctx context.Context, proxyURL *url.URL) (string, error) {
-	echoURL := orDefault(c.echoURL, DefaultEchoURL)
+	echoURL := orDefault(c.echoURL, DefaultEcho(c.controlURL))
 
 	var proxy func(*http.Request) (*url.URL, error)
 	if proxyURL != nil {

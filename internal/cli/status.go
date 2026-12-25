@@ -124,7 +124,7 @@ func newStatusCmd() *cobra.Command {
 				emitJSONValue(st)
 				return nil
 			}
-			keyCell := "not set - run: whisper login"
+			keyCell := "not set - " + client.NoKeyHint()
 			if st.KeyPresent {
 				keyCell = "set (" + st.KeySource + ")"
 			}

@@ -33,6 +33,16 @@ import (
 // forge one. Sensors pull nothing until their config opts in: the channel is
 // off by default.
 
+// packEffect is what a pack does to the rules a host ships with.
+type packEffect struct {
+	loaded, foreign            int
+	overrides, disables, skips []string
+}
+
+// inspectPack loads a pack's files the way a host would and reports the effect.
+// It is nil in a build without the rule engine, which cannot tell.
+var inspectPack func(files map[string][]byte) packEffect
+
 func newRulePackCmd() *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "rulepack",
@@ -41,7 +51,7 @@ func newRulePackCmd() *cobra.Command {
 			"profiles (watch/*.json) under one version, so every sensor reports the same\n" +
 			"number when it runs the same rules.\n\n" +
 			"  whisper rulepack keygen --out rulepack.key     make a signing key, print the DNS record\n" +
-			"  whisper rulepack sign ./pack --key rulepack.key  sign a directory into pack.json\n\n" +
+			"  whisper rulepack sign ./pack --account {tenant}  sign a directory into pack.json\n\n" +
 			"The key never leaves your machine. Sensors trust it through the\n" +
 			"_whisper-rulepack TXT record keygen prints (published in your DNSSEC-signed zone),\n" +
 			"or through \"sensor\":{\"rulepack\":{\"keys\":[...]}} in their config.\n\n" +
@@ -108,26 +118,40 @@ func runRulePackKeygen(w io.Writer, out, zone string) error {
 }
 
 func newRulePackSignCmd() *cobra.Command {
-	var keyPath, out string
-	var version uint64
+	var keyPath, out, account string
+	var epoch, version uint64
 	cmd := &cobra.Command{
 		Use:   "sign <dir>",
 		Short: "Sign a directory of sigma/*.yml and watch/*.json into a rule pack",
 		Long: "Reads <dir>/sigma/*.yml|*.yaml and <dir>/watch/*.json and writes one signed pack.\n" +
-			"The version defaults to the current time in seconds, so a later pack is always newer;\n" +
-			"sensors refuse a pack older than the one they run.",
+			"--account names whose sensors may run it: the tenant `whisper whoami` prints. Sensors\n" +
+			"of any other account refuse the pack, even when they trust the key.\n\n" +
+			"The version defaults to the current time in Unix seconds, so a later pack is always\n" +
+			"newer; sensors refuse a pack older than the one they run, and one dated more than\n" +
+			"24 hours ahead.\n\n" +
+			"The pack lists the shipped rules it replaces, the watch profiles it empties and the\n" +
+			"new roles that take hosts from a shipped one, and signing prints them: a sensor\n" +
+			"refuses a pack that does any of it without saying so.\n\n" +
+			"The epoch outranks the version. Raise it when you replace the signing key, or to get\n" +
+			"past a version published by mistake, and keep it there from then on.",
 		Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			return runRulePackSign(cmd.OutOrStdout(), args[0], keyPath, out, version, time.Now())
+			return runRulePackSign(cmd.OutOrStdout(), args[0], keyPath, out, rulepack.Release{Account: account, Epoch: epoch, Version: version, Published: time.Now()})
 		},
 	}
 	cmd.Flags().StringVar(&keyPath, "key", "rulepack.key", "the signing key keygen wrote")
 	cmd.Flags().StringVarP(&out, "out", "o", "pack.json", "where to write the signed pack")
-	cmd.Flags().Uint64Var(&version, "version", 0, "the pack version (default: now, in Unix seconds)")
+	cmd.Flags().StringVar(&account, "account", "", "the account whose sensors may run the pack: the tenant that whisper whoami prints (required)")
+	cmd.Flags().Uint64Var(&epoch, "epoch", 1, "the signing key's generation: a higher one is newer than any version of a lower one")
+	cmd.Flags().Uint64Var(&version, "version", 0, "the pack version, in Unix seconds, at most 24 hours ahead (default: now)")
 	return cmd
 }
 
-func runRulePackSign(w io.Writer, dir, keyPath, out string, version uint64, now time.Time) error {
+// runRulePackSign signs dir as r. A zero Version means the time in r.Published.
+func runRulePackSign(w io.Writer, dir, keyPath, out string, r rulepack.Release) error {
+	if strings.TrimSpace(r.Account) == "" {
+		return errors.New("--account is required: the tenant `whisper whoami` prints, so no other account's sensors run this pack")
+	}
 	priv, err := readRulePackKey(keyPath)
 	if err != nil {
 		return err
@@ -136,10 +160,22 @@ func runRulePackSign(w io.Writer, dir, keyPath, out string, version uint64, now 
 	if err != nil {
 		return err
 	}
-	if version == 0 {
-		version = uint64(now.Unix())
+	if r.Version == 0 {
+		r.Version = uint64(r.Published.Unix())
 	}
-	raw, err := rulepack.Sign(version, now, files, priv)
+	// What the pack switches off goes into the manifest: a sensor refuses one that
+	// does it without saying so.
+	var does packEffect
+	if inspectPack != nil {
+		does = inspectPack(files)
+		if does.loaded == 0 && does.foreign == 0 {
+			return fmt.Errorf("none of the %d file(s) in %s load: %s", len(files), dir, strings.Join(does.skips, "; "))
+		}
+	} else {
+		fmt.Fprintln(w, "note: this build has no rule engine, so it did not check the rules or list what they replace; sign with the released binary for that")
+	}
+	r.Overrides, r.Disables = does.overrides, does.disables
+	raw, err := rulepack.Sign(r, files, priv)
 	if err != nil {
 		return err
 	}
@@ -152,9 +188,21 @@ func runRulePackSign(w io.Writer, dir, keyPath, out string, version uint64, now 
 	}
 	sort.Strings(names)
 	pub, _ := priv.Public().(ed25519.PublicKey)
-	fmt.Fprintf(w, "signed v%d with key %s: %d file(s) -> %s\n", version, rulepack.KeyID(pub), len(files), out)
+	fmt.Fprintf(w, "signed v%d (epoch %d) for %s with key %s: %d file(s) -> %s\n", r.Version, r.Epoch, r.Account, rulepack.KeyID(pub), len(files), out)
 	for _, n := range names {
 		fmt.Fprintf(w, "  %s\n", n)
+	}
+	for _, l := range []struct {
+		what string
+		ids  []string
+	}{
+		{"replaces, or takes hosts from, what ships:", does.overrides},
+		{"leaves with nothing to watch:", does.disables},
+		{"will not load:", does.skips},
+	} {
+		for _, id := range l.ids {
+			fmt.Fprintf(w, "note: %s %s\n", l.what, id)
+		}
 	}
 	return nil
 }
@@ -217,31 +265,4 @@ func collectRulePackFiles(dir string) (map[string][]byte, error) {
 		return nil, fmt.Errorf("%s has no sigma/*.yml or watch/*.json to sign", dir)
 	}
 	return files, nil
-}
-
-// parsePinnedRulePackKeys reads base64 keys, raw 32 bytes or X.509 SPKI DER,
-// standard or URL-safe alphabet. Unreadable entries are skipped.
-func parsePinnedRulePackKeys(in []string) []ed25519.PublicKey {
-	var out []ed25519.PublicKey
-	for _, s := range in {
-		s = strings.TrimSpace(s)
-		var b []byte
-		for _, enc := range []*base64.Encoding{base64.StdEncoding, base64.RawStdEncoding, base64.URLEncoding, base64.RawURLEncoding} {
-			if d, err := enc.DecodeString(s); err == nil {
-				b = d
-				break
-			}
-		}
-		switch {
-		case len(b) == ed25519.PublicKeySize:
-			out = append(out, ed25519.PublicKey(b))
-		case len(b) > 0:
-			if k, err := x509.ParsePKIXPublicKey(b); err == nil {
-				if e, ok := k.(ed25519.PublicKey); ok {
-					out = append(out, e)
-				}
-			}
-		}
-	}
-	return out
 }

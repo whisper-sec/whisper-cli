@@ -17,6 +17,8 @@ import (
 	"time"
 
 	"golang.org/x/sys/unix"
+
+	"github.com/whisper-sec/whisper-cli/internal/testenv"
 )
 
 var lockAgent = netip.MustParseAddr("2a04:2a01:8000::a")
@@ -448,16 +450,13 @@ func TestAHoldThatStaysIsStillRefusedAndAPruneNeverTakesARun(t *testing.T) {
 	if err != nil || conn == nil {
 		t.Fatalf("LockShared: %v", err)
 	}
-	start := time.Now()
+	testenv.HangGuard(t)
 	_, err = LockExclusive(lockAgent)
 	if err == nil {
 		t.Fatal("an enforced run took an agent a connect holds")
 	}
 	if !strings.Contains(err.Error(), "pid "+strconv.Itoa(os.Getpid())) {
 		t.Fatalf("the refusal does not name the process holding the agent shared: %v", err)
-	}
-	if took := time.Since(start); took > 2*time.Second {
-		t.Fatalf("the refusal waited %s", took)
 	}
 	conn.Release()
 	run, err := LockExclusive(lockAgent)

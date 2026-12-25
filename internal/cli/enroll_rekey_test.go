@@ -40,11 +40,11 @@ func rekeyHostKey(t *testing.T) string {
 
 // The host name rung re-uses the agent already registered under it. That agent's key was
 // shown once, long ago, so the host asks for a fresh one and keeps only that.
-func TestEnroll3435_ReusedAgentByHostNameStoresTheReissuedKey(t *testing.T) {
+func TestEnrollRekey_ReusedAgentByHostNameStoresTheReissuedKey(t *testing.T) {
 	testenv.HermeticHome(t)
 	withServiceContext(t, rootWithSensor())
 	withHostname(t, "lab-01")
-	seen := enrollRecording(t, []agentChoice{{name: "lab-01", addr: "2a04:2a01:9::1ab", id: "agent-a1"}})
+	seen := enrollRecording(t, []agentChoice{{name: "lab-01", addr: "2001:db8:9::1ab", id: "agent-a1"}})
 	writeKey(t, client.DefaultKeyFile(), "whisper_live_test")
 
 	res, err := runEnroll("", false)
@@ -55,7 +55,7 @@ func TestEnroll3435_ReusedAgentByHostNameStoresTheReissuedKey(t *testing.T) {
 		t.Fatalf("the agent under this name must be re-used, not minted again; ops %v", opsSeen(*seen))
 	}
 	body, ok := bodyForOp(*seen, "rekey")
-	if !ok || !strings.Contains(body, "2a04:2a01:9::1ab") {
+	if !ok || !strings.Contains(body, "2001:db8:9::1ab") {
 		t.Fatalf("op:rekey must be asked for the re-used /128; ops %v body %q", opsSeen(*seen), body)
 	}
 	if rekeyHostKey(t) != "whisper_live_rekeyed" || !res.hostKey.rekeyed || !res.hostKey.stored {
@@ -68,7 +68,7 @@ func TestEnroll3435_ReusedAgentByHostNameStoresTheReissuedKey(t *testing.T) {
 
 // An older server (or any refusal) leaves the host keyless: the account key goes,
 // the host does not report, and one line says what happened and what to do.
-func TestEnroll3435_RekeyFailureFallsBackToKeylessWithOneLine(t *testing.T) {
+func TestEnrollRekey_RekeyFailureFallsBackToKeylessWithOneLine(t *testing.T) {
 	testenv.HermeticHome(t)
 	withServiceContext(t, rootWithSensor())
 	withHostname(t, "lab-01")
@@ -112,11 +112,11 @@ func TestAReissueSaysWhatItDoesToAnotherHost(t *testing.T) {
 }
 
 // The forced re-bind path with a failed reissue still binds, keyless.
-func TestEnroll3435_ReusedAgentRekeyFailureStillBinds(t *testing.T) {
+func TestEnrollRekey_ReusedAgentRekeyFailureStillBinds(t *testing.T) {
 	testenv.HermeticHome(t)
 	withServiceContext(t, rootWithSensor())
 	withHostname(t, "lab-01")
-	enrollRecording(t, []agentChoice{{name: "lab-01", addr: "2a04:2a01:9::1ab", id: "agent-a1"}})
+	enrollRecording(t, []agentChoice{{name: "lab-01", addr: "2001:db8:9::1ab", id: "agent-a1"}})
 	writeKey(t, client.DefaultKeyFile(), "whisper_live_test")
 	failRekey(t, errors.New("403 FORBIDDEN: another account's agent"))
 
@@ -124,7 +124,7 @@ func TestEnroll3435_ReusedAgentRekeyFailureStillBinds(t *testing.T) {
 	if err != nil {
 		t.Fatalf("a failed reissue must never fail the bind: %v", err)
 	}
-	if res.addr != "2a04:2a01:9::1ab" || res.hostKey.stored || !res.hostKey.removed || res.hostKey.rekeyFailed == "" {
+	if res.addr != "2001:db8:9::1ab" || res.hostKey.stored || !res.hostKey.removed || res.hostKey.rekeyFailed == "" {
 		t.Fatalf("want bound, keyless, with the reason kept, got %+v", res.hostKey)
 	}
 	if exists(client.DefaultKeyFile()) {
@@ -133,7 +133,7 @@ func TestEnroll3435_ReusedAgentRekeyFailureStillBinds(t *testing.T) {
 }
 
 // A host that already holds its agent's own key asks one thing on a re-run: whether that key still works.
-func TestEnroll3435_HostHoldingItsAgentKeyAsksForNothing(t *testing.T) {
+func TestEnrollRekey_HostHoldingItsAgentKeyAsksForNothing(t *testing.T) {
 	testenv.HermeticHome(t)
 	withServiceContext(t, rootWithSensor())
 	withHostname(t, "lab-01")
@@ -155,10 +155,10 @@ func TestEnroll3435_HostHoldingItsAgentKeyAsksForNothing(t *testing.T) {
 }
 
 // A person's own profile re-using an agent keeps its login key and asks for no agent key.
-func TestEnroll3435_PersonalProfileNeverAsksForAnAgentKey(t *testing.T) {
+func TestEnrollRekey_PersonalProfileNeverAsksForAnAgentKey(t *testing.T) {
 	testenv.HermeticHome(t)
 	withHostname(t, "laptop")
-	seen := enrollRecording(t, []agentChoice{{name: "laptop", addr: "2a04:2a01:9::1a", id: "agent-a2"}})
+	seen := enrollRecording(t, []agentChoice{{name: "laptop", addr: "2001:db8:9::1a", id: "agent-a2"}})
 	writeKey(t, client.DefaultKeyFile(), "whisper_live_test")
 	if _, err := runEnroll("", false); err != nil {
 		t.Fatal(err)
@@ -173,7 +173,7 @@ func TestEnroll3435_PersonalProfileNeverAsksForAnAgentKey(t *testing.T) {
 
 // A host already left keyless gets its key on the next enroll too: the bind key it
 // resolves (here the flag; in the field the invoking user's under sudo) asks for it.
-func TestEnroll3435_KeylessBoundHostGetsItsKeyOnReEnroll(t *testing.T) {
+func TestEnrollRekey_KeylessBoundHostGetsItsKeyOnReEnroll(t *testing.T) {
 	testenv.HermeticHome(t)
 	withServiceContext(t, rootWithSensor())
 	withHostname(t, "lab-01")
@@ -196,7 +196,7 @@ func TestEnroll3435_KeylessBoundHostGetsItsKeyOnReEnroll(t *testing.T) {
 
 // The connection service connects with the profile's key: that file is not the sensor's, so
 // no key is reissued for it (the old agent key keeps working wherever it is), and nothing changes.
-func TestEnroll3435_KeySharedWithTheConnectionIsNotReissued(t *testing.T) {
+func TestEnrollRekey_KeySharedWithTheConnectionIsNotReissued(t *testing.T) {
 	testenv.HermeticHome(t)
 	withServiceContext(t, rootWithSensor())
 	withHostname(t, "lab-01")
@@ -223,7 +223,7 @@ func TestEnroll3435_KeySharedWithTheConnectionIsNotReissued(t *testing.T) {
 
 // A reissued key is kept beside the marker as the agent's, so a later settle (service install,
 // adopt) promotes the same key and a second re-run asks for nothing.
-func TestEnroll3435_ReissuedKeyIsKeptBesideTheMarker(t *testing.T) {
+func TestEnrollRekey_ReissuedKeyIsKeptBesideTheMarker(t *testing.T) {
 	testenv.HermeticHome(t)
 	withServiceContext(t, rootWithSensor())
 	withHostname(t, "lab-01")
@@ -249,7 +249,7 @@ func TestEnroll3435_ReissuedKeyIsKeptBesideTheMarker(t *testing.T) {
 }
 
 // What an older server answers is said plainly, and a long reply is cut to one line.
-func TestEnroll3435_RekeyFailureReasonIsShort(t *testing.T) {
+func TestEnrollRekey_RekeyFailureReasonIsShort(t *testing.T) {
 	if got := rekeyFailureReason(errors.New("UNKNOWN_OP: op 'rekey'")); !strings.Contains(got, "does not offer") {
 		t.Fatalf("got %q", got)
 	}
@@ -262,7 +262,7 @@ func TestEnroll3435_RekeyFailureReasonIsShort(t *testing.T) {
 // The profile's key is the agent's own, but the file that records it as the agent's is gone, so
 // enroll cannot tell. op:rekey refuses that key as REKEY_OWNER_ONLY; enroll then asks with the
 // next key it has (here the invoking user's account key) instead of stopping at the refusal.
-func TestEnroll3435_AnAgentKeyRefusedAsOwnerOnlyFallsThroughToTheAccountKey(t *testing.T) {
+func TestEnrollRekey_AnAgentKeyRefusedAsOwnerOnlyFallsThroughToTheAccountKey(t *testing.T) {
 	home := testenv.HermeticHome(t)
 	withServiceContext(t, rootWithSensor())
 	withHostname(t, "lab-01")
@@ -302,7 +302,7 @@ func TestEnroll3435_AnAgentKeyRefusedAsOwnerOnlyFallsThroughToTheAccountKey(t *t
 }
 
 // Any other refusal is the answer: the next key is not tried.
-func TestEnroll3435_AnyOtherRefusalStopsAtTheFirstKey(t *testing.T) {
+func TestEnrollRekey_AnyOtherRefusalStopsAtTheFirstKey(t *testing.T) {
 	calls := 0
 	saved := enrollRekeyFn
 	enrollRekeyFn = func(*client.Client, string) (string, error) {
@@ -312,7 +312,7 @@ func TestEnroll3435_AnyOtherRefusalStopsAtTheFirstKey(t *testing.T) {
 	t.Cleanup(func() { enrollRekeyFn = saved })
 	a := client.New(client.Config{Cred: client.Credential{Value: "whisper_live_a"}})
 	b := client.New(client.Config{Cred: client.Credential{Value: "whisper_live_b"}})
-	if key, failed := reissueAgentKeyFrom([]*client.Client{a, b}, "2a04:2a01:9::1", "agent-a1"); key != "" ||
+	if key, failed := reissueAgentKeyFrom([]*client.Client{a, b}, "2001:db8:9::1", "agent-a1"); key != "" ||
 		failed == "" || calls != 1 {
 		t.Fatalf("want one call and its refusal, got %q %q after %d calls", key, failed, calls)
 	}
@@ -321,7 +321,7 @@ func TestEnroll3435_AnyOtherRefusalStopsAtTheFirstKey(t *testing.T) {
 // A superseded agent key whose record was lost is refused as unknown (401), and an agent key
 // that lacks the scope is refused for the scope; both are the wrong key, so the next key is
 // asked. Another account's agent, an unknown agent and an outage are the answer.
-func TestEnroll3435_WrongKeyRefusalsFallThroughAndAgentRefusalsDoNot(t *testing.T) {
+func TestEnrollRekey_WrongKeyRefusalsFallThroughAndAgentRefusalsDoNot(t *testing.T) {
 	wrongKey := []error{
 		&client.ProblemError{Status: 401, Title: "UNAUTHORIZED", Detail: "unknown API key"},
 		&client.ProblemError{Status: 403, Title: "AGENT_OWNER_ONLY", Detail: "an agent key cannot govern"},
@@ -350,7 +350,7 @@ func TestEnroll3435_WrongKeyRefusalsFallThroughAndAgentRefusalsDoNot(t *testing.
 				}
 				return "whisper_live_rekeyed", nil
 			}
-			key, _ := reissueAgentKeyFrom([]*client.Client{a, b}, "2a04:2a01:9::1", "agent-a1")
+			key, _ := reissueAgentKeyFrom([]*client.Client{a, b}, "2001:db8:9::1", "agent-a1")
 			enrollRekeyFn = saved
 			if calls != tc.wantCalls || (tc.wantCalls == 2) != (key == "whisper_live_rekeyed") {
 				t.Fatalf("%v: want %d call(s), got %d and key %q", first, tc.wantCalls, calls, key)

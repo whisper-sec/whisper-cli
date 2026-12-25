@@ -115,7 +115,7 @@ func buildWhaleExitNodes(cx context.Context, extraASNs []string) whaleExitView {
 			view.Candidates[i].Density = whale.NewDensity(nil, nil, "")
 		}
 		view.Notes = append(view.Notes,
-			"no key in effect, so the graph's density is not read - run `whisper login` for it. "+
+			"no key in effect, so the graph's density is not read - "+client.NoKeyAdvice("run `whisper login`")+" for it. "+
 				"The candidates and the round trips above are real and keyless.")
 		view.Candidates = whale.RankExitCandidates(view.Candidates)
 		return view

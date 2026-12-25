@@ -54,7 +54,7 @@ func keyAt(path string) string {
 
 // The installer's re-run on a host whose sensor is installed: the account key goes, the
 // minted agent key comes in, and the legacy mirror of the account key goes too.
-func TestEnroll3432_SensorProfileKeepsOnlyTheAgentKey(t *testing.T) {
+func TestEnrollAgentKey_SensorProfileKeepsOnlyTheAgentKey(t *testing.T) {
 	home := testenv.HermeticHome(t)
 	withServiceContext(t, rootWithSensor())
 	withHostname(t, "lab-01")
@@ -83,7 +83,7 @@ func TestEnroll3432_SensorProfileKeepsOnlyTheAgentKey(t *testing.T) {
 
 // Root on a VPS or in a container with NO sensor installed is a
 // person's own profile. Their login key stays; the agent key is kept beside the marker.
-func TestEnroll3432_RootWithoutASensorKeepsItsLoginKey(t *testing.T) {
+func TestEnrollAgentKey_RootWithoutASensorKeepsItsLoginKey(t *testing.T) {
 	testenv.HermeticHome(t)
 	withServiceContext(t, serviceIdentityContext{}) // nothing installed
 	withHostname(t, "vps-01")
@@ -108,7 +108,7 @@ func TestEnroll3432_RootWithoutASensorKeepsItsLoginKey(t *testing.T) {
 }
 
 // Only the connection service is installed: its key file is not the sensor's to change.
-func TestEnroll3432_ConnectionServiceOnlyIsLeftAlone(t *testing.T) {
+func TestEnrollAgentKey_ConnectionServiceOnlyIsLeftAlone(t *testing.T) {
 	testenv.HermeticHome(t)
 	ctx := rootWithSensor()
 	ctx.Service, ctx.Sensor = "whisper-connect", false
@@ -126,7 +126,7 @@ func TestEnroll3432_ConnectionServiceOnlyIsLeftAlone(t *testing.T) {
 
 // The sensor and the connection service share root's profile: the connection connects with
 // that key, so it stays, and one line says why.
-func TestEnroll3432_KeyTheConnectionServiceUsesStaysAndIsSaid(t *testing.T) {
+func TestEnrollAgentKey_KeyTheConnectionServiceUsesStaysAndIsSaid(t *testing.T) {
 	testenv.HermeticHome(t)
 	withServiceContext(t, rootWithSensor())
 	withConnectionSharing(t, true)
@@ -151,7 +151,7 @@ func TestEnroll3432_KeyTheConnectionServiceUsesStaysAndIsSaid(t *testing.T) {
 // A host enrolled before this release holds the account key. Its next enroll (the re-run
 // every installer makes) asks op:rekey for its agent's own key with that account key, stores
 // it in its place, and says so in one line.
-func TestEnroll3432_ReRunOnAnOldHostReplacesTheAccountKeyWithItsAgentKey(t *testing.T) {
+func TestEnrollAgentKey_ReRunOnAnOldHostReplacesTheAccountKeyWithItsAgentKey(t *testing.T) {
 	testenv.HermeticHome(t)
 	withServiceContext(t, rootWithSensor())
 	withHostname(t, "lab-01")
@@ -190,7 +190,7 @@ func TestEnroll3432_ReRunOnAnOldHostReplacesTheAccountKeyWithItsAgentKey(t *test
 }
 
 // The agent key a previous enroll kept survives every re-run.
-func TestEnroll3432_ReRunKeepsTheAgentKey(t *testing.T) {
+func TestEnrollAgentKey_ReRunKeepsTheAgentKey(t *testing.T) {
 	testenv.HermeticHome(t)
 	withServiceContext(t, rootWithSensor())
 	withHostname(t, "lab-01")
@@ -210,7 +210,7 @@ func TestEnroll3432_ReRunKeepsTheAgentKey(t *testing.T) {
 
 // A login written over the agent key is an account key again; the kept agent key says so,
 // and the next settle puts the agent key back.
-func TestEnroll3432_AKeyWrittenOverTheAgentKeyIsNotTheAgents(t *testing.T) {
+func TestEnrollAgentKey_AKeyWrittenOverTheAgentKeyIsNotTheAgents(t *testing.T) {
 	testenv.HermeticHome(t)
 	kp := client.DefaultKeyFile()
 	if err := saveAgentKey(filepath.Dir(kp), "ag_1", "whisper_live_agent"); err != nil {
@@ -231,7 +231,7 @@ func TestEnroll3432_AKeyWrittenOverTheAgentKeyIsNotTheAgents(t *testing.T) {
 }
 
 // Another agent's key cannot report as this /128, so it does not stay beside this binding.
-func TestEnroll3432_AnotherAgentsKeyIsNotKeptForThisBinding(t *testing.T) {
+func TestEnrollAgentKey_AnotherAgentsKeyIsNotKeptForThisBinding(t *testing.T) {
 	testenv.HermeticHome(t)
 	kp := client.DefaultKeyFile()
 	if err := saveAgentKey(filepath.Dir(kp), "ag_other", "whisper_live_other"); err != nil {
@@ -246,7 +246,7 @@ func TestEnroll3432_AnotherAgentsKeyIsNotKeptForThisBinding(t *testing.T) {
 
 // One file, written by rename. A leftover temp file never reads as the key, and a
 // malformed file reads as none.
-func TestEnroll3432_TheAgentKeyFileIsOneAtomicFile(t *testing.T) {
+func TestEnrollAgentKey_TheAgentKeyFileIsOneAtomicFile(t *testing.T) {
 	dir := t.TempDir()
 	if err := os.WriteFile(agentKeyFilePath(dir)+".tmp", []byte("ag_half\n"), 0o600); err != nil {
 		t.Fatal(err)
@@ -278,11 +278,11 @@ func TestEnroll3432_TheAgentKeyFileIsOneAtomicFile(t *testing.T) {
 
 // `service install --sensor` settles the key with no enroll in between (the RMM
 // path): the kept agent key is promoted, and with none the account key is removed.
-func TestServiceInstall3432_SettlePromotesTheKeptAgentKey(t *testing.T) {
+func TestServiceInstallAgentKey_SettlePromotesTheKeptAgentKey(t *testing.T) {
 	testenv.HermeticHome(t)
 	withServiceContext(t, rootWithSensor())
 	kp := client.DefaultKeyFile()
-	addr := mustAddr("2a04:2a01::beef")
+	addr := mustAddr("2001:db8::beef")
 	if err := client.WriteServiceBoundFile(client.DefaultBoundFile(), "register", addr, "lab", "ag_1"); err != nil {
 		t.Fatal(err)
 	}
@@ -298,7 +298,7 @@ func TestServiceInstall3432_SettlePromotesTheKeptAgentKey(t *testing.T) {
 	}
 }
 
-func TestServiceInstall3432_SettleRemovesAnAccountKeyWithNoAgentKey(t *testing.T) {
+func TestServiceInstallAgentKey_SettleRemovesAnAccountKeyWithNoAgentKey(t *testing.T) {
 	testenv.HermeticHome(t)
 	withServiceContext(t, rootWithSensor())
 	kp := client.DefaultKeyFile()
@@ -308,7 +308,7 @@ func TestServiceInstall3432_SettleRemovesAnAccountKeyWithNoAgentKey(t *testing.T
 	}
 }
 
-func TestServiceInstall3432_SettleDoesNothingWithoutAnInstalledSensor(t *testing.T) {
+func TestServiceInstallAgentKey_SettleDoesNothingWithoutAnInstalledSensor(t *testing.T) {
 	testenv.HermeticHome(t)
 	withServiceContext(t, serviceIdentityContext{})
 	kp := client.DefaultKeyFile()

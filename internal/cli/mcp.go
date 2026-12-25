@@ -346,10 +346,16 @@ func mcpHasKey() bool {
 
 // mcpNoKeyErr is the helpful tool error a control tools/call gets when no key resolves -
 // it names the exact fix (Postel: a clear error, never an opaque failure).
-const mcpNoKeyErr = "this tool needs your Whisper API key - set WHISPER_API_KEY in the environment " +
-	"your MCP client uses to launch `whisper mcp` (or run `whisper login` once on this machine), " +
-	"then restart the client. The keyless tools work without a key: whisper_verify, whisper_rdap, " +
-	"the public graph reads whisper_assess / whisper_identify / whisper_explain, read_docs and list_workflows."
+func mcpNoKeyErr() string {
+	or := "or run `whisper login` once on this machine"
+	if client.KeyFileDisabled() {
+		or = client.NoKeyFileEnv + " is set there, so a saved key is not read"
+	}
+	return "this tool needs your Whisper API key - set WHISPER_API_KEY in the environment " +
+		"your MCP client uses to launch `whisper mcp` (" + or + "), " +
+		"then restart the client. The keyless tools work without a key: whisper_verify, whisper_rdap, " +
+		"the public graph reads whisper_assess / whisper_identify / whisper_explain, read_docs and list_workflows."
+}
 
 // mcpTools is the tool catalogue: the keyless tier always, plus the key-gated control,
 // reference and graph tools when a credential resolves (two-tier).
@@ -621,7 +627,7 @@ func mcpAgentsWith(op string, args map[string]any,
 		return mcpErr(err.Error())
 	}
 	if c.Credential().IsZero() {
-		return mcpErr(mcpNoKeyErr)
+		return mcpErr(mcpNoKeyErr())
 	}
 	cx, cancel := ctx()
 	defer cancel()
@@ -802,7 +808,7 @@ func mcpToolEgressConfig(args json.RawMessage) mcpToolResult {
 	}
 	_ = json.Unmarshal(args, &a)
 	if !mcpHasKey() {
-		return mcpErr(mcpNoKeyErr)
+		return mcpErr(mcpNoKeyErr())
 	}
 	port := a.Port
 	if port <= 0 {

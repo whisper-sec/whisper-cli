@@ -51,6 +51,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/whisper-sec/whisper-cli/internal/instcfg"
 	"github.com/whisper-sec/whisper-cli/internal/peerid"
 )
 
@@ -226,9 +227,6 @@ type Options struct {
 	// point at a fake CONNECT server with its own roots). nil ⇒ a default with the
 	// egress hostname as ServerName and the system/embedded roots.
 	TLSConfig *tls.Config
-	// Insecure disables TLS verification on the egress leg. NEVER set in production;
-	// it exists only so a test's self-signed fake-egress works without a CA dance.
-	Insecure bool
 	// DialTimeout bounds a single upstream dial+CONNECT. 0 ⇒ 30s.
 	DialTimeout time.Duration
 	// Port pins the LOCAL loopback port the proxy listens on. 0 ⇒ pick a free port
@@ -283,10 +281,6 @@ func StartLocalProxy(ctx context.Context, upstreamHostPort, bearer string, opts 
 	if tlsConf == nil {
 		tlsConf = &tls.Config{ServerName: serverName, MinVersion: tls.VersionTLS12}
 	}
-	if opts.Insecure {
-		tlsConf = tlsConf.Clone()
-		tlsConf.InsecureSkipVerify = true // tests only
-	}
 	dialTO := opts.DialTimeout
 	if dialTO <= 0 {
 		dialTO = 30 * time.Second
@@ -297,6 +291,15 @@ func StartLocalProxy(ctx context.Context, upstreamHostPort, bearer string, opts 
 	for _, a := range ParseUpstreams(opts.Alternates) {
 		if a != host {
 			alts = append(alts, a)
+		}
+	}
+	for _, h := range append([]string{host}, alts...) {
+		name, _, err := net.SplitHostPort(h)
+		if err == nil {
+			err = instcfg.Current().Refuses(name)
+		}
+		if err != nil {
+			return nil, fmt.Errorf("egress: %w", err)
 		}
 	}
 	return startWithDialer(&upstream{
@@ -890,7 +893,7 @@ func (u *upstream) handshake(ctx context.Context, raw net.Conn, c candidate, tar
 	resp, err := http.ReadResponse(br, &http.Request{Method: http.MethodConnect})
 	if err != nil {
 		tlsConn.Close()
-		rerr := connectReplyError(err, target, u.dialTO)
+		rerr := connectReplyError(err, u.dialTO)
 		if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) || isConnReset(err) {
 			// A hang-up or a reset before any answer is a node going away, not a verdict on
 			// the target. A timeout is not in this set: the egress held the CONNECT while its
@@ -939,13 +942,13 @@ func isConnReset(err error) bool {
 // connectReplyError says what actually happened when no usable CONNECT reply arrived. "Unreadable"
 // is kept for a reply that is not HTTP. The other two are not parse failures and used to read as one:
 // an egress that accepted the CONNECT but whose own outbound connection never completed says nothing
-// until our deadline, and one that hangs up says nothing at all. Neither message names the egress host
-// or carries the bearer.
-func connectReplyError(err error, target string, timeout time.Duration) error {
+// until our deadline, and one that hangs up says nothing at all. No message here names the egress host
+// or the destination, or carries the bearer.
+func connectReplyError(err error, timeout time.Duration) error {
 	var ne net.Error
 	switch {
 	case errors.As(err, &ne) && ne.Timeout():
-		return fmt.Errorf("the Whisper egress did not answer the CONNECT for %s within %s", target, timeout)
+		return fmt.Errorf("the Whisper egress did not answer the CONNECT within %s", timeout)
 	case errors.Is(err, io.EOF), errors.Is(err, io.ErrUnexpectedEOF):
 		return errors.New("the Whisper egress closed the connection before answering the CONNECT")
 	case isConnReset(err):

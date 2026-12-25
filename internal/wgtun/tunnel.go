@@ -48,6 +48,7 @@ import (
 	"golang.zx2c4.com/wireguard/device"
 
 	"github.com/whisper-sec/whisper-cli/internal/egress"
+	"github.com/whisper-sec/whisper-cli/internal/fleetdns"
 	"github.com/whisper-sec/whisper-cli/internal/netstack"
 )
 
@@ -62,6 +63,11 @@ type Config struct {
 	Address            netip.Addr // the agent's /128 - the tunnel's only source address
 	DNS                netip.Addr // the resolver to use inside the tunnel (DNS64/NAT64)
 	Keepalive          int        // PersistentKeepalive seconds (server default 25)
+	// ServerPresharedKeyHex is the box peer's WireGuard pre-shared key, hex, from the
+	// whalenet exchange. Empty means none, which is every box that has not taken part in the exchange: setting a
+	// key the box does not hold would fail every handshake, so it is set only once the box has one.
+	// In-memory only; never logged.
+	ServerPresharedKeyHex string
 	// NAT64Prefix is the prefix the CONTROL PLANE named for this box (op:connect's
 	// nat64_prefix). The zero value means it named none, which is every server built before that
 	// column existed, and the node then falls back to what it always did. It is a DECLARATION,
@@ -133,6 +139,9 @@ type Options struct {
 	// long a revoked peer entry can survive on this client, so it is the number to argue about if
 	// the cooperative-boundary window ever matters more than the call volume.
 	PeerRefresh time.Duration
+	// PeerLease is how long a direct peer is kept with no completed handshake.
+	// 0 ⇒ peerLease (24 hours). Tests set it short; production should not set it at all.
+	PeerLease time.Duration
 	// Listen is the UDP socket the device binds: a ListenHold opened before the connect that
 	// declared its port, so the ip:port this node told the control plane it can be dialed on is
 	// held by this process from the declaration on and is the port the device listens on. Start
@@ -140,6 +149,13 @@ type Options struct {
 	// failed bring-up. nil ⇒ the device binds a port the kernel chooses, which is right for a
 	// tunnel that declared nothing.
 	Listen *ListenHold
+	// FleetNames, when set, holds this node's members-only fleet names (<host>.<fleet>.internal). The local proxy answers a fleet name from it and never asks a resolver; the
+	// caller keeps it current from the same peer map PeerSource reads. nil ⇒ no fleet names.
+	FleetNames *fleetdns.Store
+	// NamesState, when set, is read on every path publish and carried in the record as Names, so
+	// `whale status` (another process) can say which fleet domains answer here and whether this host
+	// routes them. nil ⇒ the record carries no names block.
+	NamesState func() *PathNamesRecord
 }
 
 // Tunnel is a live userspace WireGuard egress: the bearer-free local SOCKS5/HTTP endpoint a
@@ -170,6 +186,10 @@ type Tunnel struct {
 	// NAT64 reads it so status reports what dials actually use.
 	nameState *settledNames
 
+	// psk is the pre-shared key held per peer, hex public key to hex PSK (psk.go), guarded by
+	// mu. Every document that creates a peer entry writes the key from here.
+	psk map[string]string
+
 	mu         sync.Mutex
 	lastH      time.Time // last observed handshake WITH THE BOX, for Healthy()/monitor
 	reconnects int       // re-handshakes the monitor has driven (status/tests); only grows
@@ -188,7 +208,13 @@ type Tunnel struct {
 	// bring-up; punchEvery is the traversal cadence (see punch.go).
 	directDead  time.Duration
 	directRearm time.Duration
-	punchEvery  time.Duration
+	// peerLease is the direct-peer lease (Options.PeerLease), resolved once at bring-up.
+	peerLease time.Duration
+	// leaseFrom is when each tracked key was first installed by this tunnel, guarded by mu: the start of
+	// its lease when no handshake has completed yet. Kept across a re-arm of the same key, so a row that
+	// keeps changing cannot keep a peer that never answers alive, and dropped with the key.
+	leaseFrom  map[string]time.Time
+	punchEvery time.Duration
 	// directKA is the direct peers' persistent keepalive in seconds (Options.DirectKeepalive); zero reads as
 	// directKeepalive (directKeepaliveSecs).
 	directKA int
@@ -208,6 +234,8 @@ type Tunnel struct {
 	pathDir string
 	pathFP  string
 	pathAt  time.Time
+	// namesState reports the fleet-name state the record carries (Options.NamesState); nil ⇒ none.
+	namesState func() *PathNamesRecord
 	// pubMu serialises publishPaths from end to end, snapshot and write: the monitor and the refresh
 	// loop both publish, and two writes renamed into place out of order would leave the older state
 	// on disk, which a reader comparing two reads (unroutePublish) must never see.
@@ -223,6 +251,14 @@ type Tunnel struct {
 	// monitor's end-of-pass publish goes through it, so a disk that takes seconds over its fsync holds up
 	// the record and nothing else. Nil for a tunnel built without Start, which publishes inline.
 	pubKick chan struct{}
+	// unrouteJobs carries a monitor pass's writes that take a /128 off the device (a demotion's quiet write, a
+	// stray withdrawal) to the publisher goroutine, which publishes the record first and then makes them. The
+	// monitor hands them over and goes on reconciling; only the publisher waits on the disk. Nil
+	// for a tunnel built without Start, which publishes and writes inline.
+	unrouteJobs chan unrouteJob
+	// unroutePending counts, by peer key, the route-removing writes handed to the publisher and not yet made.
+	// Guarded by mu. A pass does not decide a second withdrawal for a key that already has one on its way.
+	unroutePending map[string]int
 	// monitorExit, when set, runs as the monitor exits and before its own record cleanup. A test seam:
 	// it lets a test hold the monitor's cleanup back and see that Stop itself removed the record first.
 	monitorExit func()
@@ -232,12 +268,20 @@ type Tunnel struct {
 	// wall-clock gap a starved scheduler stretches. Nil in production.
 	keepHeardTrace func(key string, seen, now time.Time, grew, kicked bool)
 
-	// peerWrite serialises SetDirectPeers with itself. The map above is guarded by mu, but the
-	// device writes that follow a reconcile happen OUTSIDE it (an IpcSet must not be made under a
-	// lock the health loop also wants), so two concurrent callers could interleave a remove with
-	// an arm and leave a peer on the device that nothing tracks. Production has exactly one
-	// caller - the refresh loop - and this keeps that from being a property callers have to know.
+	// peerWrite is held across every decision-and-device-write on the direct peers. The map is guarded by
+	// mu, but the device writes that follow a reconcile happen OUTSIDE it (an IpcSet must not be made under
+	// a lock the health loop also wants), so a writer takes this, checks the entry it decided for is still
+	// the tracked one, and writes. It is never held across a write of the path record: that ends in an
+	// fsync, and the monitor waits on this lock.
 	peerWrite sync.Mutex
+	// refreshing serialises SetDirectPeers with itself, end to end, taken before peerWrite: two concurrent
+	// callers could interleave a remove with an arm and leave a peer on the device that nothing tracks.
+	// Production has exactly one caller - the refresh loop - and this keeps that from being a property
+	// callers have to know.
+	refreshing sync.Mutex
+	// leaving is the keys a refresh has taken off direct and not yet off the device, while it publishes the
+	// record that says so (SetDirectPeers). Guarded by mu; nil outside a refresh.
+	leaving map[string]bool
 
 	// direct is the direct-peer set, keyed by the peer's public key in hex: the
 	// second WireGuard peer for a pair that can reach each other without the box. Guarded by mu;

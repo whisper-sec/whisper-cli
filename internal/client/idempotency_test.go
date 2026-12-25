@@ -13,6 +13,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/whisper-sec/whisper-cli/internal/testenv"
 )
 
 // Every control write carries an Idempotency-Key, and a retry carries the same one.
@@ -210,11 +212,8 @@ func TestAgents_AResendWaitsNoLongerThanTheContext(t *testing.T) {
 	})
 	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
 	defer cancel()
-	start := time.Now()
+	testenv.HangGuard(t)
 	env, err := c.Agents(ctx, "register", map[string]any{"name": "bot"})
-	if took := time.Since(start); took > 2*time.Second {
-		t.Fatalf("took %v; the wait must end with the context", took)
-	}
 	if err != nil || env == nil || env.Status != 503 || len(rec.keys) != 1 {
 		t.Fatalf("env=%+v err=%v requests=%d, want the 503 back after one request", env, err, len(rec.keys))
 	}

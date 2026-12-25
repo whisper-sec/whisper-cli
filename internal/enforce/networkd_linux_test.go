@@ -15,6 +15,8 @@ import (
 	"time"
 
 	"golang.org/x/sys/unix"
+
+	"github.com/whisper-sec/whisper-cli/internal/testenv"
 )
 
 // appliedFile is the file networkd applies to d, as `networkctl status` names it: "n/a" for none, or for a first
@@ -356,10 +358,10 @@ func TestTheCheckRefusesWhenItCannotFinishInTime(t *testing.T) {
 		return nil, errors.New("released")
 	}
 	placedCheckWait = 200 * time.Millisecond
-	start := time.Now()
+	testenv.HangGuard(t)
 	err := checkPlacedDevices(4242, procStatus{Name: "agent"})
-	if err == nil || !strings.Contains(err.Error(), "could not finish judging") || time.Since(start) > 5*time.Second {
-		t.Fatalf("a check that cannot finish answered %v after %s", err, time.Since(start))
+	if err == nil || !strings.Contains(err.Error(), "could not finish judging") {
+		t.Fatalf("a check that cannot finish answered %v", err)
 	}
 }
 

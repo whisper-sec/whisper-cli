@@ -110,14 +110,14 @@ type Client struct {
 // New builds a Client from cfg, applying canonical defaults and wiring the embedded-CA
 // TLS into a fresh transport when no HTTPClient was supplied.
 func New(cfg Config) *Client {
-	control := orDefault(cfg.ControlURL, DefaultControlURL)
+	control := orDefault(cfg.ControlURL, DefaultControl())
 	monitors := DefaultMonitorURLs()
 	if cfg.MonitorURL != "" {
 		monitors = []string{cfg.MonitorURL}
 	}
 	rdap := orDefault(cfg.RDAPURL, DefaultRDAPBase())
 	verify := orDefault(cfg.VerifyURL, DefaultRDAPBase())
-	echo := orDefault(cfg.EchoURL, DefaultEchoURL)
+	echo := orDefault(cfg.EchoURL, DefaultEcho(control))
 	timeout := cfg.Timeout
 	if timeout == 0 {
 		timeout = 30 * time.Second
@@ -146,11 +146,11 @@ func New(cfg Config) *Client {
 	}
 	// Every control call goes out through the replay guard, so the HTTP/2 transport never resends a
 	// request the server may already have processed.
-	httpClient = guardReplays(httpClient)
+	httpClient = guardReplays(keepKeyHome(httpClient))
 	// The SSE client has no Timeout, since its streams are long-lived, and it is guarded too: its GETs
 	// pass straight through, and a flow run is a POST that starts work on the server, so a reset after
 	// the server read it must not run the flow a second time.
-	sse := guardReplays(&http.Client{Transport: transport})
+	sse := guardReplays(keepKeyHome(&http.Client{Transport: transport}))
 
 	return &Client{
 		controlURL:  control,
@@ -182,10 +182,15 @@ func (c *Client) Agents(ctx context.Context, op string, args map[string]any) (*E
 		}
 	}
 	if readOnlyOp(op) {
-		// A read changes nothing on the server, so the transport may resend it after any reset.
+		// A read changes nothing on the server, so it may be resent after any reset.
 		ctx = withReplayOK(ctx)
 	}
-	env, err := c.agentsOnce(ctx, op, args, writeIdempotencyKey(op, args))
+	held := heldWriteKey(ctx, op, args)
+	key := held
+	if key == "" {
+		key = writeIdempotencyKey(op, args)
+	}
+	env, err := c.agentsOnce(ctx, op, args, key)
 	if err == nil && env.wantsHostedProof(op, args) {
 		// The tenant requires node-key enrolment and the signer added the proof: send it once more. The
 		// refused call changed nothing and this one carries different arguments, so it is a new write and
@@ -196,6 +201,10 @@ func (c *Client) Agents(ctx context.Context, op string, args map[string]any) (*E
 			return nil, &ProblemError{Type: LocalActionableType, Status: 400, Title: "idempotency key and signed resend",
 				Detail: "this call needs a signed resend, which is a new write, so it cannot reuse the idempotency key" +
 					" you gave: run it again without the key"}
+		}
+		if held != "" {
+			// a caller that repeats this write repeats both halves: the signed one keeps one key too
+			return c.agentsOnce(ctx, op, args, held+"-signed")
 		}
 		return c.agentsOnce(ctx, op, args, newIdempotencyKey())
 	}
@@ -279,8 +288,7 @@ func (c *Client) Query(ctx context.Context, query string) (*Envelope, error) {
 // query is Query with an optional Idempotency-Key, returning the reply's HTTP status and headers too.
 func (c *Client) query(ctx context.Context, query, idemKey string) (*Envelope, int, http.Header, error) {
 	if c.cred.IsZero() {
-		return nil, 0, nil, &ProblemError{Status: 401, Title: "no key",
-			Detail: "no API key - run 'whisper login', set WHISPER_API_KEY, or pass --key"}
+		return nil, 0, nil, noKeyError("no API key")
 	}
 	body, _ := json.Marshal(map[string]string{"query": query})
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.controlURL, strings.NewReader(string(body)))
@@ -303,14 +311,15 @@ func (c *Client) query(ctx context.Context, query, idemKey string) (*Envelope, i
 
 	resp, err := c.http.Do(req)
 	if err != nil {
-		return nil, 0, nil, fmt.Errorf("control plane unreachable at %s: %w", c.controlURL, err)
+		return nil, 0, nil, &UnreachableError{URL: c.controlURL, Err: err}
 	}
 	defer resp.Body.Close()
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, 16<<20)) // 16 MiB cap - generous, never unbounded
 	if err != nil {
-		return nil, resp.StatusCode, resp.Header, fmt.Errorf("reading control-plane reply: %w", err)
+		return nil, resp.StatusCode, resp.Header, &UnreachableError{URL: c.controlURL, Err: err, reading: true}
 	}
 	env, err := DecodeEnvelope(raw, resp.StatusCode)
+	markControl(env, resp.StatusCode)
 	return env, resp.StatusCode, resp.Header, err
 }
 

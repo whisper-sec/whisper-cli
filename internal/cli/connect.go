@@ -186,7 +186,9 @@ func newConnectCmd() *cobra.Command {
 				if strings.TrimSpace(agent) != "" {
 					pickName = ""
 				}
+				wait := newControlWait(c, nil)
 				pick, perr := pickAgent(c, agentPickOpts{
+					wait:  wait,
 					agent: agent, agentFile: agentFile, create: g.create, name: pickName, email: email,
 					command: "whisper connect",
 				})
@@ -231,15 +233,15 @@ func newConnectCmd() *cobra.Command {
 					return lerr
 				}
 				defer func() { agentLock.Release() }()
-				cx, cancel := ctx()
-				defer cancel()
 				var sess *egressSession
-				var cerr error
-				if isAutoTier(tier) {
-					sess, cerr = negotiateConnect(cx, c, args, sel, port)
-				} else {
-					sess, cerr = connectTierAttempt(cx, c, args, tier, sel, port)
-				}
+				cerr := wait.do(func(cx context.Context) (aerr error) {
+					if isAutoTier(tier) {
+						sess, aerr = negotiateConnect(cx, c, args, sel, port)
+					} else {
+						sess, aerr = connectTierAttempt(cx, c, args, tier, sel, port)
+					}
+					return aerr
+				})
 				if cerr != nil {
 					return proveIdentityAfterCheck(c, cerr)
 				}
@@ -318,6 +320,15 @@ func runEnsure(configFile string, portOverride int) error {
 	if strings.TrimSpace(cfg.Agent) == "" {
 		// Said here, before a daemon is spawned to say it where nobody reads it.
 		return errNoProjectAgent
+	}
+	if !g.quiet && !probeWhisperProxy(cfg.Port) {
+		// Nothing serves yet, so a daemon is about to be started. It has no terminal, so what only
+		// a person can read is settled first: the control API is there, and it takes the key. Not
+		// under --quiet, which is how a session hook asks: a session start must not be held for it,
+		// and the daemon waits for the control API by itself.
+		if rerr := controlReady(); rerr != nil {
+			return rerr
+		}
 	}
 	spawnPIDFileRefused = "" // this run's spawn, if any, says its own
 	_, alreadyLive, derr := ensureDaemon(p, cfg)

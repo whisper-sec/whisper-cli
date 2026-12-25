@@ -80,7 +80,7 @@ func answer(status string) func(net.Conn) {
 func startProxyAlts(t *testing.T, primary string, alts ...string) *Proxy {
 	t.Helper()
 	p, err := StartLocalProxy(context.Background(), primary, "et_survivor",
-		Options{Insecure: true, DialTimeout: 2 * time.Second, Alternates: alts})
+		Options{TLSConfig: anyCertTLS(), DialTimeout: 2 * time.Second, Alternates: alts})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -141,11 +141,11 @@ func TestSurvivorWedgedNodeMovesOn(t *testing.T) {
 	wedged := newScriptedNode(t, false, func(c net.Conn) { _, _ = io.Copy(io.Discard, c) })
 	live := newFakeEgress(t, echoBackend(t), nil)
 	p := startProxyAlts(t, wedged.addr(), live.addr())
-	start := time.Now()
+	testenv.HangGuard(t)
 	echoThrough(t, p)
-	// One 2 s handshake budget plus the live dial; the bound is loose for a loaded CI box.
-	if took := time.Since(start); took > 6*time.Second {
-		t.Fatalf("a wedged node costs one handshake budget, not more: %s", took)
+	// The wedged node never answers, so its handshake budget is what moved the stream on; and it was asked once.
+	if got := wedged.accepted.Load(); got != 1 {
+		t.Fatalf("a wedged node costs one handshake budget, not %d", got)
 	}
 }
 
@@ -433,7 +433,7 @@ func TestIsConnResetSeparatesAResetFromATimeout(t *testing.T) {
 	if isConnReset(&net.OpError{Op: "write", Net: "tcp", Err: os.ErrDeadlineExceeded}) || isConnReset(io.EOF) {
 		t.Fatal("only a broken read counts")
 	}
-	if got := connectReplyError(reset, "example.com:80", time.Second).Error(); got !=
+	if got := connectReplyError(reset, time.Second).Error(); got !=
 		"the Whisper egress reset the connection before answering the CONNECT" {
 		t.Fatalf("a reset reads as %q", got)
 	}
@@ -563,6 +563,8 @@ func TestSurvivorHappyEyeballsBlackholedV6LosesToLiveV4(t *testing.T) {
 	live := newFakeEgress(t, echoBackend(t), nil)
 	u, v6 := dualStack(t, live.addr())
 	u.attemptDelay = delay
+	u.connectTO = 10 * time.Minute // walking the candidates one at a time would sit this out first
+	testenv.HangGuard(t)
 	start := time.Now()
 	conn, err := u.Dial(context.Background(), "example.com:80")
 	took := time.Since(start)
@@ -570,11 +572,6 @@ func TestSurvivorHappyEyeballsBlackholedV6LosesToLiveV4(t *testing.T) {
 		t.Fatalf("Dial: %v", err)
 	}
 	echoOver(t, conn)
-	// Walking the candidates one at a time costs at least the whole connect budget.
-	if took >= connectAttempt-time.Second {
-		t.Fatalf("a blackholed v6 in front of a live v4 cost %s; want about one attempt delay (%s), "+
-			"well under the %s connect budget", took, delay, connectAttempt)
-	}
 	if took < delay/2 {
 		t.Fatalf("the v4 attempt started before the attempt delay: %s", took)
 	}
@@ -591,32 +588,26 @@ func TestSurvivorHappyEyeballsBlackholedV6LosesToLiveV4(t *testing.T) {
 	if u.Redials() != 0 {
 		t.Fatalf("no node failed, so no redial: %d", u.Redials())
 	}
-	// The next stream goes straight to the v4 that worked.
-	start = time.Now()
+	// The next stream goes straight to the v4 that worked: one that waited for an attempt delay would not end here.
+	u.attemptDelay = 10 * time.Minute
 	conn, err = u.Dial(context.Background(), "example.com:80")
 	if err != nil {
 		t.Fatal(err)
 	}
 	echoOver(t, conn)
-	if took := time.Since(start); took >= delay {
-		t.Fatalf("the sticky v4 waited for an attempt delay: %s", took)
-	}
 }
 
 // A candidate that fails starts the next one at once, without waiting for the attempt delay.
 func TestSurvivorRaceFailureStartsTheNextAtOnce(t *testing.T) {
 	live := newFakeEgress(t, echoBackend(t), nil)
 	u := &upstream{host: deadAddr(t), alternates: []string{live.addr()}, auth: "Bearer et_survivor",
-		tlsConf: &tls.Config{InsecureSkipVerify: true}, attemptDelay: 10 * time.Second}
-	start := time.Now()
+		tlsConf: &tls.Config{InsecureSkipVerify: true}, attemptDelay: 10 * time.Minute}
+	testenv.HangGuard(t)
 	conn, err := u.Dial(context.Background(), "example.com:80")
 	if err != nil {
 		t.Fatal(err)
 	}
 	echoOver(t, conn)
-	if took := time.Since(start); took > 3*time.Second {
-		t.Fatalf("a refused candidate held the next one for the attempt delay: %s", took)
-	}
 	if u.Redials() != 1 {
 		t.Fatalf("the refused node failed, so this is a redial: %d", u.Redials())
 	}
@@ -628,18 +619,26 @@ func TestSurvivorRaceFailureStartsTheNextAtOnce(t *testing.T) {
 // two apart while leaving 1.4 s of slack for -race on a loaded runner.
 func TestSurvivorRaceBudgetsOverlap(t *testing.T) {
 	const budget = 2 * time.Second
+	drop := blackholed("[2001:db8::1]:443", "192.0.2.1:443")
+	var waiting atomic.Int32
+	var overlapped atomic.Bool
 	u := &upstream{host: "egress.test:443", tlsConf: &tls.Config{InsecureSkipVerify: true},
 		connectTO: budget, attemptDelay: 100 * time.Millisecond,
 		lookup: func(context.Context, string) ([]string, error) {
 			return []string{"2001:db8::1", "192.0.2.1"}, nil
 		},
-		dialTCP: blackholed("[2001:db8::1]:443", "192.0.2.1:443")}
-	start := time.Now()
+		dialTCP: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			if waiting.Add(1) == 2 {
+				overlapped.Store(true)
+			}
+			defer waiting.Add(-1)
+			return drop(ctx, network, addr)
+		}}
 	if conn, err := u.Dial(context.Background(), "example.com:80"); conn != nil || err == nil {
 		t.Fatalf("Dial = (%v, %v), want (nil, an error)", conn, err)
 	}
-	if took := time.Since(start); took > 2*budget-500*time.Millisecond {
-		t.Fatalf("two blackholed paths cost %s; the budgets should overlap (serial is %s)", took, 2*budget)
+	if !overlapped.Load() {
+		t.Fatal("the second blackholed path was tried only once the first had used its budget; the two should overlap")
 	}
 	u.health.mu.Lock()
 	defer u.health.mu.Unlock()

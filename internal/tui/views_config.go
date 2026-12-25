@@ -30,7 +30,7 @@ func (v *configView) handleKey(k tea.KeyMsg) (tea.Model, tea.Cmd) {
 	case "t":
 		app.cycleTheme()
 	case "l":
-		app.setToast("to change the key, run:  whisper login  (the TUI never edits the key file)", false)
+		app.setToast("to change the key, "+client.NoKeyAdvice("run:  whisper login  (the TUI never edits the key file)"), false)
 	}
 	return app, nil
 }
@@ -53,7 +53,7 @@ func (v *configView) view(w, h int) string {
 		monitorURL = v.app.client.MonitorURL()
 	}
 	b.WriteString(th.Accent.Render("endpoints") + "\n")
-	row("control", client.DefaultControlURL)
+	row("control", client.DefaultControl())
 	row("monitor", monitorURL)
 	row("rdap", client.DefaultRDAPBase())
 	b.WriteString("\n")
@@ -95,7 +95,7 @@ func (v *configView) view(w, h int) string {
 func maskKey(k string) string {
 	k = strings.TrimSpace(k)
 	if k == "" {
-		return "(none - run: whisper login)"
+		return "(none - " + client.NoKeyHint() + ")"
 	}
 	// Keep a recognisable prefix (whisper_/et_) and the last 4; mask the middle.
 	if len(k) <= 10 {

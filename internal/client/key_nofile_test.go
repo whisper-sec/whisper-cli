@@ -4,6 +4,8 @@
 package client
 
 import (
+	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
@@ -172,5 +174,32 @@ func TestNoKeyFileSwitchOnKeychainNeverRead(t *testing.T) {
 	}
 	if *reads != 0 {
 		t.Fatalf("the keychain was read %d time(s) with the switch on", *reads)
+	}
+}
+
+// Every call that needs a key refuses without one before it dials, and while the switch is set
+// the refusal points to WHISPER_API_KEY rather than to a sign-in that would not be read.
+func TestNoKeyErrorsFollowTheSwitch(t *testing.T) {
+	testenv.HermeticHome(t)
+	c, ctx := New(Config{}), context.Background()
+	calls := map[string]func() error{
+		"no API key":                    func() error { _, err := c.Query(ctx, "RETURN 1"); return err },
+		"graph queries need an API key": func() error { _, err := c.GraphQuery(ctx, "RETURN 1", nil); return err },
+		"flow recipes need an API key":  func() error { return c.RunFlow(ctx, "", "slug", "", nil, nil) },
+		"stats need an API key":         func() error { _, err := c.GraphStats(ctx); return err },
+		"text2cypher needs an API key":  func() error { _, err := c.Text2Cypher(ctx, "", Text2CypherRequest{}); return err },
+	}
+	for _, on := range []bool{false, true} {
+		advice := "run 'whisper login', set WHISPER_API_KEY, or pass --key"
+		if on {
+			t.Setenv(NoKeyFileEnv, "1")
+			advice = "put a key in WHISPER_API_KEY (" + NoKeyFileEnv + " is set)"
+		}
+		for need, call := range calls {
+			var pe *ProblemError
+			if err := call(); !errors.As(err, &pe) || pe.Status != 401 || pe.Title != "no key" || pe.Detail != need+" - "+advice {
+				t.Errorf("switch %v: want %q, got %v", on, need+" - "+advice, err)
+			}
+		}
 	}
 }

@@ -289,7 +289,7 @@ func runInitNotebook(opts initOptions) error {
 func notebookCell(port int) []string {
 	httpForm := fmt.Sprintf("http://127.0.0.1:%d", port)
 	socks := fmt.Sprintf("socks5h://127.0.0.1:%d", port)
-	return []string{
+	cell := []string{
 		"\npaste this as the FIRST cell of your notebook:",
 		"    # --- Whisper egress (run first) ---",
 		"    import os",
@@ -297,11 +297,16 @@ func notebookCell(port int) []string {
 		"    os.environ.update(HTTP_PROXY=_P, HTTPS_PROXY=_P, ALL_PROXY=_S,",
 		"                      http_proxy=_P, https_proxy=_P, all_proxy=_S,",
 		"                      NO_PROXY=\"localhost,127.0.0.1,::1\", no_proxy=\"localhost,127.0.0.1,::1\")",
+	}
+	if anotherInstallation() { // the download below is the public installation's client
+		return cell
+	}
+	return append(cell,
 		"    # Hosted Colab/Kaggle? the proxy must run INSIDE the VM - uncomment:",
 		"    # import subprocess; key = os.environ.get(\"WHISPER_API_KEY\", \"whisper_live_xxx\")",
 		"    # subprocess.run(\"curl -fsSL https://cli.whisper.online/dl/linux-amd64/whisper -o /tmp/whisper && chmod +x /tmp/whisper\", shell=True, check=True)",
 		fmt.Sprintf("    # subprocess.Popen(f\"WHISPER_API_KEY={key} /tmp/whisper connect --port %d\", shell=True)", port),
-	}
+	)
 }
 
 func newInitClaudeCmd() *cobra.Command {
@@ -729,7 +734,7 @@ func resolveProjectAgent(c *client.Client, opts initOptions, p projcfg.Paths, pr
 	// listed agent, which is whichever agent the server listed first, and every `whisper run` in
 	// the project then egressed as it.
 	if saved := client.ReadAgentFile(""); saved != "" {
-		sel, _, serr := resolveSavedAgent(c, saved, "")
+		sel, _, serr := resolveSavedAgent(nil, c, saved, "")
 		if serr != nil {
 			return "", "", serr
 		}
