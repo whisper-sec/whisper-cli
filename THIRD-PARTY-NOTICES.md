@@ -3,9 +3,11 @@
 The `whisper` CLI is licensed under the MIT License (see `LICENSE`). The published
 binaries also embed and link the third-party material below, each under its own licence.
 
-This file is generated from a built binary (`go version -m` for the linked modules, the
-rule files' own provenance headers for the embedded corpora), so it describes what the
-release actually ships rather than what anyone remembered to add.
+This file is generated from the build itself (the modules that the program links on each
+system it is published for, and the rule files' own provenance headers for the embedded
+corpora), so it describes what the release actually ships rather than what anyone
+remembered to add. A module that only some systems need is listed too. The sections on
+Mozilla's certificates, on the two lists and on Go are written by hand from their sources.
 
 ## Embedded data
 
@@ -33,19 +35,43 @@ release actually ships rather than what anyone remembered to add.
 
 ### YARA rules
 
-- The embedded YARA rule set, compiled into the binary.
-- `apt_lnx_kobalos.yar` - from ESET (https://github.com/eset/malware-ioc), BSD 2-Clause,
-  upstream copyright retained in the file.
-- `gen_lnx_malware_indicators.yar`, `mal_lnx_plague.yar` - bundled verbatim from
-  https://github.com/Neo23x0/signature-base, Detection Rule License (DRL) 1.1.
-- `eicar.yar` - first-party Whisper Security self-test rule, MIT. Listed here because it
-  matches the standard EICAR anti-malware test string (https://www.eicar.org), which is not
-  ours; the rule that matches it is.
+- The embedded YARA rule set, compiled into the binary: 10 rules in 5 files.
+- `apt_lnx_kobalos.yar` (2 rules): Marc-Etienne M.Leveille (ESET), BSD-2-Clause. Source: eset/malware-ioc (via Neo23x0/signature-base yara/apt_lnx_kobalos.yar).
+- `eicar.yar` (1 rule): Whisper Security (viaGraph B.V.), MIT. Source: our own self-test rule; it matches the standard EICAR test string (https://www.eicar.org), which is not ours.
+- `gen_lnx_malware_indicators.yar` (1 rule): Florian Roth (Nextron Systems), DRL-1.1. Source: Neo23x0/signature-base yara/gen_lnx_malware_indicators.yar.
+- `macos_whisper_indicators.yar` (5 rules): Whisper Security (viaGraph B.V.), MIT. Source: our own rules.
+- `mal_lnx_plague.yar` (1 rule): Pezier Pierre-Henri, DRL-1.1. Source: Neo23x0/signature-base yara/mal_lnx_plague.yar.
 
-## Linked Go modules (46)
+### Known-bad TLS client fingerprints (97)
+
+- Compiled into the published programs.
+- Taken from the SSL Blacklist (SSLBL) of abuse.ch, its list of JA3 fingerprints:
+  https://sslbl.abuse.ch/blacklist/
+- Licence: free to use without limitations according to CC0, by section 3.4 of the terms:
+  https://abuse.ch/terms-of-use/
+
+### Known vulnerable drivers (40 hashes)
+
+- Compiled into the published programs.
+- The header of this file names another list as its origin.
+- The data of the LOLDrivers project, read on 25 December 2026, has all 40 of the hashes
+  and 44 of the 45 file names in it: https://github.com/magicsword-io/LOLDrivers
+  The name it does not have is `dbk32.sys`.
+- Licence of that data: Apache License 2.0 - https://www.apache.org/licenses/LICENSE-2.0
+- Three of the file names are also named by public CVE records (https://www.cve.org):
+  `asio3.sys` by CVE-2025-1533, `zamguard64.sys` by CVE-2024-1853 and `winring0x64.sys`
+  by CVE-2019-7240.
+
+## Go standard library and runtime
+
+- Part of every program: https://go.dev
+- Licence: BSD-3-Clause, Copyright 2009 The Go Authors - https://go.dev/LICENSE
+
+## Linked Go modules (51)
 
 | Module | Version | Licence |
 | --- | --- | --- |
+| `filippo.io/edwards25519` | v1.2.0 | BSD-3-Clause |
 | `github.com/BobuSumisu/aho-corasick` | v1.0.3 | MIT |
 | `github.com/PaesslerAG/gval` | v1.0.0 | BSD-3-Clause |
 | `github.com/PaesslerAG/jsonpath` | v0.1.1 | BSD-3-Clause |
@@ -69,10 +95,13 @@ release actually ships rather than what anyone remembered to add.
 | `github.com/clipperhouse/uax29/v2` | v2.5.0 | MIT |
 | `github.com/cloudflare/circl` | v1.6.4 | BSD-3-Clause |
 | `github.com/dustin/go-humanize` | v1.0.1 | MIT |
+| `github.com/erikgeiser/coninput` | v0.0.0-20211004153227-1c3628e74d0f | MIT |
 | `github.com/google/btree` | v1.1.2 | Apache-2.0 |
+| `github.com/inconshreveable/mousetrap` | v1.1.0 | Apache-2.0 |
 | `github.com/kardianos/service` | v1.3.0 | Zlib |
 | `github.com/lucasb-eyer/go-colorful` | v1.3.0 | MIT |
 | `github.com/mattn/go-isatty` | v0.0.20 | MIT |
+| `github.com/mattn/go-localereader` | v0.0.1 | MIT (stated in its README) |
 | `github.com/mattn/go-runewidth` | v0.0.19 | MIT |
 | `github.com/miekg/dns` | v1.1.72 | BSD-3-Clause |
 | `github.com/mitchellh/hashstructure/v2` | v2.0.2 | MIT |
@@ -89,6 +118,7 @@ release actually ships rather than what anyone remembered to add.
 | `golang.org/x/sys` | v0.50.0 | BSD-3-Clause |
 | `golang.org/x/text` | v0.44.0 | BSD-3-Clause |
 | `golang.org/x/time` | v0.7.0 | BSD-3-Clause |
+| `golang.zx2c4.com/wintun` | v0.0.0-20230126152724-0fa3db229ce2 | MIT |
 | `golang.zx2c4.com/wireguard` | v0.0.0-20260522210424-ecfc5a8d5446 | MIT |
 | `gopkg.in/yaml.v3` | v3.0.1 | Apache-2.0 AND MIT |
 | `gvisor.dev/gvisor` | v0.0.0-20250503011706-39ed1f5ac29c | Apache-2.0 AND MIT |
