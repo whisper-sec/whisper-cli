@@ -101,6 +101,7 @@ var runConnectDaemon = func(p projcfg.Paths, cfg projcfg.Config, supervised bool
 		// replace its peer, so a config that names no agent is refused, never guessed.
 		return errNoProjectAgent
 	}
+	sel = hostAgentAddr(c.Credential().Value, sel)
 	for {
 		cxSel, cancelSel := ctxUntilStop(stop)
 		resolved, rerr := resolveAgentArg(c, cxSel, sel, false, "")
@@ -280,6 +281,22 @@ var runConnectDaemon = func(p projcfg.Paths, cfg projcfg.Config, supervised bool
 
 	holdDaemonUntilSignal(p, sess, stop)
 	return nil
+}
+
+// hostAgentAddr is the /128 of this host's own agent when sel names that agent and key is its
+// own: the bound marker beside the key file already says which it is, so a connection that
+// holds nothing but its agent's key asks nobody at boot. Any other selector is returned as it is.
+func hostAgentAddr(key, sel string) string {
+	keyFile := client.DefaultKeyFile()
+	in, _ := readKeyFile(keyFile)
+	if in != key || !strings.EqualFold(heldAgentKey(keyFile), sel) {
+		return sel
+	}
+	id, ok := client.ReadBoundFile(client.DefaultBoundFile())
+	if !ok || !strings.EqualFold(id.Agent, sel) || !id.Addr.IsValid() {
+		return sel
+	}
+	return id.Addr.String()
 }
 
 // daemonRetryBackoff is the bounded backoff schedule between daemon connect+verify attempts

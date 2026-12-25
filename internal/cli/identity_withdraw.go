@@ -33,8 +33,12 @@ type identityWithdrawal struct {
 	// Agent is the selector a restore was given when it was not an address (an id or a label).
 	Agent string `json:"agent,omitempty"`
 	// Status: planned | withdrawn | restored | already_live | nothing_to_withdraw | nothing_to_restore |
-	// failed
+	// pending_approval | failed
 	Status string `json:"status"`
+	// Request and ExpiresAt are set when the account asks for two people: the act waits under this
+	// id for a second key, and nothing has changed.
+	Request   string `json:"request,omitempty"`
+	ExpiresAt string `json:"expires_at,omitempty"`
 	// Reversible says whether a withdraw can be taken back with restore: true for this account's
 	// own identity, false for an agent minted by op:register, null when the account listing did
 	// not answer and nobody can say. A register agent's revoke is permanent by design.
@@ -152,6 +156,9 @@ func newIdentityWithdrawCmd() *cobra.Command {
 				return &exitCodeError{code: killExitNothingMatched, msg: fmt.Sprintf("whisper: nothing was withdrawn: "+
 					"%s is not a live identity of this account (it was withdrawn already, or belongs to another)", addr)}
 			}
+			if r, held := client.PendingApproval(env); held && err == nil {
+				return heldWithdrawal(doc, r)
+			}
 			if err == nil {
 				err = envelopeError(env)
 			}
@@ -224,6 +231,9 @@ func newIdentityRestoreCmd() *cobra.Command {
 			cx, cancel := ctx()
 			defer cancel()
 			env, err := c.Agents(cx, "revoke", a)
+			if r, held := client.PendingApproval(env); held && err == nil {
+				return heldWithdrawal(doc, r)
+			}
 			if err == nil {
 				err = envelopeError(env)
 			}
@@ -343,6 +353,18 @@ const (
 	withdrawCodeConfirmationRequired = "CONFIRMATION_REQUIRED"
 )
 
+// heldWithdrawal reports an act that waits for a second key. It is a verdict and nothing has changed, so
+// the exit code is the one a run that changed nothing gives, never 0.
+func heldWithdrawal(doc identityWithdrawal, r client.ApprovalRequest) error {
+	pe := client.PendingApprovalError(r)
+	doc.Status, doc.Request, doc.ExpiresAt = client.StatusPendingApproval, r.Request, r.ExpiresAt
+	doc.Message = pe.Detail
+	if g.jsonOut {
+		emitJSONValue(doc)
+	}
+	return &exitCodeError{code: killExitNothingMatched, msg: "whisper: " + pe.Detail}
+}
+
 // failWithdrawal prints the document with the plane's code and words when --json is on, and
 // returns err either way, so the run still exits non-zero.
 func failWithdrawal(doc identityWithdrawal, err error) error {
@@ -368,7 +390,7 @@ func failWithdrawalCode(doc identityWithdrawal, code string, err error) error {
 // admin:dns, which an owner key holds and an agent or device key does not.
 func withdrawScopeHint(err error) error {
 	pe, ok := client.AsProblem(err)
-	if !ok || pe.Status != 403 {
+	if !ok || pe.Status != 403 || isApprovalRefusal(pe) {
 		return err
 	}
 	return &client.ProblemError{Status: 403, Title: pe.Title, Detail: pe.Error() + " (withdraw and restore take the " +

@@ -493,6 +493,12 @@ func runResolverOff(o resolverOpts, osName string) error {
 				st.Address, st.Address)
 			rerr = nil
 		}
+		if _, held := client.PendingApproval(env); held && rerr != nil {
+			// Each run asks again, so a retry now would only add one more request.
+			fmt.Fprintln(os.Stderr, "whisper: DNS reverted; revoking the device token waits for a second key of this account. "+
+				"Once the request is approved, run `whisper resolver --off` again to clear the saved state - not before")
+			return rerr
+		}
 		if rerr != nil {
 			fmt.Fprintln(os.Stderr, "whisper: DNS reverted, but revoking the device token failed - re-run `whisper resolver --off` to retry")
 			return rerr

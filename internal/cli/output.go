@@ -110,6 +110,10 @@ func envelopeError(env *client.Envelope) error {
 		return &client.ProblemError{Status: 502, Detail: "empty control-plane reply"}
 	}
 	if env.Ok {
+		// An act held for a second key was asked for, not made, so no caller may report it done.
+		if r, held := client.PendingApproval(env); held {
+			return client.PendingApprovalError(r)
+		}
 		return nil
 	}
 	if env.Err != nil {
@@ -350,6 +354,10 @@ func mapProblem(pe *client.ProblemError) string {
 		if isOwnerOnlyRefusal(pe) {
 			return ""
 		}
+		// The key is fine and the answer is about two-person approval: another key has to decide.
+		if isApprovalRefusal(pe) {
+			return ""
+		}
 		return "your key was not accepted - run: whisper login"
 	case 404:
 		// Not every 404 is an agent lookup: a local "no .whisper/config here" or
@@ -398,6 +406,12 @@ func mapProblem(pe *client.ProblemError) string {
 		return "egress isn't enabled for this agent yet - try again shortly or contact support"
 	}
 	return ""
+}
+
+// isApprovalRefusal reports the service's answers about two-person approval: APPROVAL_SELF,
+// APPROVAL_LOCKED, APPROVAL_EXPIRED and the rest of that family. Each says what to do in its own words.
+func isApprovalRefusal(pe *client.ProblemError) bool {
+	return strings.HasPrefix(pe.Title, "APPROVAL_") || strings.HasPrefix(pe.Type, "APPROVAL_")
 }
 
 // isNothingToReverse reports the service's 404 NOTHING_TO_REVERSE: a reverse:true on op:disconnect or

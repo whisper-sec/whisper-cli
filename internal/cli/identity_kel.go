@@ -39,6 +39,7 @@ func newIdentityCmd() *cobra.Command {
 			"  whisper identity record [agent]          its public record, each part checked here; no key\n" +
 			"  whisper identity withdraw [agent]        the kill switch: its address and records stop answering\n" +
 			"  whisper identity restore [agent]         take a withdraw back (this account's own identity)\n" +
+			"  whisper identity approvals               acts waiting for a second key: approve or cancel one\n" +
 			"  whisper identity recover {agent}         owner only: a fresh key when the next one is lost\n" +
 			"  whisper identity cancel {agent}          owner only: withdraw a pending recovery",
 		Args: cobra.NoArgs,
@@ -47,7 +48,8 @@ func newIdentityCmd() *cobra.Command {
 	cmd.AddCommand(newIdentityRotateCmd(), newIdentityRecoverCmd(), newIdentityCancelCmd(),
 		newIdentityHistoryCmd(), newIdentityVerifyCmd(), newIdentityShareCmd(), newIdentityLookupsCmd(),
 		newIdentityMintCmd(), newIdentityRenameCmd(), newIdentityReleaseCmd(), newIdentityNewCmd(),
-		newIdentityRecordCmd(), newIdentityWithdrawCmd(), newIdentityRestoreCmd())
+		newIdentityRecordCmd(), newIdentityWithdrawCmd(), newIdentityRestoreCmd(),
+		newIdentityApprovalsCmd())
 	return cmd
 }
 

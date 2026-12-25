@@ -333,24 +333,25 @@ func renderFleet(res *client.Result) {
 func newAgentCmd() *cobra.Command {
 	var addr string
 	cmd := &cobra.Command{
-		Use:   "agent [agent|address]",
+		Use:   "agent [agent|address|label]",
 		Short: "Per-agent info + live counters",
-		Long:  "Show one agent's detail and counters (op:agent). Pass the agent id or its /128 address.",
-		Args:  cobra.MaximumNArgs(1),
+		Long: "Show one agent's detail and counters (op:agent). Pass anything `whisper list` printed: the\n" +
+			"agent id, the /128 address or the label. A label two of your agents share is refused, naming both.",
+		Args: cobra.MaximumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			args2 := map[string]any{}
 			switch {
 			case addr != "":
 				args2["address"] = addr
 			case len(args) == 1:
-				// Accept either selector form (liberal): an agent id or a /128 address.
-				if looksLikeV6(args[0]) {
-					args2["address"] = args[0]
+				// Accept every selector form (liberal): an agent id, a /128 address or a label.
+				if sel := strings.TrimSpace(args[0]); looksLikeV6(sel) {
+					args2["address"] = sel
 				} else {
-					args2["agent"] = args[0]
+					args2["agent"] = sel
 				}
 			default:
-				return usageErr("agent needs an <agent|address> (or --address)")
+				return usageErr("agent needs an <agent|address|label> (or --address)")
 			}
 			c, err := resolveClient(true, false)
 			if err != nil {
@@ -361,6 +362,9 @@ func newAgentCmd() *cobra.Command {
 			// Ask for the lifecycle too, so an agent that is gone says what became of it.
 			args2["include"] = "tombstones"
 			env, err := agentsRetryingPending(c, cx, "agent", args2)
+			if sel, ok := args2["agent"].(string); ok && agentNotFoundReply(env, err) {
+				env, err = agentByLabel(c, cx, sel, args2, env, err)
+			}
 			if err != nil {
 				return err
 			}
@@ -376,6 +380,41 @@ func newAgentCmd() *cobra.Command {
 	}
 	cmd.Flags().StringVar(&addr, "address", "", "select by /128 address")
 	return cmd
+}
+
+// agentNotFoundReply reports whether op:agent answered that it knows no such agent.
+func agentNotFoundReply(env *client.Envelope, err error) bool {
+	if err == nil {
+		err = envelopeError(env)
+	}
+	pe, ok := client.AsProblem(err)
+	return ok && pe.Status == 404
+}
+
+// agentByLabel asks op:agent again for the agent sel names in the account's own listing. op:agent
+// takes an id or an address and answers 404 to a label, so an agent the account owns read as not in
+// it. It runs only after that 404: an id costs no second call, and an agent that is gone,
+// which no listing of live agents holds, keeps the plane's account of it. When nothing in the
+// listing answers to sel, the first reply (env, err) stands.
+func agentByLabel(c *client.Client, cx context.Context, sel string, args map[string]any, env *client.Envelope, err error) (*client.Envelope, error) {
+	choices, lerr := listAgents(c, cx)
+	if lerr != nil {
+		return nil, lerr // sel may be a label: without the listing, "not in your account" is not known
+	}
+	ch, ok, serr := selectAgent(choices, sel)
+	if serr != nil {
+		return nil, serr
+	}
+	if !ok || (ch.addr == "" && (ch.id == "" || sameAgentID(ch.id, sel))) {
+		return env, err
+	}
+	delete(args, "agent")
+	if ch.addr != "" {
+		args["address"] = ch.addr
+	} else {
+		args["agent"] = ch.id
+	}
+	return agentsRetryingPending(c, cx, "agent", args)
 }
 
 // lifecycleNotFound keeps a 404 that carries the witness (reason no_record) as the plain answer,
@@ -461,7 +500,7 @@ func lifecycleNote(state, actor, reason string, reversible, reversibleKnown bool
 	case "released":
 		return "This agent's /128 was released. whisper create makes a new agent."
 	case "erased":
-		return "This agent was erased, with its history. whisper create makes a new agent."
+		return "This agent was erased. whisper create makes a new agent."
 	case "reaped":
 		return "This agent was removed after it stayed disconnected past its window. whisper create makes a new one."
 	}

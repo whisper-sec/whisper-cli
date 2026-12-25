@@ -191,11 +191,8 @@ func (t *Tunnel) watch() {
 	defer tick.Stop()
 	last, _ := t.handshake()
 	changed := time.Now()
-	var lastNudge, nextRenew time.Time
 	nextCheckIn := t.nextCheckIn(time.Now())
-	nudges := 0
-	renewBackoff := 30 * time.Second
-	renewFailing, renewRefused := false, false
+	dead := newDeadPath()
 	for {
 		select {
 		case <-t.stop:
@@ -205,7 +202,7 @@ func (t *Tunnel) watch() {
 		now := time.Now()
 		if t.Filter.Live() {
 			// Only while carrying: a refusing filter sends nothing to be answered, and the
-			// dead-tunnel path below owns a tunnel that has got that far.
+			// dead-tunnel path below owns a tunnel that has got that far. It tries every node too.
 			t.fo.Step(now, failoverDevice{t})
 		}
 		hs, ok := t.handshake()
@@ -217,7 +214,7 @@ func (t *Tunnel) watch() {
 		}
 		if ok && !hs.Equal(last) && !hs.IsZero() {
 			last, changed = hs, now
-			nudges, nextRenew, renewBackoff, renewFailing, renewRefused = 0, time.Time{}, 30*time.Second, false, false
+			dead = newDeadPath()
 			if !t.Filter.Live() {
 				t.Filter.SetLive(true)
 				t.logf("whisper: the tunnel is carrying again; the agent's connections are allowed")
@@ -229,30 +226,55 @@ func (t *Tunnel) watch() {
 		}
 		if t.Filter.Live() {
 			t.Filter.SetLive(false)
-			nextRenew = now.Add(renewFirst)
+			dead.nextRenew = now.Add(renewFirst)
 			t.logf("whisper: no WireGuard handshake for %s, so the agent's connections are refused until the tunnel"+
 				" recovers (if another `whisper connect` for this agent started, it replaced this tunnel)", deadAfter)
 		}
-		if t.renew != nil && !nextRenew.IsZero() && !now.Before(nextRenew) {
-			err := t.reregister()
-			if err != nil {
-				refused := errors.Is(err, ErrRenewRefused)
-				if !renewFailing || (refused && !renewRefused) {
-					t.logf("whisper: could not register the tunnel with Whisper again (%s); still refusing, still retrying", err)
-				}
-				renewFailing, renewRefused = true, refused
+		t.refusing(now, &dead)
+	}
+}
+
+// deadPath is what the kill switch remembers between two passes over a tunnel it called dead.
+type deadPath struct {
+	lastNudge, nextRenew       time.Time
+	nudges                     int
+	renewBackoff               time.Duration
+	renewFailing, renewRefused bool
+}
+
+func newDeadPath() deadPath { return deadPath{renewBackoff: 30 * time.Second} }
+
+// refusing is one pass over a tunnel whose filter is closed: it renews when a renewal is due, and
+// every nudgeEvery it asks for a handshake. With more than one node it asks the next one each time.
+// Staying on one would keep the agent refused for as long as that node is down, with a live node in
+// the list, because the failover's own step only runs while the filter is open and a renewal may
+// go on naming the node that is down first.
+func (t *Tunnel) refusing(now time.Time, d *deadPath) {
+	if t.renew != nil && !d.nextRenew.IsZero() && !now.Before(d.nextRenew) {
+		err := t.reregister()
+		if err != nil {
+			refused := errors.Is(err, ErrRenewRefused)
+			if !d.renewFailing || (refused && !d.renewRefused) {
+				t.logf("whisper: could not register the tunnel with Whisper again (%s); still refusing, still retrying", err)
 			}
-			var wait time.Duration
-			wait, renewBackoff = nextRenewBackoff(renewBackoff, renewMax, err)
-			nextRenew = now.Add(wait)
+			d.renewFailing, d.renewRefused = true, refused
+		} else {
+			// The renewal has just asked the node it named; that node gets its full turn.
+			d.lastNudge = now
 		}
-		if now.Sub(lastNudge) >= nudgeEvery {
-			lastNudge = now
-			if nudges++; nudges%rebindEvery == 0 {
-				_ = t.dev.BindUpdate()
-			}
-			t.nudge()
-		}
+		var wait time.Duration
+		wait, d.renewBackoff = nextRenewBackoff(d.renewBackoff, renewMax, err)
+		d.nextRenew = now.Add(wait)
+	}
+	if now.Sub(d.lastNudge) < nudgeEvery {
+		return
+	}
+	d.lastNudge = now
+	if d.nudges++; d.nudges%rebindEvery == 0 {
+		_ = t.dev.BindUpdate()
+	}
+	if _, moved := t.fo.Rotate(failoverDevice{t}); !moved {
+		t.nudge()
 	}
 }
 

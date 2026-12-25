@@ -466,7 +466,7 @@ func TestRestoreRefusesWithoutConfirmationWhenNotInteractive(t *testing.T) {
 
 func TestIdentityHelpListsTheKillSwitch(t *testing.T) {
 	long := newIdentityCmd().Long
-	for _, want := range []string{"whisper identity withdraw [agent]", "whisper identity restore [agent]"} {
+	for _, want := range []string{"whisper identity withdraw [agent]", "whisper identity restore [agent]", "whisper identity approvals"} {
 		if !strings.Contains(long, want) {
 			t.Errorf("identity help must list %q", want)
 		}
@@ -475,7 +475,7 @@ func TestIdentityHelpListsTheKillSwitch(t *testing.T) {
 	for _, c := range newIdentityCmd().Commands() {
 		names[c.Name()] = true
 	}
-	if !names["withdraw"] || !names["restore"] {
-		t.Fatalf("identity must carry withdraw and restore: %v", names)
+	if !names["withdraw"] || !names["restore"] || !names["approvals"] {
+		t.Fatalf("identity must carry withdraw, restore and approvals: %v", names)
 	}
 }

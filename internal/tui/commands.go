@@ -235,6 +235,10 @@ func runWrite(c *client.Client, op string, args map[string]any) tea.Cmd {
 		if !env.Ok {
 			return writeResultMsg{op: op, env: env, err: envErr(env)}
 		}
+		// An ok reply can still mean that nothing happened: the act waits for a second key.
+		if r, held := client.PendingApproval(env); held {
+			return writeResultMsg{op: op, env: env, pending: &r, err: client.PendingApprovalError(r)}
+		}
 		var summary map[string]any
 		if recs := env.Result.Records(); len(recs) > 0 {
 			summary = recs[0]
