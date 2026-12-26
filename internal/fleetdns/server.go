@@ -21,6 +21,7 @@ type Server struct {
 	tcp   *dns.Server
 	addr  string
 	once  sync.Once
+	done  chan struct{} // closed when either transport has stopped answering
 }
 
 // Handler is the dns.Handler both listeners share. Exported so a test, or a host that already
@@ -90,20 +91,30 @@ func Listen(addr string, names *Store) (*Server, error) {
 		udp:   &dns.Server{PacketConn: pc, Handler: h, ReadTimeout: 2 * time.Second, WriteTimeout: 2 * time.Second},
 		tcp:   &dns.Server{Listener: ln, Handler: h, ReadTimeout: 2 * time.Second, WriteTimeout: 2 * time.Second},
 		addr:  pc.LocalAddr().String(),
+		done:  make(chan struct{}),
 	}
 	// Wait until both servers run, so a Close that follows at once always has something to stop.
 	var started sync.WaitGroup
 	started.Add(2)
 	s.udp.NotifyStartedFunc = started.Done
 	s.tcp.NotifyStartedFunc = started.Done
-	go func() { _ = s.udp.ActivateAndServe() }()
-	go func() { _ = s.tcp.ActivateAndServe() }()
+	var stopped sync.Once
+	for _, srv := range []*dns.Server{s.udp, s.tcp} {
+		go func() {
+			_ = srv.ActivateAndServe()
+			stopped.Do(func() { close(s.done) })
+		}()
+	}
 	started.Wait()
 	return s, nil
 }
 
 // Addr is the bound address, ip:port.
 func (s *Server) Addr() string { return s.addr }
+
+// Done is closed once the listener no longer answers on both transports, whether Close ended it or
+// it failed. A route must not outlive it.
+func (s *Server) Done() <-chan struct{} { return s.done }
 
 // Close stops both listeners. Safe to call more than once.
 func (s *Server) Close() {

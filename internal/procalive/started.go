@@ -13,9 +13,9 @@ import (
 // is judged alive only while its pid is alive AND started at that same time.
 //
 // Started is that start time as an opaque token, compared only for equality: on Windows the
-// creation FILETIME in nanoseconds, on Linux the starttime field of /proc/<pid>/stat. Both are
-// the forms internal/whale's serve record has carried since its identity fence, so the same
-// process reads the same token through either. Elsewhere there is no token and ok is false.
+// creation FILETIME in nanoseconds, on Linux the starttime field of /proc/<pid>/stat, on macOS
+// the kernel's start time in seconds and microseconds. They are the forms internal/whale's serve record has carried since its identity fence, so the same
+// process reads the same token through both. Elsewhere there is no token and ok is false.
 //
 // A token says which process a pid names, never whether it still runs. An exited process can
 // keep reading its token: a Linux zombie until it is reaped, and a Windows process for as long

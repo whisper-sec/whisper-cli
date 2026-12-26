@@ -7,7 +7,7 @@
 // With nothing configured it is the public installation, exactly the values this client
 // has always used, so a public client is unchanged. A client can be pointed at another
 // installation three ways, each one the same document, the installation.yaml its
-// operators already keep (only five of its keys matter here, and every other key is
+// operators already keep (only a few of its keys matter here, and every other key is
 // ignored, so the file is never edited down for the client):
 //
 //   - WHISPER_INSTALLATION, a path to the document or the word "public";
@@ -29,6 +29,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 
@@ -48,7 +49,10 @@ var (
 	publicAgentPrefix   = netip.MustParsePrefix("2a04:2a01::/32")
 	publicInfraPrefix   = netip.MustParsePrefix("2a04:2a00::/32")
 	publicServicePrefix = netip.MustParsePrefix("2a04:2a01:0:53::/64")
+	publicNAT64Prefix   = netip.MustParsePrefix("2a04:2a00:64::/96")
 )
+
+const publicASN = 219419
 
 // The agent block's length bounds, the same as the server's: long enough to route, and short
 // enough that a /64 service net and the identity space fit below it.
@@ -68,6 +72,11 @@ type Installation struct {
 	// Service is network.service_prefix, the /64 inside the agent block that holds the
 	// installation's own service addresses; derived when the document does not state it.
 	Service netip.Prefix `json:"service_prefix,omitzero"`
+	// NAT64 is network.nat64_prefix, the /96 the installation's own NAT64 translates for its
+	// agents; the zero Prefix when it states none, because then it runs none.
+	NAT64 netip.Prefix `json:"nat64_prefix,omitzero"`
+	// ASN is network.asn, the AS that announces the agent block, or 0 when it is not known.
+	ASN uint32 `json:"asn,omitempty"`
 	// RDAPHost is hosts.rdap, rdap.<base> when the document does not state it.
 	RDAPHost string `json:"rdap_host"`
 	// DoHHost is hosts.doh, doh.<base> when the document does not state it.
@@ -89,22 +98,30 @@ func Public() Installation {
 		AgentPrefix: publicAgentPrefix,
 		InfraPrefix: publicInfraPrefix,
 		Service:     publicServicePrefix,
+		NAT64:       publicNAT64Prefix,
+		ASN:         publicASN,
 		RDAPHost:    "rdap.whisper.online",
 		DoHHost:     "doh.whisper.online",
 		Source:      "built-in",
 	}
 }
 
-// IsPublic reports whether this is the public installation: every value the client uses equals
-// the built-in public one. A document that only calls itself public, with another backend or
+// IsPublic reports whether this is the public installation: its backends and its blocks equal
+// the built-in public ones. A document that only calls itself public, with another backend or
 // other blocks, is not; where the value came from (Source, Warning) does not matter.
-func (i Installation) IsPublic() bool { return i.Same(Public()) }
+func (i Installation) IsPublic() bool { return i.SameBackends(Public()) }
 
-// Same reports whether the two state the same values, wherever each was read from.
-func (i Installation) Same(p Installation) bool {
+// SameBackends reports whether a key of the one is good in the other: the same backends and blocks.
+func (i Installation) SameBackends(p Installation) bool {
 	return i.Name == p.Name && i.BaseDomain == p.BaseDomain && slices.Equal(i.Nameservers, p.Nameservers) &&
 		i.AgentPrefix == p.AgentPrefix && i.InfraPrefix == p.InfraPrefix && i.ServicePrefix() == p.ServicePrefix() &&
 		i.RDAPHost == p.RDAPHost && i.DoHHost == p.DoHHost
+}
+
+// Same reports whether the two state the same values, wherever each was read from. The public
+// installation is the same whatever its copy states beside the backends: an older copy says less.
+func (i Installation) Same(p Installation) bool {
+	return i.SameBackends(p) && (i.IsPublic() || i.NAT64 == p.NAT64 && i.ASN == p.ASN)
 }
 
 // Document is the file this installation was read from when that file is this account's own choice, by the environment
@@ -373,6 +390,20 @@ func Parse(data []byte) (Installation, error) {
 		return Installation{}, fmt.Errorf("network.infra_prefix %s overlaps network.agent_prefix %s", ip, ap)
 	}
 	inst.InfraPrefix = ip
+	n64, err := normPrefix(scalar(net, "nat64_prefix"), "network.nat64_prefix")
+	if err != nil {
+		return Installation{}, err
+	}
+	if n64.IsValid() {
+		if n64.Bits() != 96 || n64.Addr().As16()[8] != 0 || n64.Addr().Is4In6() {
+			return Installation{}, fmt.Errorf("network.nat64_prefix %s is not a NAT64 prefix; it is a /96 with bits 64 to 71 zero (RFC 6052)", n64)
+		}
+		if n64.Overlaps(ap) {
+			return Installation{}, fmt.Errorf("network.nat64_prefix %s overlaps network.agent_prefix %s", n64, ap)
+		}
+	}
+	inst.NAT64 = n64
+	inst.ASN = asNumber(scalar(net, "asn"))
 	for _, n := range list(section(top, "dns"), "nameservers") {
 		name := ""
 		switch n.Kind {
@@ -405,7 +436,34 @@ func Parse(data []byte) (Installation, error) {
 	} else if !validDomain(inst.DoHHost) {
 		return Installation{}, fmt.Errorf("hosts.doh %q is not a host name", inst.DoHHost)
 	}
+	// A copy of the public document saved before it stated its NAT64 is still the public one.
+	if inst.IsPublic() && !inst.NAT64.IsValid() {
+		inst.NAT64 = publicNAT64Prefix
+	}
 	return inst, nil
+}
+
+// asNumber reads an AS number in the forms the document may use: 64500, AS64500, or asdot 1.10.
+// Anything else is 0, not known. The number is only ever shown or asked about, so a bad one is
+// no reason to refuse the document and with it the installation's own backends.
+func asNumber(s string) uint32 {
+	s = strings.TrimSpace(s)
+	if len(s) > 2 && strings.EqualFold(s[:2], "as") {
+		s = s[2:]
+	}
+	if hi, lo, dot := strings.Cut(s, "."); dot {
+		h, err1 := strconv.ParseUint(hi, 10, 16)
+		l, err2 := strconv.ParseUint(lo, 10, 16)
+		if err1 != nil || err2 != nil {
+			return 0
+		}
+		return uint32(h<<16 | l)
+	}
+	n, err := strconv.ParseUint(s, 10, 32)
+	if err != nil {
+		return 0
+	}
+	return uint32(n)
 }
 
 // normKey is the liberal key form: case and kebab-case fold to snake_case.

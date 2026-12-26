@@ -241,3 +241,150 @@ func TestMonitor_AStallBeforeTheReadCannotPostdateASend(t *testing.T) {
 			txAt.Sub(start))
 	}
 }
+
+// TestMonitor_AReadFromBeforeAWithdrawalCannotHideTheNextSessionsBytes: a withdrawal writes the peer back fresh, so
+// the device counts its bytes from zero, and that write runs on the publisher while the monitor goes on making
+// passes. A pass that read the device just before the write and is judged just after it sees the old session's
+// count. Taken as the mark to beat, it hides every packet of the next session until that has received more than the
+// old one did, and the healed path is withdrawn a dead window after it came up although its keepalives arrive.
+// Here the order is made, not raced: the old session's read is handed to a second pass once the write is done.
+func TestMonitor_AReadFromBeforeAWithdrawalCannotHideTheNextSessionsBytes(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping the real-device monitor test in -short")
+	}
+	t.Parallel()
+	heavy(t)
+	p, read := directIdlePair(t)
+	key, tun := p.b.pubHex, p.a.tun
+	p.a.nat.cutFrom(p.b.endpoint(t)) // the device adds nothing of its own to the sessions made up below
+	tun.mu.Lock()
+	dead := orDur(tun.directDead, directDeadAfter)
+	tun.mu.Unlock()
+
+	// with is read with b's received count and, when it is set, b's handshake stamp replaced.
+	with := func(from deviceRead, rx uint64, hs time.Time) deviceRead {
+		out := from
+		out.received, out.handshakes = map[string]uint64{}, map[string]time.Time{}
+		for k, v := range from.received {
+			out.received[k] = v
+		}
+		for k, v := range from.handshakes {
+			out.handshakes[k] = v
+		}
+		out.received[key] = rx
+		if !hs.IsZero() {
+			out.handshakes[key] = hs
+		}
+		return out
+	}
+	device := func() deviceRead {
+		t.Helper()
+		r, ok := tun.readPeers()
+		if !ok {
+			t.Fatal("could not read a's device")
+		}
+		return r
+	}
+	mark := func() (rx uint64, pending int) {
+		tun.mu.Lock()
+		defer tun.mu.Unlock()
+		return tun.direct[key].rx, tun.unroutePending[key]
+	}
+	written := func(step string) {
+		t.Helper()
+		if !waitFor(liveness, func() bool { _, pending := mark(); return pending == 0 }) {
+			t.Fatalf("%s: a's write never reached the device: %s", step, p.describe(t))
+		}
+	}
+
+	// The old session carried traffic, then went silent for a dead window: a withdraws and the peer is written fresh.
+	old := with(read, read.received[key]+10_000, time.Time{})
+	now := time.Now()
+	tun.directPass(now, old)
+	demotes, _, _, _ := peerTimes(p.a, p.b)
+	now = now.Add(dead + time.Second)
+	tun.directPass(now, old)
+	if after, _, _, _ := peerTimes(p.a, p.b); after != demotes+1 {
+		t.Fatalf("a did not withdraw a path silent for longer than %v: %s", dead, p.describe(t))
+	}
+	written("the withdrawal")
+	if rx, _ := mark(); rx != 0 {
+		t.Fatalf("the quiet write left the mark at %d, want 0, so this test proves nothing", rx)
+	}
+
+	// The pass whose read was taken before the write.
+	tun.directPass(now.Add(time.Millisecond), old)
+	written("the pass on the old read")
+	// The next pass reads the device as it is now.
+	tun.directPass(now.Add(2*time.Millisecond), device())
+	written("the pass after it")
+
+	// The path heals: a new handshake, and then one keepalive half a window later.
+	const handshake, keepalive = 92, 32
+	now = now.Add(time.Second)
+	hs := time.Now()
+	tun.directPass(now, with(device(), handshake, hs))
+	if tun.PathTo(p.b.addr) == "relayed" {
+		t.Fatalf("a new handshake did not promote the path: %s", p.describe(t))
+	}
+	demotes, _, _, _ = peerTimes(p.a, p.b)
+	heard := now.Add(dead / 2)
+	tun.directPass(heard, with(device(), handshake+keepalive, hs))
+	if _, _, _, lastSeen := peerTimes(p.a, p.b); !lastSeen.Equal(heard) {
+		t.Errorf("b's keepalive on the healed path is not evidence: last heard %v after the promotion, want %v",
+			lastSeen.Sub(now), dead/2)
+	}
+	tun.directPass(now.Add(dead+time.Second), with(device(), handshake+keepalive, hs))
+	if after, _, _, _ := peerTimes(p.a, p.b); after != demotes || tun.PathTo(p.b.addr) == "relayed" {
+		t.Fatalf("a withdrew a healed path %v after its promotion although b was heard %v before: %s",
+			dead+time.Second, dead/2+time.Second, p.describe(t))
+	}
+}
+
+// TestMonitor_ACountThatGoesDownIsNotEvidence: a received count lower than the last one means the peer was written
+// back fresh, which says nothing of the far end. On a routed path it moves the mark and not the last sign of b, so a
+// dead peer that something recreates, with bytes left from its new start, is still withdrawn a dead window after b
+// was last heard. What arrives after the new mark counts as before.
+func TestMonitor_ACountThatGoesDownIsNotEvidence(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping the real-device monitor test in -short")
+	}
+	t.Parallel()
+	heavy(t)
+	p, read := directIdlePair(t)
+	key, tun := p.b.pubHex, p.a.tun
+	tun.mu.Lock()
+	dead := orDur(tun.directDead, directDeadAfter)
+	tun.mu.Unlock()
+	counted := func(rx uint64) deviceRead {
+		out := read
+		out.received = map[string]uint64{}
+		for k, v := range read.received {
+			out.received[k] = v
+		}
+		out.received[key] = rx
+		return out
+	}
+	const high, low = 10_000_000, 92
+
+	heard := time.Now()
+	tun.directPass(heard, counted(high))
+	if _, _, _, lastSeen := peerTimes(p.a, p.b); !lastSeen.Equal(heard) {
+		t.Fatalf("a count that grew was not taken as evidence, so this test proves nothing: %s", p.describe(t))
+	}
+	tun.directPass(heard.Add(time.Second), counted(low))
+	if _, _, _, lastSeen := peerTimes(p.a, p.b); !lastSeen.Equal(heard) {
+		t.Errorf("a count that went down moved the last sign of b by %v", lastSeen.Sub(heard))
+	}
+	grew := heard.Add(2 * time.Second)
+	tun.directPass(grew, counted(low+32))
+	if _, _, _, lastSeen := peerTimes(p.a, p.b); !lastSeen.Equal(grew) {
+		t.Errorf("a packet counted after the new mark is not evidence: last heard %v after the start, want 2s", lastSeen.Sub(heard))
+	}
+	demotes, _, _, _ := peerTimes(p.a, p.b)
+	tun.directPass(grew.Add(dead-time.Second), counted(low)) // down again, just inside the window
+	tun.directPass(grew.Add(dead+time.Second), counted(low))
+	if after, _, _, _ := peerTimes(p.a, p.b); after != demotes+1 {
+		t.Fatalf("a kept a path %v after b was last heard, on a count that only went down: %s", dead+time.Second, p.describe(t))
+	}
+}

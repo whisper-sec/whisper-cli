@@ -56,8 +56,20 @@ const (
 	// is the natural public default. Overridable with --verify-url for pre-prod.
 	DefaultVerifyURL = "https://rdap.whisper.online"
 
+	// userAgent names this client and no more: some of its requests go to hosts that are not ours.
 	userAgent = "whisper-cli/2"
 )
+
+// controlUserAgent also names the release. It goes to the control plane alone, which counts the
+// releases that still connect; it names no host, platform or account.
+var controlUserAgent = userAgent
+
+// SetRelease puts the client's release number in the User-Agent of its control-plane calls.
+func SetRelease(version string) {
+	if v := strings.TrimSpace(version); v != "" && !strings.ContainsAny(v, " \t\r\n") {
+		controlUserAgent = "whisper-cli/" + v
+	}
+}
 
 // DefaultMonitorURLs are the monitor SSE endpoints tried in rotation when no explicit
 // --monitor-url override is given, one per backend of the installation in effect
@@ -217,9 +229,9 @@ func (c *Client) Agents(ctx context.Context, op string, args map[string]any) (*E
 // A 503 that names no op key is not resent: a node that does not dedupe on the key would apply the
 // write again.
 func (c *Client) agentsOnce(ctx context.Context, op string, args map[string]any, key string) (*Envelope, error) {
-	query := BuildAgentsQuery(op, args)
+	query, params := agentsRequest(op, args)
 	for attempt := 0; ; attempt++ {
-		env, status, hdr, err := c.query(ctx, query, key)
+		env, status, hdr, err := c.query(ctx, query, params, key)
 		if err != nil || key == "" || status != http.StatusServiceUnavailable || attempt >= maxWriteRetries {
 			return env, err
 		}
@@ -281,23 +293,30 @@ func RefuseIfEnforced(args map[string]any) error {
 // verb) and returns the normalised envelope. The query is sent in the POST body the
 // service documents: {"query": "..."}.
 func (c *Client) Query(ctx context.Context, query string) (*Envelope, error) {
-	env, _, _, err := c.query(ctx, query, "")
+	env, _, _, err := c.query(ctx, query, nil, "")
 	return env, err
 }
 
-// query is Query with an optional Idempotency-Key, returning the reply's HTTP status and headers too.
-func (c *Client) query(ctx context.Context, query, idemKey string) (*Envelope, int, http.Header, error) {
+// query is Query with optional parameters and an optional Idempotency-Key, returning the reply's HTTP status and headers too.
+func (c *Client) query(ctx context.Context, query string, params map[string]any, idemKey string) (*Envelope, int, http.Header, error) {
 	if c.cred.IsZero() {
 		return nil, 0, nil, noKeyError("no API key")
 	}
-	body, _ := json.Marshal(map[string]string{"query": query})
+	ask := map[string]any{"query": query}
+	if params != nil {
+		ask["parameters"] = params
+	}
+	body, err := json.Marshal(ask)
+	if err != nil {
+		return nil, 0, nil, err
+	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.controlURL, strings.NewReader(string(body)))
 	if err != nil {
 		return nil, 0, nil, err
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "application/json")
-	req.Header.Set("User-Agent", userAgent)
+	req.Header.Set("User-Agent", controlUserAgent)
 	if idemKey != "" {
 		// Set under its lower-case spelling, which the wire reads the same (header names are
 		// case-insensitive) but net/http's isReplayable does not: it looks up the canonical

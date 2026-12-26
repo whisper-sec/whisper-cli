@@ -16,6 +16,7 @@
 // Crypto: HPKE (RFC 9180) base mode with DHKEM(P-256, HKDF-SHA256) + HKDF-SHA256 + AES-256-GCM,
 // over the SAME per-agent EC P-256 identity key that the TLSA/SMIMEA/OPENPGPKEY records pin. The
 // implementation is the vetted github.com/cloudflare/circl/hpke; we never hand-roll the KEM/DEM.
+// encrypt_hybrid.go adds version 2 of the container, which mixes ML-KEM-768 into the same scheme.
 package cli
 
 import (
@@ -69,6 +70,7 @@ const (
 
 func newEncryptCmd() *cobra.Command {
 	var to, out, resolver string
+	var requireHybrid bool
 	cmd := &cobra.Command{
 		Use:   "encrypt --to <agent-fqdn> [file]",
 		Short: "Encrypt a file (or stdin) FOR a Whisper agent identity (KEYLESS, DANE-discovered key)",
@@ -87,13 +89,9 @@ func newEncryptCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			pkR, err := recipientPublicKey(recipient, resolver)
+			blob, version, err := sealFor(recipient, resolver, requireHybrid, plaintext)
 			if err != nil {
-				return fmt.Errorf("recipient key for %s: %w", recipient, err)
-			}
-			blob, err := hpkeSeal(recipient, pkR, plaintext)
-			if err != nil {
-				return fmt.Errorf("encrypt: %w", err)
+				return err
 			}
 			armored := pem.EncodeToMemory(&pem.Block{Type: wencArmorType, Bytes: blob})
 			target := chooseOutput(out, srcName, ".wenc")
@@ -102,12 +100,19 @@ func newEncryptCmd() *cobra.Command {
 			}
 			fmt.Fprintf(os.Stderr, "whisper: encrypted for %s -> %s\n         decrypt: whisper decrypt %s\n",
 				recipient, describeTarget(target), describeTarget(target))
+			if hybridOn() && version == wencVersion {
+				fmt.Fprintf(os.Stderr, "         note: %s publishes no hybrid key; encrypted to its P-256 key only\n",
+					recipient)
+			}
 			return nil
 		},
 	}
 	cmd.Flags().StringVar(&to, "to", "", "recipient agent identity (fqdn), e.g. a1b2c3.agents.whisper.online")
 	cmd.Flags().StringVarP(&out, "out", "o", "", "output path (default <file>.wenc; '-' for stdout)")
 	cmd.Flags().StringVar(&resolver, "resolver", "", "DNS resolver (host or host:port); default public DNSSEC-capable")
+	cmd.Flags().BoolVar(&requireHybrid, "require-hybrid", false,
+		"refuse unless the recipient publishes a hybrid ML-KEM-768 and P-256 key")
+	_ = cmd.Flags().MarkHidden("require-hybrid") // shown once the key records are published
 	return cmd
 }
 
@@ -136,14 +141,14 @@ func newDecryptCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			skR, mine, err := decryptionKey(keyPath, hdr.recipient)
+			open, mine, err := openerFor(hdr, keyPath)
 			if err != nil {
 				return err
 			}
 			if mine != "" && !sameFqdn(mine, hdr.recipient) {
 				return fmt.Errorf("this message was encrypted for %s, but your identity is %s", hdr.recipient, mine)
 			}
-			plaintext, err := hpkeOpen(hdr, skR)
+			plaintext, err := open()
 			if err != nil {
 				return fmt.Errorf("decrypt: %w (is this message encrypted for you?)", err)
 			}
@@ -249,11 +254,22 @@ func openpgpP256Point(rdata []byte) ([]byte, error) {
 
 // --- decryption key (keyed, or --key) -----------------------------------------------------------
 
+// openerFor gets the key the message's version needs and returns what opens it, with the caller's canonical fqdn when
+// the key came from the control plane.
+func openerFor(m *wencMsg, keyPath string) (func() ([]byte, error), string, error) {
+	if m.version == wencVersionHybrid {
+		sk, mine, err := hybridDecryptionKey(keyPath)
+		return func() ([]byte, error) { return hybridOpen(m, sk) }, mine, err
+	}
+	sk, mine, err := decryptionKey(keyPath)
+	return func() ([]byte, error) { return hpkeOpen(m, sk) }, mine, err
+}
+
 // decryptionKey returns the agent's HPKE KEM private key. With --key it parses the supplied PEM
 // (sole-control / agent-held identity). Otherwise it fetches the deterministic per-agent key
-// from the control plane via op:identity{clientCert} and also returns the caller's canonical fqdn
+// from the control plane and also returns the caller's canonical fqdn
 // so decrypt can give a clear "not encrypted for you" error instead of an opaque AEAD failure.
-func decryptionKey(keyPath, wantRecipient string) (kemPriv, string, error) {
+func decryptionKey(keyPath string) (kemPriv, string, error) {
 	if strings.TrimSpace(keyPath) != "" {
 		pemBytes, err := os.ReadFile(keyPath)
 		if err != nil {
@@ -262,27 +278,35 @@ func decryptionKey(keyPath, wantRecipient string) (kemPriv, string, error) {
 		sk, err := ecPrivToKem(pemBytes)
 		return sk, "", err
 	}
-	c, err := resolveClient(true, false)
+	keyPEM, _, fqdn, err := fetchIdentityKey()
 	if err != nil {
 		return nil, "", err
+	}
+	sk, err := ecPrivToKem([]byte(keyPEM))
+	return sk, fqdn, err
+}
+
+// fetchIdentityKey reads the hosted identity's own key via op:identity{clientCert}: the P-256 key in PEM, the ML-KEM-768
+// seed in base64 (empty from a control plane that publishes no hybrid key), and the canonical fqdn.
+func fetchIdentityKey() (keyPEM, kemSeed, fqdn string, err error) {
+	c, err := resolveClient(true, false)
+	if err != nil {
+		return "", "", "", err
 	}
 	cx, cancel := ctx()
 	defer cancel()
 	env, err := c.Agents(cx, "identity", map[string]any{"clientCert": true})
 	if err != nil {
-		return nil, "", err
+		return "", "", "", err
 	}
 	if env.Err != nil {
-		return nil, "", env.Err
+		return "", "", "", env.Err
 	}
-	keyPEM := envCol(env, "client_key_pem")
-	fqdn := envCol(env, "fqdn")
-	if keyPEM == "" {
-		return nil, "", &client.ProblemError{Status: env.Status,
+	if keyPEM = envCol(env, "client_key_pem"); keyPEM == "" {
+		return "", "", "", &client.ProblemError{Status: env.Status,
 			Detail: "control plane did not return your identity key; if your key is agent-held, decrypt with --key <pem>"}
 	}
-	sk, err := ecPrivToKem([]byte(keyPEM))
-	return sk, canonicalAgentFqdn(fqdn), err
+	return keyPEM, envCol(env, "client_kem_seed"), canonicalAgentFqdn(envCol(env, "fqdn")), nil
 }
 
 // ecPrivToKem parses an EC P-256 private key PEM and marshals it as the HPKE KEM private key (the
@@ -304,6 +328,7 @@ func ecPrivToKem(pemBytes []byte) (kemPriv, error) {
 // --- HPKE seal / open + the .wenc container -----------------------------------------------------
 
 type wencMsg struct {
+	version   byte
 	recipient string
 	enc       []byte
 	ct        []byte
@@ -347,10 +372,14 @@ func hpkeOpen(m *wencMsg, skR kemPriv) ([]byte, error) {
 }
 
 func marshalWencHeader(recipient string, enc []byte) []byte {
+	return marshalWenc(wencVersion, uint16(wencKEM), recipient, enc)
+}
+
+func marshalWenc(version byte, kemID uint16, recipient string, enc []byte) []byte {
 	var b bytes.Buffer
 	b.WriteString(wencMagic)
-	b.WriteByte(wencVersion)
-	_ = binary.Write(&b, binary.BigEndian, uint16(wencKEM))
+	b.WriteByte(version)
+	_ = binary.Write(&b, binary.BigEndian, kemID)
 	_ = binary.Write(&b, binary.BigEndian, uint16(wencKDF))
 	_ = binary.Write(&b, binary.BigEndian, uint16(wencAEAD))
 	r := []byte(recipient)
@@ -370,8 +399,12 @@ func parseWenc(blob []byte) (*wencMsg, error) {
 		return nil, fmt.Errorf("not a Whisper encrypted message (bad magic)")
 	}
 	ver, err := r.ReadByte()
-	if err != nil || ver != wencVersion {
+	if err != nil || (ver != wencVersion && ver != wencVersionHybrid) {
 		return nil, fmt.Errorf("unsupported Whisper encrypted-message version")
+	}
+	wantKEM := uint16(wencKEM)
+	if ver == wencVersionHybrid {
+		wantKEM = wencKEMHybrid
 	}
 	var kemID, kdfID, aeadID, rlen uint16
 	for _, p := range []*uint16{&kemID, &kdfID, &aeadID, &rlen} {
@@ -379,7 +412,7 @@ func parseWenc(blob []byte) (*wencMsg, error) {
 			return nil, fmt.Errorf("truncated header")
 		}
 	}
-	if kemID != uint16(wencKEM) || kdfID != uint16(wencKDF) || aeadID != uint16(wencAEAD) {
+	if kemID != wantKEM || kdfID != uint16(wencKDF) || aeadID != uint16(wencAEAD) {
 		return nil, fmt.Errorf("unsupported ciphersuite (kem=%d kdf=%d aead=%d)", kemID, kdfID, aeadID)
 	}
 	recipient := make([]byte, rlen)
@@ -390,6 +423,9 @@ func parseWenc(blob []byte) (*wencMsg, error) {
 	if err := binary.Read(r, binary.BigEndian, &elen); err != nil {
 		return nil, fmt.Errorf("truncated enc length")
 	}
+	if ver == wencVersionHybrid && elen != wencHybridEnc {
+		return nil, fmt.Errorf("encapsulated key of %d octets, want %d", elen, wencHybridEnc)
+	}
 	enc := make([]byte, elen)
 	if _, err := io.ReadFull(r, enc); err != nil {
 		return nil, fmt.Errorf("truncated enc")
@@ -399,7 +435,7 @@ func parseWenc(blob []byte) (*wencMsg, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &wencMsg{recipient: string(recipient), enc: enc, ct: ct, header: blob[:headerLen]}, nil
+	return &wencMsg{version: ver, recipient: string(recipient), enc: enc, ct: ct, header: blob[:headerLen]}, nil
 }
 
 // dearmorWenc accepts either the PEM-armored form or the raw binary container (liberal in what we

@@ -428,7 +428,7 @@ func (t *Tunnel) settleSilentNames(first *nameService) {
 		case <-ctx.Done():
 		}
 	}()
-	final := retrySilentNameService(ctx, first, t.tnet, t.cfg.DNS, t.cfg.NAT64Prefix, t.waitFirstHandshake)
+	final := retrySilentNameService(ctx, first, t.tnet, t.cfg.DNS, t.cfg.NAT64Prefix, t.waitFirstHandshake, t.cfg.SecondDNS)
 	t.nameState.settle(final)
 	if final.verdict != "" {
 		// Marked as a late status line: by now the child may be writing to the same terminal.

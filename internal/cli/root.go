@@ -50,6 +50,7 @@ var Version = versionFallback
 // (Version is still the fallback) and the build carries a real module version, adopt it. Runs
 // before any command reads Version. No-op for the ldflag-stamped release builds.
 func init() {
+	defer func() { client.SetRelease(Version) }()
 	if Version != versionFallback {
 		return // ldflag-stamped (release build) - honour it verbatim
 	}
@@ -277,6 +278,7 @@ func Execute() int {
 	migrateLegacyConfigDir()
 	root := NewRootCommand()
 	err := root.Execute()
+	whaleFleetNames.end() // whatever the command held, its name routes end with it
 	if err == nil {
 		return 0
 	}

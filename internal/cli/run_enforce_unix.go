@@ -109,6 +109,7 @@ type enforceSignals struct {
 	done     chan struct{}
 	finished chan struct{}
 	stopOnce sync.Once
+	names    func() // hands the signals back to the fleet names' own watch
 	// notDone is what an interruption says was not done; empty keeps the enforced run's wording.
 	notDone string
 }
@@ -117,6 +118,7 @@ func armEnforceSignals() *enforceSignals {
 	s := &enforceSignals{ch: make(chan os.Signal, 1), done: make(chan struct{}), finished: make(chan struct{})}
 	s.ctx, s.cancel = context.WithCancel(context.Background())
 	signal.Notify(s.ch, syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP, syscall.SIGQUIT)
+	s.names = whaleFleetNames.stops.leaveTo(stopSignals...)
 	go func() {
 		defer close(s.finished)
 		select {
@@ -143,6 +145,7 @@ func (s *enforceSignals) note(sig os.Signal) {
 // stop lets the signals go and waits until what was caught is settled. Idempotent.
 func (s *enforceSignals) stop() {
 	s.stopOnce.Do(func() {
+		s.names()
 		signal.Stop(s.ch)
 		close(s.done)
 		<-s.finished

@@ -145,6 +145,11 @@ func renderUntilDirect(node whaleNode, port, count int, probe whale.TCPProbe, su
 			"through, and only a tunnel takes a direct path.")
 		return
 	}
+	if sum.Path == whale.PathRelayedCiphertext {
+		whaleNote("--until-direct: not waiting. A relay without a key for the traffic carries this peer, and the " +
+			"tunnel looks for a direct path again only when that path ends.")
+		return
+	}
 	if sum.Path != whale.PathRelayed && sum.Path != whale.PathNoPath {
 		whaleNote("--until-direct: already direct, so there was nothing to wait for.")
 		return

@@ -378,7 +378,7 @@ func TestWhalePeerSource_InstallsARelayedPairFromTheLiveRead(t *testing.T) {
 	g.key = "whisper_live_test"
 	g.controlURL = srv.URL + "/api/query"
 
-	peers, err := whalePeerSource()(context.Background())
+	peers, err := whalePeerSource(nil)(context.Background())
 	if err != nil {
 		t.Fatalf("the peer source failed: %v", err)
 	}

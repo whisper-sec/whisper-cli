@@ -6,6 +6,7 @@ package cli
 import (
 	"fmt"
 	"os"
+	"regexp"
 	"strings"
 	"time"
 
@@ -76,7 +77,11 @@ func newStatusCmd() *cobra.Command {
 		Use:   "status",
 		Short: "Show your key state, the selected agent, and the connection state",
 		Long: "A calm one-glance summary: whether a key is in effect (and from where), which\n" +
-			"agent is selected, and the connection state. The key value is NEVER printed.",
+			"agent is selected, and the connection state. The key value is NEVER printed.\n\n" +
+			"With --json each live session also carries tunnel_key_sha256_16, a short fingerprint of\n" +
+			"the public key of its WireGuard tunnel (null without a tunnel). A client makes a new key\n" +
+			"each time it starts, so the fingerprint changes then, and a renewal keeps it. To match it\n" +
+			"where the tunnel ends: printf %s {public-key} | sha256sum | cut -c1-16",
 		Args: cobraNoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			cred, _ := client.ResolveCredential(client.KeyLadderOptions{
@@ -210,6 +215,10 @@ type statusSession struct {
 	// down, refused), empty for an egress tier and for a record that carries none.
 	Tunnel      string    `json:"tunnel,omitempty"`
 	TunnelSince time.Time `json:"tunnel_since,omitempty"`
+	// TunnelKey is the short fingerprint of the tunnel's public key, as the holder recorded it, and
+	// always present: null for a session without a tunnel and for a holder too old to record one,
+	// so a reader never infers a state from a missing field. Not in the human table.
+	TunnelKey *string `json:"tunnel_key_sha256_16"`
 	// TunnelReason is why a fresh session was refused; ReconnectingAt is when a holder that
 	// serves nothing right now tries again.
 	TunnelReason   string    `json:"tunnel_reason,omitempty"`
@@ -225,6 +234,18 @@ type statusSession struct {
 	AcceptFrom  []string       `json:"accept_from,omitempty"`
 	// PIDFileRefused is why the holder wrote no pidfile, in its own line, "" when it wrote one.
 	PIDFileRefused string `json:"pidfile_refused,omitempty"`
+}
+
+// tunnelKeyShape is a fingerprint as wgtun.KeyFingerprint makes one.
+var tunnelKeyShape = regexp.MustCompile(`^[0-9a-f]{16}$`)
+
+// recordedTunnelKey is the fingerprint a record carries, or nil. A value of any other shape was not
+// written by this client, and is not repeated.
+func recordedTunnelKey(rec sessionRecord) *string {
+	if !tunnelKeyShape.MatchString(rec.TunnelKey) {
+		return nil
+	}
+	return &rec.TunnelKey
 }
 
 // sessionUp reports whether a live session is carrying traffic as far as anyone can tell. A
@@ -337,6 +358,7 @@ func liveStatusSessions() []statusSession {
 			NAT64Source:    rec.NAT64Source,
 			Tunnel:         rec.TunnelState,
 			TunnelSince:    rec.TunnelSince,
+			TunnelKey:      recordedTunnelKey(rec),
 			TunnelReason:   rec.TunnelReason,
 			ReconnectingAt: rec.ReconnectingAt,
 			Serving:        !rec.NoProxy,

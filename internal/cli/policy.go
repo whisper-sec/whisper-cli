@@ -18,7 +18,7 @@ import (
 
 func newPolicyCmd() *cobra.Command {
 	var block, allow []string
-	var def, mode, retention string
+	var def, mode, retention, ofAgent string
 	cmd := &cobra.Command{
 		Use:   "policy",
 		Short: "Read or set your per-tenant DNS resolver policy (op:policy)",
@@ -32,10 +32,15 @@ func newPolicyCmd() *cobra.Command {
 			"you leave off keeps its current value, the lists included: omitting --allow keeps the\n" +
 			"allow list you already have. To CLEAR a list rather than keep it, pass it explicitly\n" +
 			"empty over the API (allow: []).\n\n" +
-			"--agent <name|id|/128> reads or sets that one device's policy instead of the tenant's;\n" +
-			"a device's policy takes precedence over the tenant's for that device. (An agent made\n" +
-			"with `whisper create --register` also has a tenant of its own; this flag does not set\n" +
-			"that tenant's policy.)",
+			"--agent <name|id|/128> reads or sets the rules on that one device's address instead of\n" +
+			"the tenant's policy. For lookups from that address, or over the device's own DoH URL,\n" +
+			"they stand in for the tenant's policy. Over its Private DNS host (DNS over TLS) they\n" +
+			"are asked beside the device's own policy, and a name either one blocks is blocked.\n\n" +
+			"--of-agent <name|id|/128> reads or sets the policy the agent or device carries itself,\n" +
+			"the one it follows wherever it looks names up and no rules stand on its address. Only\n" +
+			"the account's own key can use it. A device has one, and so has an agent made with\n" +
+			"`whisper create --register`; any other agent follows the tenant's policy, and setting\n" +
+			"its own is refused. Pass one of --agent and --of-agent, not both.",
 		Args: cobraNoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			args := map[string]any{}
@@ -64,6 +69,15 @@ func newPolicyCmd() *cobra.Command {
 				}
 				args["retention"] = days
 			}
+			of := strings.TrimSpace(ofAgent)
+			if cmd.Flags().Changed("of-agent") {
+				if of == "" {
+					return usageErr("--of-agent needs an agent: its name, its id or its /128")
+				}
+				if strings.TrimSpace(g.agent) != "" {
+					return usageErr("--agent and --of-agent name two different policies: pass one of them")
+				}
+			}
 			c, err := resolveClient(true, false)
 			if err != nil {
 				return err
@@ -85,6 +99,14 @@ func newPolicyCmd() *cobra.Command {
 					args["agent"] = resolved
 				}
 			}
+			// --of-agent: the agent's own policy, which is another one than the rules on its address.
+			if of != "" {
+				resolved, rerr := resolveAgentArg(c, cx, of, false, "")
+				if rerr != nil {
+					return rerr
+				}
+				args["of_agent"] = resolved
+			}
 			env, err := c.Agents(cx, "policy", args)
 			if err != nil {
 				return err
@@ -100,6 +122,7 @@ func newPolicyCmd() *cobra.Command {
 	cmd.Flags().StringArrayVar(&block, "block", nil, "a name to block (repeatable)")
 	cmd.Flags().StringArrayVar(&allow, "allow", nil, "a name to allow (repeatable)")
 	cmd.Flags().StringVar(&def, "default", "", "default action: allow | deny")
+	cmd.Flags().StringVar(&ofAgent, "of-agent", "", "read or set this agent's or device's own policy, by name, id or /128 (account key only)")
 	cmd.Flags().StringVar(&mode, "mode", "", "resolution mode: graph-only | hybrid | always-forward")
 	cmd.Flags().StringVar(&retention, "retention", "", "days to keep ordinary DNS/query logs (0-3650); 0 = keep none (the security floor - firewall-deny / SSRF-block / budget-breach - is still retained for a fixed operator window)")
 	return cmd

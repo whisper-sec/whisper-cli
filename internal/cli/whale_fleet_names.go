@@ -4,12 +4,16 @@
 package cli
 
 import (
+	"errors"
+	"fmt"
 	"net/netip"
+	"os"
 	"slices"
 	"strings"
 	"sync"
 
 	"github.com/whisper-sec/whisper-cli/internal/fleetdns"
+	"github.com/whisper-sec/whisper-cli/internal/procalive"
 	"github.com/whisper-sec/whisper-cli/internal/wgtun"
 )
 
@@ -26,29 +30,180 @@ import (
 // A read that fails changes nothing: the names already held keep answering, the same fail-open
 // rule as the peer map itself. A read that succeeds and names no fleet domain withdraws the names.
 
+// The route and the listener live and end together. One process on the host holds the claim to serve
+// the names (fleetdns.TakeClaim); it removes the routes an earlier process left before it does
+// anything else, installs its own only once its listener answers, and removes them when the listener
+// fails and before it stops itself.
+
 // whaleFleetNames is this process's fleet-name runtime. One per process, because the listener binds a
 // fixed loopback address and the OS route points at it.
 var whaleFleetNames = &fleetRuntime{
+	claim:   fleetdns.TakeClaim,
 	install: fleetdns.Install,
 	listen:  fleetdns.Listen,
-	clear:   func() { _, _ = fleetdns.Remove(fleetdns.ListenerInUse) },
+	clear:   func() error { _, err := fleetdns.Remove(nil); return err },
+	last:    fleetdns.LoadStanding,
+	save:    fleetdns.SaveStanding,
+	forget:  fleetdns.ForgetStanding,
+	stops:   fleetStops(),
+	usual:   stopAsUsual,
 }
 
 type fleetRuntime struct {
 	store fleetdns.Store
 
-	// install, listen and clear are seams: production routes through the platform, a test records.
-	// clear removes what an earlier process of ours installed, unless another one still serves it.
-	clear   func()
+	// These are seams: production goes through the platform, a test records. clear removes every
+	// route of ours on the host and is called only while the claim is held. last, save and
+	// forget keep what `whale status` reads when this process is gone; nil where a test does not look.
+	claim   func() (*fleetdns.Claim, error)
+	clear   func() error
 	install func(domains []string) []fleetdns.Decision
 	listen  func(addr string, names *fleetdns.Store) (*fleetdns.Server, error)
+	last    func() (fleetdns.Standing, bool)
+	save    func(fleetdns.Standing) error
+	forget  func()
+	// stops watches for a stop signal while the claim is held; usual is that signal's own effect.
+	stops *stopWatch
+	usual func(os.Signal)
 
 	mu         sync.Mutex
+	held       *fleetdns.Claim
+	starting   bool // begin was called and its work is still to do
+	ended      bool // this process is stopping: nothing is served or installed any more
+	clean      bool // no route of ours is left on the host, as of this process's last look
 	srv        *fleetdns.Server
 	listenNote string
 	domains    []string
 	decisions  []fleetdns.Decision
 	installed  bool
+	routed     bool // a route of ours is in place, until a removal has worked
+	saved      *fleetdns.Standing
+}
+
+// begin removes the routes an earlier process left, before the first peer-map read: a process that
+// was killed, or a machine that lost power, removed none. It returns at once, because on Windows the
+// removal runs a program; the first read waits for it.
+func (f *fleetRuntime) begin() {
+	f.mu.Lock()
+	f.ended, f.starting = false, true
+	f.mu.Unlock()
+	go func() {
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		f.startLocked()
+	}()
+}
+
+// startLocked is begin's work, done once by whoever gets there first: begin itself, or the end of a
+// process that stopped before begin ran.
+func (f *fleetRuntime) startLocked() {
+	if f.starting {
+		f.starting = false
+		_ = f.holdLocked() // a refusal is said by the read that needs the claim
+	}
+}
+
+// end takes this host's routes down, then the listener behind them, then lets the claim go. It is the
+// last thing a process does with the names, and it is safe to call when there are none.
+func (f *fleetRuntime) end() {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.endLocked()
+}
+
+// stopped is a stop signal no command of this process waits for: the names end, then the signal has
+// its usual effect. The lock is kept, so a command that ends at the same moment waits here in its own
+// end() and cannot leave with another exit status.
+func (f *fleetRuntime) stopped(sig os.Signal) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.endLocked()
+	f.usual(sig)
+}
+
+func (f *fleetRuntime) endLocked() {
+	f.startLocked()
+	f.ended = true
+	if f.held != nil {
+		routed := f.routed
+		if err := f.removeRoutesLocked(); err != nil {
+			fmt.Fprintf(os.Stderr, "whisper: a name route of this host's fleet could not be removed: %s\n", terminalSafe(err.Error()))
+		} else if routed && !g.quiet {
+			fmt.Fprintln(os.Stderr, "whisper: "+fleetNamesHandedBack)
+		}
+	}
+	f.stopListenerLocked()
+	f.unservedLocked()
+	f.letGoLocked()
+}
+
+// unservedLocked corrects the record of a process that serves no more: whether its route is left, and
+// that no process answers, whoever gets its number next.
+func (f *fleetRuntime) unservedLocked() {
+	if f.saved != nil && f.save != nil {
+		st := *f.saved
+		st.Routed, st.PID, st.Started = f.routed, 0, ""
+		_ = f.save(st)
+		f.saved = nil
+	}
+}
+
+// fleetNamesHandedBack is the one line a stop says.
+const fleetNamesHandedBack = "fleet names are now asked at the computer's own resolver"
+
+// letGoLocked gives the claim up. Without it there is nothing of ours a stop signal could leave.
+func (f *fleetRuntime) letGoLocked() {
+	f.held.Release()
+	f.held = nil
+	f.stops.stop()
+}
+
+// holdLocked takes the claim if this process does not hold it, and then makes sure that no route of
+// ours is left from before (clean says whether that worked). While another process holds the claim
+// nothing on the host is touched. The record of a process that was killed says that its route is in
+// place; it is this process's to correct, also if it stops before it has served anything itself.
+func (f *fleetRuntime) holdLocked() error {
+	if f.held == nil {
+		c, err := f.claim()
+		if err != nil {
+			return err
+		}
+		f.held, f.clean = c, false
+		if f.last != nil {
+			if st, ok := f.last(); ok && st.Routed {
+				f.saved, f.routed = &st, true
+			}
+		}
+		f.stops.start(f.stopped)
+	}
+	if f.srv == nil {
+		if f.removeRoutesLocked() == nil && f.saved != nil && f.saved.Routed {
+			f.unservedLocked()
+		}
+	}
+	return nil
+}
+
+// removeRoutesLocked removes every route of ours, unless the last look already left none.
+func (f *fleetRuntime) removeRoutesLocked() error {
+	f.decisions, f.installed = nil, false
+	if f.clean {
+		return nil
+	}
+	err := f.clear()
+	f.clean = err == nil
+	if f.clean {
+		f.routed = false
+	}
+	return err
+}
+
+func (f *fleetRuntime) stopListenerLocked() {
+	if f.srv != nil {
+		srv := f.srv
+		f.srv = nil // before the close, so watch sees a stop that was meant
+		srv.Close()
+	}
 }
 
 // apply takes one good peer-map read: it replaces the names, starts the listener on the first
@@ -62,29 +217,165 @@ func (f *fleetRuntime) apply(snap *fleetdns.Snapshot) {
 	domains := snap.Domains()
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	if len(domains) > 0 && f.srv == nil {
+	if f.ended {
+		return
+	}
+	if len(domains) == 0 {
+		f.leaveLocked()
+		return
+	}
+	defer f.saveLocked(snap)
+	if err := f.holdLocked(); err != nil {
+		f.refusedLocked(domains, err)
+		return
+	}
+	if f.srv == nil {
 		srv, err := f.listen(fleetdns.ListenAddr, &f.store)
 		if err != nil {
+			f.domains = domains
 			f.listenNote = "names: the local listener could not bind " + fleetdns.ListenAddr + " (" + err.Error() +
-				"), so no route was installed; fleet names still resolve through the whisper proxy"
+				"), so this host has no route for its fleet names; they still resolve through the whisper proxy"
+			if !f.clean {
+				f.listenNote = "names: the local listener could not bind " + fleetdns.ListenAddr + " (" + err.Error() +
+					"), and the route an earlier session left could not be removed"
+			}
 			return
 		}
 		f.srv = srv
+		go f.watch(srv)
 	}
 	f.listenNote = ""
 	if f.installed && slices.Equal(domains, f.domains) {
 		return
 	}
-	if len(domains) == 0 && !f.installed {
-		// The first read names no fleet: the node left while no process of ours ran, and the route
-		// the last one installed still points at a listener that will not come back.
-		f.clear()
-	} else {
-		// An emptied set is applied too, which removes the routes this process installed. Only
-		// routes carrying the marker are ever touched.
-		f.decisions = f.install(domains)
-	}
+	// Only routes carrying the marker are ever touched; one for a domain that is gone goes here too.
+	f.clean = false
+	f.decisions = f.install(domains)
 	f.domains, f.installed = domains, true
+	f.routed = slices.ContainsFunc(f.decisions, func(d fleetdns.Decision) bool { return d.State == fleetdns.StateRouted })
+}
+
+// leaveLocked is a good read that names no fleet: the node left, perhaps while no process of ours
+// ran. The routes go, then the listener, and the claim is let go so another session of this host can
+// serve. A removal that failed is tried again on the next read, and the claim is kept for it.
+func (f *fleetRuntime) leaveLocked() {
+	f.domains, f.listenNote = nil, ""
+	if f.held == nil && f.clean {
+		return
+	}
+	if f.holdLocked() != nil { // another process's, or no rights: nothing of this one's to take down
+		f.decisions, f.installed = nil, false
+		return
+	}
+	if err := f.removeRoutesLocked(); err != nil {
+		f.listenNote = "names: a name route of an earlier fleet could not be removed (" + err.Error() + ")"
+		return
+	}
+	f.stopListenerLocked()
+	if f.forget != nil {
+		f.forget()
+	}
+	f.saved = nil
+	f.letGoLocked()
+}
+
+// refusedLocked says why this process does not serve the names. The proxy still answers them.
+func (f *fleetRuntime) refusedLocked(domains []string, err error) {
+	switch {
+	case errors.Is(err, fleetdns.ErrNeedsAdmin):
+		// The platform says it per domain, beside a conflict it finds. No listener is bound: without
+		// a route nothing asks it, and it would hold the address the service needs.
+		f.listenNote = ""
+		if !f.installed || !slices.Equal(domains, f.domains) {
+			f.decisions, f.installed = f.install(domains), true
+		}
+	case errors.Is(err, fleetdns.ErrServed):
+		f.decisions, f.installed = nil, false
+		f.listenNote = "names: " + err.Error() + "; in this session they resolve through its own proxy"
+	default:
+		f.decisions, f.installed = nil, false
+		f.listenNote = "names: this host has no usable route for its fleet names (" + err.Error() +
+			"); they still resolve through the whisper proxy"
+	}
+	f.domains = domains
+}
+
+// watch takes the routes down when the listener stops without having been asked to. The next read
+// starts another one.
+func (f *fleetRuntime) watch(srv *fleetdns.Server) {
+	<-srv.Done()
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.srv != srv {
+		return
+	}
+	err := f.removeRoutesLocked()
+	f.stopListenerLocked()
+	f.listenNote = "names: the local listener stopped answering, so its route was removed; it is started again within " +
+		"a few minutes, and fleet names still resolve through the whisper proxy"
+	if err != nil {
+		f.listenNote = "names: the local listener stopped answering and its route could not be removed (" + err.Error() + ")"
+	}
+	f.saveLocked(f.store.Load())
+}
+
+// saveLocked leaves what this host's names are doing where every account can read it, when it
+// changed. Only the holder of the claim speaks for the host.
+func (f *fleetRuntime) saveLocked(snap *fleetdns.Snapshot) {
+	if f.held == nil || f.save == nil {
+		return
+	}
+	st := fleetdns.Standing{Domains: snap.Domains(), Hosts: snap.Hosts(), Routed: f.routed,
+		PID: os.Getpid(), Started: procalive.Self()}
+	for _, d := range f.decisions {
+		if d.State != fleetdns.StateRouted && d.Note != "" {
+			st.Notes = append(st.Notes, d.Note)
+		}
+	}
+	if f.listenNote != "" {
+		st.Notes = append(st.Notes, f.listenNote)
+	}
+	if f.saved != nil && slices.Equal(f.saved.Domains, st.Domains) && f.saved.Hosts == st.Hosts &&
+		f.saved.Routed == st.Routed && slices.Equal(f.saved.Notes, st.Notes) &&
+		f.saved.PID == st.PID && f.saved.Started == st.Started {
+		return
+	}
+	if err := f.save(st); err != nil {
+		debugf("whale: the names record of this host was not written: %v", err)
+		return
+	}
+	f.saved = &st
+}
+
+// fleetStandingFn reads what the process that serves this host's names last said. A seam for tests.
+var fleetStandingFn = fleetdns.LoadStanding
+
+// standingServed is whether the process that wrote st still runs.
+func standingServed(st fleetdns.Standing) bool {
+	return pidAlive(st.PID) && procalive.SameStart(st.PID, st.Started)
+}
+
+// hostFleetNames is the names block for a host whose names are served by a process this account
+// cannot see, or were served by one that has ended. nil when no process ever served any here.
+func hostFleetNames() *wgtun.PathNamesRecord {
+	st, ok := fleetStandingFn()
+	if !ok {
+		return nil
+	}
+	rec := &wgtun.PathNamesRecord{Domains: st.Domains, Hosts: st.Hosts}
+	if !standingServed(st) {
+		rec.Hosts = 0
+		for _, d := range st.Domains {
+			rec.Routes = append(rec.Routes, wgtun.PathNameRouteRec{Domain: d, State: string(fleetdns.StateNotAnswered),
+				Note: "names: names under " + d + " cannot be answered on this host now, because the whisper process that served them " +
+					"is not running; `whisper service start` starts the installed service"})
+		}
+		return rec
+	}
+	for _, n := range st.Notes {
+		rec.Routes = append(rec.Routes, wgtun.PathNameRouteRec{State: string(fleetdns.StateFailed), Note: terminalSafe(n)})
+	}
+	return rec
 }
 
 // state is the names block `whale status` reads from the published path record.
@@ -92,7 +383,7 @@ func (f *fleetRuntime) state() *wgtun.PathNamesRecord {
 	snap := f.store.Load()
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	if len(snap.Domains()) == 0 && len(f.decisions) == 0 {
+	if len(snap.Domains()) == 0 && len(f.decisions) == 0 && f.listenNote == "" {
 		return nil
 	}
 	rec := &wgtun.PathNamesRecord{Domains: snap.Domains(), Hosts: snap.Hosts()}

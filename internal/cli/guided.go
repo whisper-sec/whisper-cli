@@ -74,6 +74,8 @@ type agentChoice struct {
 	// answered created:true (or, from a service too old to say, one the listing before the call did not hold).
 	// It is what lets the first routed connect publish this host's key as the agent's birth pin.
 	born bool
+	// reused is true when op:identity handed back an identity the key already held, so nothing was made.
+	reused bool
 	// created is the agent's creation epoch from op:list (0 when the row has none), so a
 	// listing can be shown newest first, the order `whisper list` prints.
 	created int64
@@ -502,7 +504,7 @@ var connectVia = func(opts guidedOptions, gio guidedIO, choice agentChoice) erro
 		return perr
 	}
 	name := choice.name
-	if name == "" {
+	if name == "" && !choice.reused { // a reused agent whose name nobody said is named by its address
 		name = displayName(env.Result)
 	}
 	// The guided front door uses the default (socks5) tier - nil wgKey.

@@ -12,6 +12,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/whisper-sec/whisper-cli/internal/keychain"
 	"github.com/whisper-sec/whisper-cli/internal/privilege"
@@ -342,6 +344,79 @@ func SetKeychainReaderForTest(fn func() (string, error)) (restore func()) {
 	saved := keychainRead
 	keychainRead = fn
 	return func() { keychainRead = saved }
+}
+
+// LooksLikeKey reports whether v can be an API key. It is the form the control plane accepts, no
+// narrower: 20 to 256 characters with no space or control character. Not every key begins with
+// whisper_live_, so a prefix is not asked for. NAME=value, a URL and an MCP token are never keys
+// (the = that ends some encodings is fine). It says nothing about whether the key is valid.
+func LooksLikeKey(v string) bool {
+	if n := utf8.RuneCountInString(v); n < 20 || n > 256 {
+		return false
+	}
+	for _, r := range v {
+		if unicode.IsSpace(r) || unicode.IsControl(r) {
+			return false
+		}
+	}
+	if _, value, found := strings.Cut(v, "="); found && strings.Trim(value, "=") != "" {
+		return false
+	}
+	return !strings.Contains(v, "://") && !strings.HasPrefix(strings.ToLower(v), "wmcp")
+}
+
+// ReplacedKeyFile is where KeepReplacedKey keeps the key that was replaced at path ("" is the
+// default file).
+func ReplacedKeyFile(path string) string {
+	if path == "" {
+		path = DefaultKeyFile()
+	}
+	return path + ".replaced"
+}
+
+// KeepReplacedKey is called before key is saved to path ("" is the default file). When another key
+// is saved there, it goes to the owner-only ReplacedKeyFile, whose path is returned. There is one
+// such copy, the last key that was replaced, so old keys do not gather in files. With no key there,
+// the same key, or something that is no key, nothing is written and "" is returned. A file that
+// cannot be read, such as one an earlier sudo run left as root's, is moved there whole, and the rights
+// of other accounts on it are taken away; ReplacedKeyOpen says when that failed. An error means
+// that the old key could not be kept, and is still in its place.
+func KeepReplacedKey(path, key string) (string, error) {
+	if path == "" {
+		path = DefaultKeyFile()
+	}
+	b, err := secfile.ReadFileTrusted(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return "", nil
+	}
+	kept := ReplacedKeyFile(path)
+	if err != nil {
+		if fi, serr := os.Lstat(path); serr != nil || fi.IsDir() {
+			return "", err
+		}
+		if err := secfile.Rename(path, kept); err != nil {
+			return "", err
+		}
+		if ReplacedKeyOpen(kept) {
+			_ = secfile.Harden(kept)
+		}
+		return kept, nil
+	}
+	old := strings.TrimSpace(string(b))
+	if old == strings.TrimSpace(key) || !LooksLikeKey(old) {
+		return "", nil
+	}
+	if err := secfile.WriteFileAtomic(kept, []byte(old)); err != nil {
+		return "", err
+	}
+	return kept, nil
+}
+
+// ReplacedKeyOpen reports whether another account may read or change the copy at kept. A link has no
+// rights of its own, so it says false for one.
+func ReplacedKeyOpen(kept string) bool {
+	fi, err := os.Lstat(kept)
+	return err == nil && fi.Mode().IsRegular() && secfile.Verify(kept) != nil
 }
 
 // SaveKey writes key to the key file as an owner-only file in an owner-only

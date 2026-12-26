@@ -777,11 +777,19 @@ var (
 )
 
 // notifyStopSignals subscribes a fresh channel to SIGINT and SIGTERM and returns it with its
-// unsubscribe.
+// unsubscribe. A hangup ends the hold the same way, so a closed terminal leaves no record and no name
+// route behind, unless the caller ignores hangups (nohup).
 func notifyStopSignals() (<-chan os.Signal, func()) {
 	ch := make(chan os.Signal, 1)
 	signal.Notify(ch, os.Interrupt, syscall.SIGTERM)
-	return ch, func() { signal.Stop(ch) }
+	if !signal.Ignored(syscall.SIGHUP) {
+		signal.Notify(ch, syscall.SIGHUP)
+	}
+	names := whaleFleetNames.stops.leaveTo(stopSignals...)
+	return ch, func() {
+		names()
+		signal.Stop(ch)
+	}
 }
 
 // superviseUntilSignal is the holders' wait: watch the session until SIGINT or SIGTERM, then

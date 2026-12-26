@@ -502,9 +502,9 @@ func TestRunWriteAnActThatWaitsForASecondKeyIsNotDone(t *testing.T) {
 
 // The card spells out what does not print, and gives a command only for a request id it can read.
 func TestTheWaitingCardShowsValuesClean(t *testing.T) {
-	r := client.ApprovalRequest{Request: "wa_00112233445566778899", Kind: "withdraw", Agent: "a1\x1b[2K\r\n\u202e", Address: "2a04:2a01:9::aa\x1b", ExpiresAt: "t\u009b"}
+	r := client.ApprovalRequest{Request: "wa_00112233445566778899", Kind: "withdraw", Agent: "a1\x1b[2K\r\n\u202e", Address: "2001:db8:9::aa\x1b", ExpiresAt: "t\u009b"}
 	card := renderPendingCard(r)
-	if strings.ContainsAny(card, "\x1b\r\u202e\u009b") || !strings.Contains(card, `"a1\x1b[2K\r\n\u202e"`) || !strings.Contains(card, `"2a04:2a01:9::aa\x1b"`) {
+	if strings.ContainsAny(card, "\x1b\r\u202e\u009b") || !strings.Contains(card, `"a1\x1b[2K\r\n\u202e"`) || !strings.Contains(card, `"2001:db8:9::aa\x1b"`) {
 		t.Fatalf("the card must spell the values out: %q", card)
 	}
 	if !strings.Contains(card, "approvals approve "+r.Request) {

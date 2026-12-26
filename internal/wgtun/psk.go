@@ -4,6 +4,7 @@
 package wgtun
 
 import (
+	"crypto/rand"
 	"encoding/hex"
 	"errors"
 	"strings"
@@ -20,7 +21,7 @@ import (
 //
 // Two rules hold here whatever the caller does:
 //
-//   - A PSK is never cleared. There is no "set none" write and no all-zero key: a pair that has had
+//   - A PSK is never cleared. No all-zero key is written but openHandshakes' own: a pair that has had
 //     a PSK is never installed without one again (the no-downgrade rule). A peer that leaves the
 //     device takes its entry with it, and a peer that comes back brings its PSK on the row.
 //   - The value is strict: exactly 64 lowercase or uppercase hex digits. Anything else is refused
@@ -100,7 +101,60 @@ func (t *Tunnel) notePSK(peerKeyHex, pskHex string) bool {
 		return false
 	}
 	t.psk[peerKeyHex] = pskHex
+	if t.tap != nil {
+		t.tap.slot(peerKeyHex, pskHex)
+	}
 	return true
+}
+
+// writePSK changes one existing peer's key on the device. Caller holds peerWrite.
+func (t *Tunnel) writePSK(peerKeyHex, pskHex string) error {
+	set := t.dev.IpcSet
+	if t.pskSet != nil {
+		set = t.pskSet
+	}
+	if err := set(pskUpdateDoc(peerKeyHex, pskHex)); err != nil {
+		return errors.New("could not set the pre-shared key")
+	}
+	return nil
+}
+
+// shutHandshakes puts a key nobody has in a direct peer's slot, so that from this write until openHandshakes no
+// handshake with it completes at either end: the far end refuses this end's answer, and this end the far
+// end's. A session that is up is not touched. Caller holds peerWrite. The key is not remembered.
+func (t *Tunnel) shutHandshakes(peerKeyHex string) error {
+	var k [32]byte
+	_, _ = rand.Read(k[:]) // it never fails (Go 1.24)
+	return t.writePSK(peerKeyHex, hex.EncodeToString(k[:]))
+}
+
+// openHandshakes puts the peer's own slot back: the key its pair holds, or none for a pair that never had
+// one. That is the one all-zero key this package writes, and it takes away only what shutHandshakes put
+// there. Caller holds peerWrite since shutHandshakes, so no key can have come in between.
+func (t *Tunnel) openHandshakes(peerKeyHex string) error {
+	psk := t.pskFor(peerKeyHex)
+	if psk == "" {
+		psk = strings.Repeat("0", pskHexLen)
+	}
+	return t.writePSK(peerKeyHex, psk)
+}
+
+// pskChange is a peer whose row brought a new key: the one remembered before it, and the row's.
+type pskChange struct{ peer, was, now string }
+
+// restorePSK puts the remembered key back to what the device still holds after c's write failed, so the
+// next refresh sees the row's key as new and writes it again. A key somebody else has set meanwhile stays.
+func (t *Tunnel) restorePSK(c pskChange) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.psk[c.peer] != c.now {
+		return
+	}
+	if c.was == "" {
+		delete(t.psk, c.peer)
+		return
+	}
+	t.psk[c.peer] = c.was
 }
 
 // forgetPSK drops a removed peer's entry. The box peer's is never dropped.
@@ -110,6 +164,9 @@ func (t *Tunnel) forgetPSK(peerKeyHex string) {
 	}
 	t.mu.Lock()
 	delete(t.psk, peerKeyHex)
+	if t.tap != nil {
+		t.tap.forget(peerKeyHex)
+	}
 	t.mu.Unlock()
 }
 
@@ -120,6 +177,8 @@ func (t *Tunnel) forgetPSK(peerKeyHex string) {
 //
 // It refuses an empty, malformed or all-zero key: there is no way to take a PSK away through this
 // slot. A key for a peer the device does not hold is remembered and written when that peer is armed.
+// A key is remembered only once the device took it: after a failed write the peer still has its old key,
+// and the same call made again writes again.
 func (t *Tunnel) SetPresharedKey(peerKeyHex, pskHex string) error {
 	if t == nil {
 		return errors.New("no tunnel")
@@ -138,12 +197,13 @@ func (t *Tunnel) SetPresharedKey(peerKeyHex, pskHex string) error {
 		return errors.New("the tunnel has stopped")
 	default:
 	}
-	if !t.notePSK(peerKeyHex, psk) {
+	if t.pskFor(peerKeyHex) == psk {
 		return nil
 	}
-	if err := t.dev.IpcSet(pskUpdateDoc(peerKeyHex, psk)); err != nil {
-		return errors.New("could not set the pre-shared key")
+	if err := t.writePSK(peerKeyHex, psk); err != nil {
+		return err
 	}
+	t.notePSK(peerKeyHex, psk)
 	return nil
 }
 

@@ -527,7 +527,7 @@ func mintForPick(c *client.Client, o agentPickOpts, name string, choices []agent
 		return agentPick{}, err
 	}
 	sel := firstNonBlank(created.addr, created.id, created.name)
-	p := agentPick{sel: sel, name: firstNonBlank(created.name, name), source: pickCreated}
+	p := agentPick{sel: sel, name: created.name, source: pickCreated}
 	if created.born {
 		// its first routed connect publishes this host's key, and only for an agent this call minted:
 		// an op:identity that handed back an identity the key already held is not a birth
@@ -545,6 +545,9 @@ func mintForPick(c *client.Client, o agentPickOpts, name string, choices []agent
 	}
 	if !g.quiet {
 		why := "created agent " + describeAgent(p.name, created.addr)
+		if created.reused {
+			why = "took this key's existing agent " + describeAgent(p.name, created.addr)
+		}
 		switch {
 		case hostDefault && savedGone:
 			why = "this host's saved agent is gone, so " + why + " for it"
@@ -557,7 +560,7 @@ func mintForPick(c *client.Client, o agentPickOpts, name string, choices []agent
 		if saved {
 			why += "; later commands on this host use it"
 		} else if hostDefault || o.create || strings.TrimSpace(o.name) != "" {
-			why += fmt.Sprintf("; this host's saved agent is unchanged ('whisper use %s' makes this one the default)", p.name)
+			why += fmt.Sprintf("; this host's saved agent is unchanged ('whisper use %s' makes this one the default)", p.display())
 		}
 		fmt.Fprintf(os.Stderr, "whisper: %s\n", why)
 	}
@@ -575,8 +578,8 @@ func mintAgent(c *client.Client, name, email string, accountHasAgents bool) (age
 // mintAgentWaiting is mintAgent, asked again while the control API is away. Neither call can make
 // a second agent. op:identity answers one key with one /128. op:register is one write to the
 // server however often it is sent, because every try carries the same arguments and the same
-// Idempotency-Key header: a server tells registers apart by that header or, before it read one, by
-// the account and the exact arguments. A repeat of a call that did arrive gets the agent it made,
+// Idempotency-Key header: a server tells registers apart by the account and the exact arguments, and
+// a node remembers the header for ten minutes. A repeat of a call that did arrive gets the agent it made,
 // or a 409 naming it. The key goes in the header only: as an argument it would change those exact
 // arguments.
 func mintAgentWaiting(w *controlWait, c *client.Client, name, email string, accountHasAgents bool) (agentChoice, error) {

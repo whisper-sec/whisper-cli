@@ -313,6 +313,53 @@ function Get-WhisperUserCopy {
     } finally { $key.Close() }
 }
 
+# Write-WhisperUserCopyNote: say that an older per-user whisper is still there, and how to remove
+# it. Both lines are fixed text: the shell that runs the command looks the directory up itself.
+function Write-WhisperUserCopyNote {
+    $dir = if ($env:LOCALAPPDATA) { Join-Path $env:LOCALAPPDATA 'Whisper\bin' } else { $null }
+    if (-not $(try { Get-WhisperUserCopy -Dir $dir } catch { $null })) { return }
+    Say 'an older per-user whisper is still in %LOCALAPPDATA%\Whisper\bin (the machine copy now comes first on PATH). To remove it, close this administrator window, open a normal PowerShell and run there:'
+    Say '  Remove-Item -Recurse -LiteralPath "$env:LOCALAPPDATA\Whisper\bin"'
+}
+
+# Test-WhisperKeyForm: can $Key be an API key? It is the form our servers accept, no narrower: 20 to
+# 256 characters, no space or control character. Not every key begins with whisper_live_, so a
+# prefix is not asked for. NAME=value, a URL and an MCP token are never keys (the = that ends some
+# encodings is fine).
+function Test-WhisperKeyForm([string]$Key) {
+    if ($Key.Length -lt 20 -or $Key.Length -gt 256) { return $false }
+    if ($Key -match '[\s\p{Cc}]' -or $Key -match '=[^=]' -or $Key -match '://' -or $Key -match '^wmcp') { return $false }
+    return $true
+}
+
+# Save-WhisperKeyFile: write $Key to $KeyFile. A different key that is saved there is first kept in
+# key.replaced beside it, and the line says where. There is one such copy, the last key that was
+# replaced. Returns $null, or why the key was not saved; the file is
+# then as it was.
+function Save-WhisperKeyFile([string]$KeyFile, [string]$Key) {
+    try {
+        $null = New-Item -ItemType Directory -Force -Path (Split-Path -Parent $KeyFile) -ErrorAction Stop
+        if (Test-Path -LiteralPath $KeyFile) {
+            $old = ([IO.File]::ReadAllText($KeyFile)).Trim()
+            # An enrolled host's own agent key has its place in agent-key already. Only an elevated run
+            # can read that file; any other run takes it as not known, and keeps the copy.
+            $agentFile = Join-Path (Split-Path -Parent $KeyFile) 'agent-key'
+            $agentKey = ''
+            try { if (Test-Path -LiteralPath $agentFile) { $agentKey = ([IO.File]::ReadAllText($agentFile) -split '\s+')[1] } } catch { $agentKey = '' }
+            if ($old -cne $Key -and $old -cne $agentKey -and (Test-WhisperKeyForm $old)) {
+                $kept = "$KeyFile.replaced"
+                [IO.File]::Copy($KeyFile, $kept, $true)
+                Say "another API key was saved here: it is kept in $kept"
+            }
+        }
+        # -NoNewline semantics: the saved key is byte-for-byte what the binary expects.
+        [IO.File]::WriteAllText($KeyFile, $Key)
+        return $null
+    } catch {
+        return [string]$_.Exception.Message
+    }
+}
+
 # Save-WhisperKey: hand $Key to `whisper login -`, which reads the key from stdin, so it never
 # sits on a command line, where process-creation auditing (event 4688), Sysmon and EDR tools
 # record it. Returns $null when the CLI saved it, otherwise the CLI's own last line, so the one
@@ -321,7 +368,10 @@ function Save-WhisperKey([string]$Exe, [string]$Key) {
     $ErrorActionPreference = 'Continue'
     try {
         $out = @($Key | & $Exe login - 2>&1 | ForEach-Object { ([string]$_).Trim() } | Where-Object { $_ })
-        if ($LASTEXITCODE -eq 0) { return $null }
+        if ($LASTEXITCODE -eq 0) {
+            foreach ($l in $out) { if ($l -match 'it is kept in ') { Say ($l -replace '^whisper:\s*', '') } }
+            return $null
+        }
         $line = if ($out.Count) { [string]$out[$out.Count - 1] } else { "whisper login exited $LASTEXITCODE" }
         return ($line -replace '^whisper:\s*', '')
     } catch {
@@ -390,6 +440,47 @@ function Connect-WhisperHost([string]$Exe, [string]$KeyFile) {
 # U+2018 to U+201B as well as at ', so this lists what may pass, not what must be escaped.
 function Test-WhisperPlainBase([string]$Base) {
     return $Base -cmatch '\A[A-Za-z0-9._~:/%\[\]-]+\z'
+}
+
+# Install-WhisperSensor: bind this host, then install and start the sensor service. $KeyWhy says what
+# was wrong with the key this run was given, '' for nothing: then neither is done, because the sensor
+# would send what it sees to the account of a key that was saved before.
+function Install-WhisperSensor([string]$Exe, [string]$KeyFile, [string]$KeyWhy) {
+    if ($KeyWhy) {
+        Say "nothing was bound and the sensor was not installed: the key this run was given $KeyWhy, and one saved before may be another account's. Run the installer again with the key"
+        return
+    }
+    # Bind this host first, as install.sh does: enroll keeps the agent's own key, and the
+    # sensor install below gives the service that key and removes the account key.
+    $null = Connect-WhisperHost -Exe $Exe -KeyFile $KeyFile
+    $run = Invoke-WhisperCli $Exe @('service', 'install', '--now', '--sensor')
+    if ($run.Code -eq 0) {
+        Say 'sensor service installed + running (whisper-sensor)'
+    } else {
+        Say "couldn't enable the sensor service ($(Get-WhisperReason $run)) - whisper is installed; from an elevated PowerShell run: whisper service install --now --sensor"
+    }
+}
+
+# Start-StoppedSensor: a sensor that was running before the upgrade runs after it, with the key it had.
+# $KeyWhy says what was wrong with the key this run was given, '' for nothing. $KeyKept says that key was
+# refused before anything was written, so the sensor's own key is the one it had: it runs again, and the line
+# says so. With a key that could not be saved nobody knows that, so the sensor stays stopped.
+function Start-StoppedSensor([bool]$Stopped, [string]$KeyWhy, [bool]$KeyKept) {
+    if (-not $Stopped) { return }
+    if ($KeyWhy -and -not $KeyKept) {
+        Say "the sensor that was running here was stopped for the upgrade and stays stopped, because the key this run was given $KeyWhy. To start it with the key it had, run: Start-Service whisper-sensor"
+        return
+    }
+    try {
+        Start-Service 'whisper-sensor' -ErrorAction Stop
+        if ($KeyWhy) {
+            Say "the sensor that was running here runs again (whisper-sensor), with the key it had: the key this run was given $KeyWhy and changed nothing"
+        } else {
+            Say 'the sensor that was running here runs again (whisper-sensor)'
+        }
+    } catch {
+        Say "the sensor that was running here could not be started again ($([string]$_.Exception.Message)) - run: Start-Service whisper-sensor"
+    }
 }
 
 # Get-WhisperElevatedLine: the one command that finishes a sensor install from an elevated
@@ -786,10 +877,12 @@ try {
     Invoke-WhisperPgpCheck -File $tmp -Url $url -Fpr $pgpFpr -KeyUrl $pgpKeyUrl -KeyFallback $pgpKeyFallback -Elevated:$elevated -HomeRoot $gpgHomeRoot
 
     # An upgrade over a running sensor: the service holds whisper.exe open, so it is stopped
-    # first (the `service install --now` below starts it again).
+    # first (the `service install --now` below starts it again, or else Start-StoppedSensor does).
+    $sensorStopped = $false
     if ($elevated -and (Test-Path -LiteralPath $dest)) {
         $svc = Get-Service 'whisper-sensor' -ErrorAction SilentlyContinue
         if ($svc -and $svc.Status -ne 'Stopped') {
+            $sensorStopped = $true
             Stop-Service 'whisper-sensor' -Force -ErrorAction SilentlyContinue
             for ($i = 0; $i -lt 20 -and (Get-Service 'whisper-sensor' -ErrorAction SilentlyContinue).Status -ne 'Stopped'; $i++) { Start-Sleep -Milliseconds 300 }
         }
@@ -814,13 +907,21 @@ try {
     $home_ = if ($env:USERPROFILE) { $env:USERPROFILE } else { $HOME }
     $keyDir = Join-Path (Join-Path $home_ '.config') 'whisper'
     $keyFile = Join-Path $keyDir 'key'
-    if ($env:WHISPER_KEY -and $elevated) {
-        $keyWhy = Save-WhisperKey -Exe $dest -Key $env:WHISPER_KEY
-        if ($keyWhy) { Say "couldn't save your key ($keyWhy) - run: whisper login" }
-    } elseif ($env:WHISPER_KEY) {
-        New-Item -ItemType Directory -Force -Path $keyDir | Out-Null
-        # -NoNewline semantics: the saved key is byte-for-byte what the binary expects.
-        [System.IO.File]::WriteAllText($keyFile, $env:WHISPER_KEY)
+    #
+    # A value that does not have the form of a key is refused with one line and taken out of this
+    # run: a key saved before stays as it is, and nothing is bound, because the saved key may be
+    # another account's.
+    $newKey = ([string]$env:WHISPER_KEY).Trim()
+    $keyProblem = ''
+    $keyRefused = $false
+    if ($newKey -and -not (Test-WhisperKeyForm $newKey)) {
+        $keyProblem = 'is not one'
+        $keyRefused = $true
+        $env:WHISPER_KEY = $null
+        Say 'WHISPER_KEY is not an API key, so it is ignored and a key you saved before is not changed (a key has 20 to 256 characters and no spaces, and usually begins with whisper_live_)'
+    } elseif ($newKey) {
+        $keyWhy = if ($elevated) { Save-WhisperKey -Exe $dest -Key $newKey } else { Save-WhisperKeyFile -KeyFile $keyFile -Key $newKey }
+        if ($keyWhy) { $keyProblem = 'could not be saved'; Say "couldn't save your key ($keyWhy) - run: whisper login" }
     }
 
     # --- THE PATH FIX (Windows): append %LOCALAPPDATA%\Whisper\bin to the USER Path
@@ -838,11 +939,7 @@ try {
         Say "couldn't update the $pathScope PATH - add $destDir to it by hand, or run whisper by its full path"
     }
     if ($elevated) {
-        $userBinDir = if ($env:LOCALAPPDATA) { Join-Path $env:LOCALAPPDATA 'Whisper\bin' } else { $null }
-        $userCopy = try { Get-WhisperUserCopy -Dir $userBinDir } catch { $null }
-        if ($userCopy) {
-            Say "an older per-user whisper is still at $userCopy (the machine copy now comes first on PATH); to remove it, from a normal PowerShell: Remove-Item -Recurse -LiteralPath '$userBinDir'"
-        }
+        Write-WhisperUserCopyNote
     }
     if ($pathEdit -eq 'added') {
         # Broadcast the environment change so already-open Explorer/new shells pick it up.
@@ -878,7 +975,7 @@ public static extern System.IntPtr SendMessageTimeout(System.IntPtr hWnd, uint M
     # is printed instead.
     $wantSensor = $env:WHISPER_SENSOR -and $env:WHISPER_SENSOR -notin @('0', 'no', 'false', 'off')
     if ($wantSensor -and -not $elevated) {
-        $savedKey = Test-Path -LiteralPath $keyFile -PathType Leaf
+        $savedKey = -not $keyProblem -and (Test-Path -LiteralPath $keyFile -PathType Leaf)
         Say 'the host sensor is not installed: a Windows service needs an administrator. To bind this host and start the sensor, run this one line in an elevated PowerShell (Run as administrator):'
         Say "  $(Get-WhisperElevatedLine -Base ([string]$chosenBase) -NeedKey (-not $savedKey))"
         if ($chosenBase -and -not (Test-WhisperPlainBase ([string]$chosenBase))) {
@@ -887,16 +984,9 @@ public static extern System.IntPtr SendMessageTimeout(System.IntPtr hWnd, uint M
             Say 'That line downloads from the default base. This run used another one, from WHISPER_CLI_BASE, which an elevated run ignores; to use it there too, set $WhisperCliBase to it first.'
         }
     } elseif ($wantSensor) {
-        # Bind this host first, as install.sh does: enroll keeps the agent's own key, and the
-        # sensor install below gives the service that key and removes the account key.
-        $null = Connect-WhisperHost -Exe $dest -KeyFile $keyFile
-        $run = Invoke-WhisperCli $dest @('service', 'install', '--now', '--sensor')
-        if ($run.Code -eq 0) {
-            Say 'sensor service installed + running (whisper-sensor)'
-        } else {
-            Say "couldn't enable the sensor service ($(Get-WhisperReason $run)) - whisper is installed; from an elevated PowerShell run: whisper service install --now --sensor"
-        }
+        Install-WhisperSensor -Exe $dest -KeyFile $keyFile -KeyWhy $keyProblem
     }
+    if (-not $wantSensor -or $keyProblem) { Start-StoppedSensor -Stopped $sensorStopped -KeyWhy $keyProblem -KeyKept $keyRefused }
 
     Say 'on PATH for new terminals; running it now…'
 

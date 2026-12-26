@@ -52,12 +52,13 @@ func hasColumns(res *client.Result, cols ...string) bool {
 }
 
 // renderRawResult prints a result in whatever shape it arrived, so a reply we did not
-// expect is still shown to the user rather than swallowed.
+// expect is still shown to the user rather than swallowed. A credential in it is not.
 func renderRawResult(w io.Writer, res *client.Result) {
 	if res == nil || len(res.Columns) == 0 {
 		fmt.Fprintln(w, "(the control plane answered with no columns)")
 		return
 	}
+	res, _ = res.Masked()
 	rows := make([][]string, 0, len(res.Rows))
 	for _, r := range res.Rows {
 		cells := make([]string, len(res.Columns))

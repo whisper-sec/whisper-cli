@@ -37,14 +37,14 @@ func newRelayCmd() *cobra.Command {
 			"and on a short hello by which each node proves its source.",
 		RunE: parentRunE,
 	}
-	cmd.AddCommand(newRelayServeCmd())
+	cmd.AddCommand(newRelayServeCmd(), newRelayEntryCmd())
 	return cmd
 }
 
 func newRelayServeCmd() *cobra.Command {
 	var (
-		keyPath, prevKeyPath, prevUntil, listPath, admin, v6Site, v4Site string
-		v6Port                                                           uint16
+		keyPath, prevKeyPath, prevUntil, listPath, listHeader, admin, v6Site, v4Site string
+		v6Port                                                                       uint16
 	)
 	cmd := &cobra.Command{
 		Use:   "serve",
@@ -54,8 +54,9 @@ func newRelayServeCmd() *cobra.Command {
 			"                base64. Its public half is the relay's id. Under systemd, pass it as a\n" +
 			"                credential (LoadCredential=) and give its path as %d/key, or a bare\n" +
 			"                credential name such as key, which is read from $CREDENTIALS_DIRECTORY.\n" +
-			"  --pair-list   the permitted pair list, re-read every 5 s; the last good list is kept on\n" +
-			"                any fault. Until the first good read the relay serves but forwards nothing.\n" +
+			"  --pair-list   the permitted pair list, a file or the control plane's URL, re-read every 5 s;\n" +
+			"                the last good list is kept on any fault. Until the first good read the relay\n" +
+			"                serves but forwards nothing.\n" +
 			"  --v6-site     the site's IPv6 /96, AnyIP-routed to this host; each pair has its own\n" +
 			"                address in it.\n" +
 			"  --v4-site     the site's IPv4 address; each pair has its own port on it.\n\n" +
@@ -92,6 +93,10 @@ func newRelayServeCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
+			list, err := pairListSource(listPath, listHeader)
+			if err != nil {
+				return err
+			}
 			logf := func(format string, args ...any) { fmt.Fprintf(cmd.ErrOrStderr(), format+"\n", args...) }
 			cfg.Logf = logf
 			// With a previous key, the relay starts on it and rotates to the current one, so the previous
@@ -117,7 +122,7 @@ func newRelayServeCmd() *cobra.Command {
 			}
 			id := r.ID()
 			logf("relay: id %s", base64.StdEncoding.EncodeToString(id[:]))
-			srv := &relay.Server{Relay: r, Source: relay.FileList(listPath), Logf: logf}
+			srv := &relay.Server{Relay: r, Source: list, Logf: logf}
 
 			ctx, stop := signal.NotifyContext(cmd.Context(), os.Interrupt, syscall.SIGTERM)
 			defer stop()
@@ -139,7 +144,8 @@ func newRelayServeCmd() *cobra.Command {
 	f.StringVar(&keyPath, "relay-key", "", "file holding the relay's X25519 private key (base64, mode 0600), or a systemd credential name")
 	f.StringVar(&prevKeyPath, "previous-key", "", "file or systemd credential name holding the previous relay key, accepted until --previous-until")
 	f.StringVar(&prevUntil, "previous-until", "", "end of the previous key's overlap (RFC 3339)")
-	f.StringVar(&listPath, "pair-list", "", "file holding the permitted pair list (JSON)")
+	f.StringVar(&listPath, "pair-list", "", "file or http(s) URL of the permitted pair list (JSON)")
+	f.StringVar(&listHeader, "pair-list-header", "", "file or systemd credential name holding one header line (Name: value) sent to the pair-list URL; over http only to a loopback or private address")
 	f.StringVar(&v6Site, "v6-site", "", "the site's IPv6 /96")
 	f.Uint16Var(&v6Port, "v6-port", 4500, "the UDP port pairs use on the IPv6 site")
 	f.StringVar(&v4Site, "v4-site", "", "the site's IPv4 address")
@@ -157,9 +163,7 @@ func newRelayServeCmd() *cobra.Command {
 func readRelayKey(path string) ([relay.KeySize]byte, error) {
 	var k [relay.KeySize]byte
 	credDir := os.Getenv("CREDENTIALS_DIRECTORY")
-	if credDir != "" && path != "" && !strings.ContainsAny(path, `/\`) {
-		path = filepath.Join(credDir, path)
-	}
+	path = credentialPath(path)
 	st, err := os.Stat(path)
 	if err != nil {
 		return k, fmt.Errorf("could not read the relay key: %w", err)
@@ -187,6 +191,14 @@ func readRelayKey(path string) ([relay.KeySize]byte, error) {
 	}
 	copy(k[:], raw)
 	return k, nil
+}
+
+// credentialPath is where a bare name is read from under systemd; any other path is itself.
+func credentialPath(path string) string {
+	if dir := os.Getenv("CREDENTIALS_DIRECTORY"); dir != "" && path != "" && !strings.ContainsAny(path, `/\`) {
+		return filepath.Join(dir, path)
+	}
+	return path
 }
 
 // sameDirInode reports whether two paths name the same directory, by path and then by inode.

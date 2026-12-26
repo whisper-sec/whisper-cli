@@ -68,8 +68,7 @@ func DarwinResolverFile(addr string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	return "# " + Marker + ": written by whisper, removed when the whale service is uninstalled.\n" +
-		"# Fleet names answer only while whisper runs; otherwise this lookup fails on this host.\n" +
+	return "# " + Marker + ": written by whisper while it answers these names, and removed when it stops.\n" +
 		"nameserver " + host + "\n" +
 		"port " + port + "\n", nil
 }

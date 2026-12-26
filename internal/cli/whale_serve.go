@@ -11,11 +11,9 @@ import (
 	"net/netip"
 	"os"
 	"os/exec"
-	"os/signal"
 	"strconv"
 	"strings"
 	"sync"
-	"syscall"
 	"time"
 
 	"github.com/miekg/dns"
@@ -505,8 +503,8 @@ var (
 // holdWhaleServe parks until the operator (or `off`) asks us to stop. A package var so a
 // test can run the whole engine without a signal.
 var holdWhaleServe = func() {
-	sigs := make(chan os.Signal, 1)
-	signal.Notify(sigs, os.Interrupt, syscall.SIGTERM)
+	sigs, stop := notifyStopSignals()
+	defer stop()
 	<-sigs
 }
 
