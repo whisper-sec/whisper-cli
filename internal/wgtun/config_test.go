@@ -35,6 +35,32 @@ func TestGenerateKeypair(t *testing.T) {
 	}
 }
 
+// TestKeyFingerprint: the first 16 hex characters of sha256 over the base64 text, as
+// `printf %s <key> | sha256sum | cut -c1-16` makes them, and nothing for what is no key. A tunnel
+// names its own public half.
+func TestKeyFingerprint(t *testing.T) {
+	const known = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=" // the bytes 0 to 31
+	if got := KeyFingerprint(known); got != "905f28def18eaac0" {
+		t.Fatalf("fingerprint of the known key = %q", got)
+	}
+	for _, junk := range []string{"", "not a key", known + "\n", "AAEC"} {
+		if got := KeyFingerprint(junk); got != "" {
+			t.Fatalf("KeyFingerprint(%q) = %q, want none", junk, got)
+		}
+	}
+	kp, err := GenerateKeypair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	tun := &Tunnel{selfPubHex: publicKeyHexOf(kp.PrivateKeyHex)}
+	if got := tun.KeyFingerprint(); len(got) != 16 || got != KeyFingerprint(kp.PublicKeyBase64) {
+		t.Fatalf("the tunnel names %q, its public key %q", got, KeyFingerprint(kp.PublicKeyBase64))
+	}
+	if got := (&Tunnel{}).KeyFingerprint(); got != "" {
+		t.Fatalf("a tunnel with no key names %q", got)
+	}
+}
+
 // TestKeyBase64ToHex: a valid 32-byte base64 key converts to 64 hex chars; junk / wrong
 // length is a clean error (never a panic).
 func TestKeyBase64ToHex(t *testing.T) {
@@ -241,5 +267,31 @@ func TestDNSServersKeepsEveryResolverInOrder(t *testing.T) {
 	}
 	if got := DNSServers("", "junk"); len(got) != 0 {
 		t.Fatalf("no resolvers expected, got %v", got)
+	}
+}
+
+// TestFromWgQuick_TwoResolversInTheConfigText: a server may name a second resolver on the config's DNS line while the
+// dns field keeps naming one. The tunnel uses the first, from the field or from the text alone, and DNSServers, which
+// a namespace's resolv.conf is written from, lists both in the order the server gave.
+func TestFromWgQuick_TwoResolversInTheConfigText(t *testing.T) {
+	const first, second = "2001:db8:0:53::7", "2001:db8:0:53:8000::7"
+	srvKey := base64.StdEncoding.EncodeToString(make([]byte, 32))
+	blob := "[Interface]\nAddress = 2001:db8:4::9/128\nDNS = " + first + ", " + second + "\n\n" +
+		"[Peer]\nPublicKey = " + srvKey + "\nEndpoint = box.example:51826\nAllowedIPs = ::/0\nPersistentKeepalive = 25\n"
+	for _, field := range []string{first, ""} {
+		cfg, err := FromWgQuick("", "", "", field, "", blob, strings.Repeat("cd", 32))
+		if err != nil {
+			t.Fatalf("dns field %q: %v", field, err)
+		}
+		if err := cfg.validate(); err != nil {
+			t.Fatalf("dns field %q: the config must validate: %v", field, err)
+		}
+		if cfg.DNS.String() != first {
+			t.Errorf("dns field %q: the tunnel resolves through %v, want %s", field, cfg.DNS, first)
+		}
+		got := DNSServers(field, blob)
+		if len(got) != 2 || got[0].String() != first || got[1].String() != second {
+			t.Errorf("dns field %q: DNSServers = %v, want the two in the server's order", field, got)
+		}
 	}
 }

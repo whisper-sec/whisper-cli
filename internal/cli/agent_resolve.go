@@ -257,7 +257,7 @@ func appendDistinctAgent(set []agentChoice, c agentChoice) []agentChoice {
 func ambiguousSelector(sel string, set []agentChoice) error {
 	names := make([]string, 0, len(set))
 	for _, c := range set {
-		names = append(names, fmt.Sprintf("%s (--agent %s)", describeAgent(c.name, c.addr), firstNonBlank(c.addr, c.id, c.name)))
+		names = append(names, fmt.Sprintf("%s (--agent %s)", describeAgent(c.name, c.addr), pasteAgent(c.addr, c.id, c.name)))
 	}
 	return usageErr("%s names %d of your agents, so none was picked: %s. Pass the one you mean by its address or id",
 		sel, len(set), strings.Join(names, ", "))

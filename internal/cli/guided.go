@@ -74,6 +74,8 @@ type agentChoice struct {
 	// answered created:true (or, from a service too old to say, one the listing before the call did not hold).
 	// It is what lets the first routed connect publish this host's key as the agent's birth pin.
 	born bool
+	// reused is true when op:identity handed back an identity the key already held, so nothing was made.
+	reused bool
 	// created is the agent's creation epoch from op:list (0 when the row has none), so a
 	// listing can be shown newest first, the order `whisper list` prints.
 	created int64
@@ -318,7 +320,7 @@ func headlessOneAgent(opts guidedOptions, gio guidedIO, only agentChoice) error 
 	if saved := client.ReadAgentFile(opts.agentFile); saved != "" && choiceMatchesSelector(only, saved) {
 		return connectAndReport(opts, gio, only)
 	}
-	sel := firstNonBlank(only.id, only.addr, only.name)
+	sel := pasteAgent(only.id, only.addr, only.name)
 	why := ""
 	if only.addr != "" {
 		c, err := resolveClient(true, false)
@@ -340,7 +342,7 @@ func headlessOneAgent(opts guidedOptions, gio guidedIO, only agentChoice) error 
 		}
 	}
 	return usageErr("your account has one agent, %s, and none is saved for this host, so whisper did not use it for you: "+
-		"it may be another host's%s. Use it with --agent %s (keep it for this host with 'whisper use %s'), "+
+		"it may be another host's%s. Use it with --agent %s (keep it for this host with `whisper use %s`), "+
 		"or make a new one with --create --name {name}",
 		describeAgent(only.name, only.addr), why, sel, sel)
 }
@@ -502,7 +504,7 @@ var connectVia = func(opts guidedOptions, gio guidedIO, choice agentChoice) erro
 		return perr
 	}
 	name := choice.name
-	if name == "" {
+	if name == "" && !choice.reused { // a reused agent whose name nobody said is named by its address
 		name = displayName(env.Result)
 	}
 	// The guided front door uses the default (socks5) tier - nil wgKey.

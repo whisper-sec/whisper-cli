@@ -17,17 +17,23 @@ import (
 	"fmt"
 	"net/netip"
 	"strings"
+
+	"github.com/whisper-sec/whisper-cli/internal/xeddsa"
 )
 
 // list.go is the one thing the relay reads from the plane: the permitted pair list. Per pair, the two
 // identity digests, the identity public keys (the chain's head, and the previous head while a key rotation
-// overlaps) and the two current tunnel public keys with their identity-signed bindings. Public keys and
-// signatures only: no private key, PSK or ciphertext is in this read.
+// overlaps) and the two current tunnel public keys. Each tunnel key comes with two signatures: the identity's over
+// the key (the binding), and the key's own over the identity (the holder proof). The first says that the identity
+// chose the key, the second that it holds it. Public keys and signatures only: no private key, PSK or ciphertext is
+// in this read.
 
 // Signature labels, which keep each signed type apart. Every signature an identity key makes for whalenet is over
 // label || 0x00 || payload, so no signed object can be replayed as another type.
 const (
 	LabelTunnelBinding = "whalenet-v1/tunnel-binding"
+	// LabelTunnelHolder is the one label a tunnel key signs under, and no identity key ever does.
+	LabelTunnelHolder = "whalenet-v1/tunnel-holder"
 	// ReservedPrefix is the prefix only whalenet objects may carry. Every other signer on the same keys
 	// refuses bytes that begin with it (idkey.SignStatement pins that refusal).
 	ReservedPrefix = "whalenet-v1/"
@@ -58,13 +64,22 @@ func BindingPayload(identity Digest, tunnelKey [KeySize]byte) []byte {
 // VerifyBinding checks a tunnel binding (ECDSA P-256 over SHA-256, ASN.1) against any of the identity keys,
 // which are the chain's head and, during an overlap, the previous head.
 func VerifyBinding(keys []*ecdsa.PublicKey, identity Digest, tunnelKey [KeySize]byte, sig []byte) bool {
-	sum := sha256.Sum256(SignedBytes(LabelTunnelBinding, BindingPayload(identity, tunnelKey)))
-	for _, k := range keys {
-		if k != nil && ecdsa.VerifyASN1(k, sum[:], sig) {
-			return true
-		}
+	return verifyAny(keys, SignedBytes(LabelTunnelBinding, BindingPayload(identity, tunnelKey)), sig)
+}
+
+// ProveHolder signs, with the tunnel private key itself, that whoever has this identity holds the key. Anybody can
+// name a public key; only its holder can make this.
+func ProveHolder(tunnelPrivate [KeySize]byte, identity Digest) ([]byte, error) {
+	pub, err := PublicKey(tunnelPrivate)
+	if err != nil {
+		return nil, err
 	}
-	return false
+	return xeddsa.Sign(tunnelPrivate, SignedBytes(LabelTunnelHolder, BindingPayload(identity, pub)))
+}
+
+// VerifyHolder checks what ProveHolder made, from the tunnel public key alone.
+func VerifyHolder(identity Digest, tunnelKey [KeySize]byte, proof []byte) bool {
+	return xeddsa.Verify(tunnelKey, SignedBytes(LabelTunnelHolder, BindingPayload(identity, tunnelKey)), proof)
 }
 
 // PairTag is H = SHA-256("whalenet-relay-v1" || Ilo || Ihi), with the two digests ordered bytewise. Everyone
@@ -120,11 +135,13 @@ type Pair struct {
 	Sides [2]Side
 }
 
-// List is a validated pair list. Rejected counts the entries refused (a bad encoding or a binding that does
-// not verify): each is skipped on its own, so one bad row never costs the relay the rest of the list.
+// List is a validated pair list. Rejected counts the entries refused (a bad encoding, or a binding or holder proof
+// that does not verify): each is skipped on its own, so one bad row never costs the relay the rest of the list.
+// SharedKeys counts the tunnel keys that more than one identity names, in refused rows too.
 type List struct {
-	Pairs    []Pair
-	Rejected int
+	Pairs      []Pair
+	Rejected   int
+	SharedKeys int
 }
 
 // wire forms, as the plane serves them.
@@ -143,6 +160,7 @@ type sideJSON struct {
 	IdentityKeys []string `json:"identity_keys"` // base64 DER SPKI: the head, then the previous head
 	TunnelKey    string   `json:"tunnel_key"`    // base64, 32 bytes
 	Binding      string   `json:"binding"`       // base64 ASN.1 ECDSA signature
+	Holder       string   `json:"holder"`        // base64 XEdDSA signature by the tunnel key
 }
 
 // ParseList validates a pair list. A list that is not JSON, or of an unknown version, is an error (the
@@ -157,9 +175,20 @@ func ParseList(b []byte) (*List, error) {
 	}
 	out := &List{}
 	seen := map[[32]byte]bool{}
+	namedBy, shared := map[[KeySize]byte]Digest{}, map[[KeySize]byte]bool{}
 	for _, p := range in.Pairs {
 		a, errA := parseSide(p.A)
 		b, errB := parseSide(p.B)
+		for _, s := range []Side{a, b} {
+			if s.TunnelKey == ([KeySize]byte{}) {
+				continue // it did not read
+			}
+			if first, ok := namedBy[s.TunnelKey]; !ok {
+				namedBy[s.TunnelKey] = s.Identity
+			} else if first != s.Identity {
+				shared[s.TunnelKey] = true
+			}
+		}
 		if errA != nil || errB != nil || a.Identity == b.Identity || a.TunnelKey == b.TunnelKey {
 			out.Rejected++
 			continue
@@ -175,6 +204,7 @@ func ParseList(b []byte) (*List, error) {
 		seen[tag] = true
 		out.Pairs = append(out.Pairs, Pair{Tag: tag, Sides: [2]Side{a, b}})
 	}
+	out.SharedKeys = len(shared)
 	return out, nil
 }
 
@@ -186,6 +216,7 @@ func decodeB64(s string) ([]byte, error) {
 	return base64.RawURLEncoding.DecodeString(strings.TrimRight(s, "="))
 }
 
+// parseSide reads one side. With an error, what was read before it is still in the answer.
 func parseSide(s sideJSON) (Side, error) {
 	var out Side
 	d, err := hex.DecodeString(strings.TrimSpace(s.Identity))
@@ -224,11 +255,15 @@ func parseSide(s sideJSON) (Side, error) {
 	if err != nil || !VerifyBinding(out.Keys, out.Identity, out.TunnelKey, sig) {
 		return out, errors.New("binding")
 	}
+	proof, err := decodeB64(s.Holder)
+	if err != nil || !VerifyHolder(out.Identity, out.TunnelKey, proof) {
+		return out, errors.New("holder proof")
+	}
 	return out, nil
 }
 
 // MarshalSide is the plane's wire form of one side, for tests and for the plane's own writer.
-func MarshalSide(identity Digest, identityKeysDER [][]byte, tunnelKey [KeySize]byte, binding []byte) json.RawMessage {
+func MarshalSide(identity Digest, identityKeysDER [][]byte, tunnelKey [KeySize]byte, binding, holder []byte) json.RawMessage {
 	keys := make([]string, len(identityKeysDER))
 	for i, k := range identityKeysDER {
 		keys[i] = base64.StdEncoding.EncodeToString(k)
@@ -238,6 +273,7 @@ func MarshalSide(identity Digest, identityKeysDER [][]byte, tunnelKey [KeySize]b
 		IdentityKeys: keys,
 		TunnelKey:    base64.StdEncoding.EncodeToString(tunnelKey[:]),
 		Binding:      base64.StdEncoding.EncodeToString(binding),
+		Holder:       base64.StdEncoding.EncodeToString(holder),
 	})
 	return b
 }

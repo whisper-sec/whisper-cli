@@ -6,7 +6,6 @@ package fleetdns
 import (
 	"errors"
 	"fmt"
-	"net"
 	"sort"
 	"strings"
 )
@@ -26,10 +25,11 @@ import (
 //  2. The install never overwrites a route it did not create. Ours carry a marker; anything
 //     without it is somebody else's.
 //
-// The route stays while the service is installed, so with the CLI stopped a fleet lookup fails
-// locally at a loopback port nothing holds, instead of going to the host's upstream resolver. It
-// goes when the node leaves the fleet, on the first read that names no fleet (a process that starts
-// after the node left finds what the last one installed), and when the service is uninstalled.
+// A route lives and ends with its listener. It is installed once the listener answers, and the
+// process that installed it removes it before it stops, when the listener fails, and when the node
+// leaves the fleet. A process that was killed cannot do that, so the next one to hold the claim
+// (claim.go) removes what it left before anything else, at the start of the service and so after
+// every restart of the machine. In between, `whale status` says that the names cannot be answered.
 
 // Marker is the tag every route this package creates carries (a comment in a resolver file, the
 // Comment of a policy rule), and the only thing that makes a route ours to replace or remove.
@@ -70,6 +70,8 @@ const (
 	StateUnsupported State = "unsupported"
 	// StateNeedsAdmin means the route needs administrator rights this process does not hold.
 	StateNeedsAdmin State = "needs-admin"
+	// StateNotAnswered means no process on this host answers the domain's names now.
+	StateNotAnswered State = "not-answered"
 	// StateFailed means writing the route failed; Note carries the reason.
 	StateFailed State = "failed"
 )
@@ -158,8 +160,8 @@ func Stale(domains []string, ev Evidence) []ExistingRoute {
 // half of each platform's Remove, so the rule is table-tested on every OS:
 //
 //   - evidence that could not be read removes nothing and is an error, never "there was none";
-//   - while another process still answers on the listener's address the routes are in use, so they
-//     are kept and the error says so. inUse is asked only when there is a route to remove;
+//   - while another whisper process serves the routes they are kept, and the error says so. inUse is
+//     nil for the holder of the claim, and is asked only when there is a route to remove;
 //   - one route that cannot be removed does not stop the others.
 func removeOurs(ev Evidence, inUse func() bool, remove func(domain string) error) ([]string, error) {
 	if ev.Unread != "" {
@@ -174,7 +176,7 @@ func removeOurs(ev Evidence, inUse func() bool, remove func(domain string) error
 		for _, r := range ours {
 			names = append(names, r.Domain)
 		}
-		return nil, fmt.Errorf("kept the name route for %s: %w", strings.Join(names, ", "), ErrListenerInUse)
+		return nil, fmt.Errorf("kept the name route for %s: %w", strings.Join(names, ", "), ErrServed)
 	}
 	var removed []string
 	var errs []error
@@ -186,28 +188,6 @@ func removeOurs(ev Evidence, inUse func() bool, remove func(domain string) error
 		removed = append(removed, r.Domain)
 	}
 	return removed, errors.Join(errs...)
-}
-
-// ErrListenerInUse is why a route of ours is kept: something still answers where it points.
-var ErrListenerInUse = errors.New("another process still answers on " + ListenAddr)
-
-// ListenerInUse reports whether something else holds the listener's address. This process must not
-// hold it itself. Whatever stops a bind counts as in use: a route is removed only when nothing can
-// be answering behind it.
-func ListenerInUse() bool { return addrInUse(ListenAddr) }
-
-func addrInUse(addr string) bool {
-	pc, err := net.ListenPacket("udp", addr)
-	if err != nil {
-		return true
-	}
-	defer func() { _ = pc.Close() }()
-	ln, err := net.Listen("tcp", addr)
-	if err != nil {
-		return true
-	}
-	_ = ln.Close()
-	return false
 }
 
 func norm(s string) string {

@@ -55,6 +55,55 @@ func TestPublicIsTheLongStandingValues(t *testing.T) {
 	}
 }
 
+// The NAT64 prefix and the AS number are the installation's own: stated or not known, never the
+// public installation's.
+func TestNAT64AndASNAreTheInstallationsOwn(t *testing.T) {
+	if p := Public(); p.NAT64.String() != "2a04:2a00:64::/96" || p.ASN != 219419 {
+		t.Fatalf("public = %v AS%d", p.NAT64, p.ASN)
+	}
+	small, err := Parse([]byte(smallDoc))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if small.NAT64.IsValid() || small.ASN != 64496 {
+		t.Fatalf("none stated: nat64 %v, AS%d; want none and AS64496", small.NAT64, small.ASN)
+	}
+	with := func(network string) string {
+		return "installation: { base_domain: example.net }\nnetwork: { agent_prefix: 2001:db8:a000::/35, " + network + " }\n"
+	}
+	got, err := Parse([]byte(with("asn: AS64497, nat64_prefix: \"2001:db8:64::/96\"")))
+	if err != nil || got.NAT64.String() != "2001:db8:64::/96" || got.ASN != 64497 {
+		t.Fatalf("stated: %+v %v", got, err)
+	}
+	for asn, want := range map[string]uint32{"64497": 64497, "as64497": 64497, "\"1.10\"": 65546, "example": 0, "-1": 0, "4294967296": 0} {
+		if got, err := Parse([]byte(with("asn: " + asn))); err != nil || got.ASN != want {
+			t.Errorf("asn %s reads as %d (%v), want %d", asn, got.ASN, err, want)
+		}
+	}
+	for _, bad := range []string{"2001:db8:64::/64", "2001:db8:64:0:100::/96", "2001:db8:a000:64::/96", "::ffff:0:0/96", "none"} {
+		if _, err := Parse([]byte(with("nat64_prefix: \"" + bad + "\""))); err == nil || !strings.Contains(err.Error(), "nat64_prefix") {
+			t.Errorf("nat64_prefix %s: %v, want a refusal that names the key", bad, err)
+		}
+	}
+}
+
+// A public document saved before the key existed keeps the public NAT64.
+func TestAnOlderPublicDocumentKeepsItsNAT64(t *testing.T) {
+	var older []string
+	for _, line := range strings.Split(publicDoc, "\n") {
+		if !strings.Contains(line, "nat64_prefix") {
+			older = append(older, line)
+		}
+	}
+	got, err := Parse([]byte(strings.Join(older, "\n")))
+	if err != nil || !got.IsPublic() || got.NAT64 != Public().NAT64 {
+		t.Fatalf("%+v %v", got, err)
+	}
+	if got.ASN = 0; !got.Same(Public()) || !Public().Same(got) {
+		t.Fatal("an older copy of the public document counts as another installation")
+	}
+}
+
 // publicDoc is the public installation document as the server ships it, comments dropped.
 // A private test holds this copy to the server's own file; here it must parse to exactly
 // Public(), and count as public.
@@ -68,6 +117,7 @@ network:
   asn: 219419
   agent_prefix: 2a04:2a01::/32
   infra_prefix: 2a04:2a00::/32
+  nat64_prefix: 2a04:2a00:64::/96
   upstreams:
     - "[2a04:2a00::53]:53"
     - "[2606:4700:4700::1111]:53"
@@ -417,6 +467,142 @@ func assertRefusedDocument(t *testing.T, path, want string) {
 	}
 }
 
+// A key goes to the installation's own names and addresses, and to this machine. The public installation, whose services
+// have several domains, refuses none.
+func TestACredentialStaysInItsInstallation(t *testing.T) {
+	inst, err := Parse([]byte(`installation: { name: lab, base_domain: example.net }
+network: { agent_prefix: 2001:db8:a000::/35, infra_prefix: 2001:db8:f000::/36 }
+dns: { nameservers: [ns1.example.org] }
+hosts: { rdap: whois.example.com, doh: resolver.example.com }
+`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for host, own := range map[string]bool{
+		"example.net": true, "API.Example.NET.": true, "ns1.example.org": true, "whois.example.com": true,
+		"resolver.example.com": true, "2001:db8:a000::1": true, "[2001:db8:f000::53]": true,
+		"localhost": true, "127.0.0.1": true, "::1": true,
+		"notexample.net": false, "example.org": false, "ns1.whisper.online": false, "2001:db8:1::1": false, "192.0.2.1": false,
+	} {
+		if inst.Owns(host) != own {
+			t.Errorf("Owns(%s) = %v, want %v", host, !own, own)
+		}
+		err := inst.Refuses(host)
+		if (err == nil) != own {
+			t.Errorf("Refuses(%s) = %v, want a refusal: %v", host, err, !own)
+		}
+		if err != nil && (!errors.Is(err, ErrOutside) || !strings.Contains(err.Error(), "installation lab, whose first server is ns1.example.org")) {
+			t.Errorf("Refuses(%s) = %v, want one that names the installation", host, err)
+		}
+	}
+	if err := Public().Refuses("files.example.org"); err != nil {
+		t.Errorf("the public installation refuses a host: %v", err)
+	}
+}
+
+// While a configured document is refused, the public installation stands in for it and gets no key: only this machine does.
+func TestAStandInGetsNoCredential(t *testing.T) {
+	in := InProfile(filepath.Join(t.TempDir(), "absent.yaml"))
+	if in.Warning != "" || in.Refuses("ns1.whisper.online") != nil {
+		t.Fatalf("an account with no document is in the public installation: %+v", in)
+	}
+	bad := filepath.Join(t.TempDir(), "bad.yaml")
+	if err := os.WriteFile(bad, []byte("installation: { name: lab }\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	in = InProfile(bad)
+	if in.Owns("ns1.whisper.online") || in.Owns("2a04:2a01::1") || !in.Owns("localhost") { // agent block: the public one, not the stand-in's
+		t.Errorf("the stand-in owns more than this machine: %+v", in)
+	}
+	if err := in.Refuses("ns1.whisper.online"); !errors.Is(err, ErrOutside) || !strings.Contains(err.Error(), "base_domain is required") {
+		t.Errorf("refusal = %v, want one that says what is wrong with the document", err)
+	}
+	if err := in.Refuses("localhost"); err != nil {
+		t.Errorf("this machine is refused: %v", err)
+	}
+}
+
+// Document names the file an account chose itself, by the environment or by enrolment, and nothing else.
+func TestDocumentIsTheAccountsOwnChoice(t *testing.T) {
+	doc := filepath.Join(t.TempDir(), "my lab.yaml")
+	if err := os.WriteFile(doc, []byte(smallDoc), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for how, c := range map[string]struct {
+		inst Installation
+		want string
+	}{
+		"environment": {resolve(doc, "", ""), doc},
+		"enrolment":   {InProfile(doc), doc},
+		"managed":     {resolve("", "", doc), ""},
+		"public":      {Public(), ""},
+	} {
+		if got := c.inst.Document(); got != c.want {
+			t.Errorf("%s: document %q, want %q", how, got, c.want)
+		}
+	}
+}
+
+// Every key that is there and wrong is refused by its own name.
+func TestARefusalNamesTheKey(t *testing.T) {
+	for _, c := range []struct{ network, rest, want string }{
+		{"service_prefix: banana", "", "network.service_prefix"},
+		{"infra_prefix: banana", "", "network.infra_prefix"},
+		{"nat64_prefix: banana", "", "network.nat64_prefix"},
+		{"asn: 1", "hosts: { rdap: nodot }", "hosts.rdap"},
+		{"asn: 1", "hosts: { doh: -bad.example.net }", "hosts.doh"},
+		{"asn: 1", "hosts: { doh: \"a b.example.net\" }", "hosts.doh"},
+		{"asn: 1", "dns: { nameservers: [{ name: a..example.net }] }", "dns.nameservers"},
+	} {
+		doc := "installation: { base_domain: example.net }\nnetwork: { agent_prefix: 2001:db8:a000::/35, " + c.network + " }\n" + c.rest + "\n"
+		if _, err := Parse([]byte(doc)); err == nil || !strings.Contains(err.Error(), c.want) {
+			t.Errorf("%s %s: %v, want a refusal that names %s", c.network, c.rest, err, c.want)
+		}
+	}
+	// A nameserver without a name is passed over, and an asdot number that is none is not known.
+	inst, err := Parse([]byte("installation: { base_domain: example.net }\nnetwork: { agent_prefix: 2001:db8:a000::/35, asn: \"1.x\" }\ndns: { nameservers: [{ v4: [] }] }\n"))
+	if err != nil || inst.ASN != 0 || inst.Backend() != "ns1.example.net" {
+		t.Errorf("%+v %v", inst, err)
+	}
+}
+
+// Nothing is stated, nothing is made up: the zero installation has no backend and reserves nothing.
+func TestTheZeroInstallationHasNothing(t *testing.T) {
+	var none Installation
+	if none.Backend() != "" || len(none.Backends()) != 0 || len(none.ReservedPrefixes()) != 0 || none.IsPublic() {
+		t.Fatalf("backend %q, reserved %v", none.Backend(), none.ReservedPrefixes())
+	}
+}
+
+// A document that cannot be written is an error, and leaves no half-written file behind.
+func TestSaveSaysWhenItCannotWrite(t *testing.T) {
+	testenv.HermeticHome(t)
+	if _, err := Save([]byte(smallDoc + "#" + strings.Repeat("x", maxDocBytes))); err == nil || !strings.Contains(err.Error(), "larger than") {
+		t.Errorf("an oversized document: %v", err)
+	}
+	// A folder that is not empty stands where the file goes: it can be neither replaced nor removed.
+	if err := os.MkdirAll(filepath.Join(UserFile(), "in-the-way"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	for _, doc := range []string{smallDoc, PublicName} {
+		if _, err := Save([]byte(doc)); err == nil {
+			t.Errorf("Save(%.20q) reports success", doc)
+		}
+	}
+	left, err := os.ReadDir(filepath.Dir(UserFile()))
+	if err != nil || len(left) != 1 {
+		t.Errorf("left behind: %v %v", left, err)
+	}
+}
+
+// With no home folder known, the enrolment file is looked for below the current one.
+func TestUserFileWithoutAHome(t *testing.T) {
+	testenv.NoHome(t)
+	if got, want := UserFile(), filepath.Join(".config", "whisper", "installation.yaml"); got != want {
+		t.Errorf("user file = %s, want %s", got, want)
+	}
+}
+
 // The rule for where a key may go: nowhere outside the installation it belongs to.
 func TestWhereAKeyMayGo(t *testing.T) {
 	lab, err := Parse([]byte(smallDoc + "dns: { nameservers: [a.example.org] }\nhosts: { rdap: whois.example.org, doh: q.example.org }\n"))
@@ -426,7 +612,7 @@ func TestWhereAKeyMayGo(t *testing.T) {
 	refused := Public()
 	refused.Warning = "the env installation document was refused"
 	here := []string{"localhost", "127.0.0.1", "::1", "[::1]"}
-	public := []string{"whisper.online", "graph.whisper.online", "2a04:2a01::1", "2a04:2a00::53"}
+	public := []string{"whisper.online", "graph.whisper.online", "2a04:2a01::1", "2a04:2a00::53"} // agent block: the public installation's own
 	for _, c := range []struct {
 		name          string
 		inst          Installation

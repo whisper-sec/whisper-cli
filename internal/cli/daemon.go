@@ -84,6 +84,10 @@ var runConnectDaemon = func(p projcfg.Paths, cfg projcfg.Config, supervised bool
 		return nil // a live whisper proxy already answers there - nothing to do
 	}
 	cfg.Port = port
+	// The routes of a service that was killed go now, whatever the connect below runs into, and this
+	// daemon's own go with it.
+	whaleFleetNames.begin()
+	defer whaleFleetNames.end()
 
 	c, err := resolveClient(true, false)
 	if err != nil {

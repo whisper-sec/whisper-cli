@@ -96,7 +96,7 @@ type relayKey struct {
 
 type node struct {
 	tunnel   [KeySize]byte                   `relay:"public"`
-	identity Digest                          `relay:"digest"`
+	identity Digest                          `relay:"digest"`       // for the log; the last to name this key on the list
 	mac1     [blake2s.Size]byte              `relay:"public"`       // HASH(label || tunnel public key): public by construction
 	hello    map[[KeySize]byte][KeySize]byte `relay:"secret-hello"` // relay public key -> k
 	sources  map[netip.AddrPort]*source      `relay:"ref"`
@@ -306,6 +306,9 @@ func (r *Relay) deriveHelloKeys(n *node) {
 // SetList replaces the permitted pair list. Verified sources of a tunnel key that stays listed survive; a
 // tunnel key that leaves the list (a revocation, or a re-mint replacing it) loses its sources at once, and
 // a pair whose tunnel keys changed starts again with no commit.
+//
+// Two identities may name one tunnel key: a host that enrolled again with the key it had. ParseList has seen each
+// prove that it holds the key, so it is one node, and every pair of either keeps its own place, commits and indexes.
 func (r *Relay) SetList(now time.Time, l *List) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -318,17 +321,16 @@ func (r *Relay) SetList(now time.Time, l *List) {
 		for i, s := range p.Sides {
 			n := nodes[s.TunnelKey]
 			if n == nil {
-				if old := r.nodes[s.TunnelKey]; old != nil && old.identity == s.Identity {
-					n = old
-				} else {
-					n = &node{tunnel: s.TunnelKey, identity: s.Identity, mac1: mac1Key(s.TunnelKey), sources: map[netip.AddrPort]*source{}}
+				if n = r.nodes[s.TunnelKey]; n == nil {
+					n = &node{tunnel: s.TunnelKey, mac1: mac1Key(s.TunnelKey), sources: map[netip.AddrPort]*source{}}
 					r.deriveHelloKeys(n)
 				}
-				if n.identity != s.Identity || len(n.hello) == 0 {
+				if len(n.hello) == 0 {
 					ok = false
 					break
 				}
 			}
+			n.identity = s.Identity
 			ns[i] = n
 		}
 		if !ok {
@@ -378,7 +380,7 @@ func (r *Relay) SetList(now time.Time, l *List) {
 	}
 	r.listAt = now
 	r.listRejected = rejected
-	r.metrics.setList(len(pairs), rejected, shared)
+	r.metrics.setList(len(pairs), rejected, shared, l.SharedKeys)
 }
 
 // forgetPair drops the per-pair state: its pending initiations, its indices and its forward limits.

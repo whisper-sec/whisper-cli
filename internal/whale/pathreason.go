@@ -72,6 +72,11 @@ type PunchEvidence struct {
 	// not it named this peer. A tunnel with none (an installed service publishes under its own home)
 	// cannot say which path carried the probe, and that is said rather than guessed.
 	Published bool
+	// PSK is what the pair's pre-shared key is doing, as the tunnel says it; "" from one that does not.
+	PSK string
+	// Relay is the relay that carries the peer, and RelayUnstable the ones it passes over for now.
+	Relay         string
+	RelayUnstable []string
 }
 
 // InFlight reports whether a traversal is running for this peer right now, which is the ONLY
@@ -109,6 +114,10 @@ func EvidenceFor(rec wgtun.PathPeerRecord, age time.Duration, stale bool) PunchE
 		Epoch:      rec.RouteEpoch,
 		Unverified: rec.Promoted && rec.RouteEpoch == 0,
 		Published:  true,
+		PSK:        rec.PSK,
+
+		Relay:         rec.Relay,
+		RelayUnstable: rec.RelayUnstable,
 	}
 }
 
@@ -144,6 +153,10 @@ func ReasonFor(o Observation) string {
 	stale := ""
 	if e.Stale && e.Found {
 		stale = fmt.Sprintf("this reading is %s old, so it may no longer be true: ", roundAge(e.Age))
+	}
+	if o.Direct && DirectPathAvailable && e.Relay != "" {
+		return stale + "relayed-ciphertext via " + e.Relay + ": the session is between the two nodes, and the relay " +
+			"has no key for it"
 	}
 	if o.Direct && DirectPathAvailable {
 		via := ""

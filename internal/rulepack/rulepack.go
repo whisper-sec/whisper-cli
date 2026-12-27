@@ -52,6 +52,7 @@ package rulepack
 
 import (
 	"bytes"
+	"compress/gzip"
 	"crypto/ed25519"
 	"crypto/sha256"
 	"encoding/base64"
@@ -59,6 +60,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path"
 	"path/filepath"
@@ -94,6 +96,13 @@ const (
 	floorPrefix    = "FLOOR."
 	floorFormat    = "whisper.rulepack.floor/1"
 	maxAccountLen  = 128
+
+	// MaxPublishBytes is the longest envelope the control plane takes: a publish
+	// has to pass its front door's request body.
+	MaxPublishBytes = 224 << 10
+	// gzipMark goes in front of a file that travels compressed. No base64 alphabet
+	// has a colon, so it is never read as content.
+	gzipMark = "gz:"
 )
 
 // Errors a caller can branch on.
@@ -140,7 +149,7 @@ type Envelope struct {
 	Manifest string            `json:"manifest"`
 	KeyID    string            `json:"key_id"`
 	Sig      string            `json:"sig"`
-	Files    map[string]string `json:"files"` // path -> base64(std) content
+	Files    map[string]string `json:"files"` // path -> base64(std) content, or gzipMark and base64 of its gzip
 }
 
 // Pack is a verified pack, ready to install.
@@ -233,7 +242,7 @@ func Sign(r Release, files map[string][]byte, priv ed25519.PrivateKey) ([]byte, 
 		total += int64(len(b))
 		sum := sha256.Sum256(b)
 		m.Files = append(m.Files, FileEntry{Path: clean, Size: int64(len(b)), SHA256: hex.EncodeToString(sum[:])})
-		enc[clean] = base64.StdEncoding.EncodeToString(b)
+		enc[clean] = encodeFile(b)
 	}
 	if total > MaxTotalBytes {
 		return nil, fmt.Errorf("%w: %d bytes in total (cap %d)", ErrMalformed, total, MaxTotalBytes)
@@ -333,7 +342,7 @@ func Verify(raw []byte, trusted TrustedKeys) (*Pack, error) {
 		if !ok {
 			return nil, fmt.Errorf("%w: %s is in the manifest but not carried", ErrMalformed, clean)
 		}
-		b, err := decodeB64(enc)
+		b, err := decodeFile(enc, fe.Size)
 		if err != nil {
 			return nil, fmt.Errorf("%w: %s: %v", ErrMalformed, clean, err)
 		}
@@ -409,6 +418,40 @@ func decodeManifest(mb []byte) (Manifest, error) {
 		return Manifest{}, fmt.Errorf("%w: %d files (want 1..%d)", ErrMalformed, len(m.Files), MaxFiles)
 	}
 	return m, nil
+}
+
+// encodeFile is a file as it travels: compressed when that is shorter. The
+// manifest names the size and digest of the file itself, so how it travels is not
+// part of what is signed.
+func encodeFile(b []byte) string {
+	plain := base64.StdEncoding.EncodeToString(b)
+	var buf bytes.Buffer
+	z, _ := gzip.NewWriterLevel(&buf, gzip.BestCompression)
+	if _, err := z.Write(b); err != nil || z.Close() != nil {
+		return plain
+	}
+	if packed := gzipMark + base64.StdEncoding.EncodeToString(buf.Bytes()); len(packed) < len(plain) {
+		return packed
+	}
+	return plain
+}
+
+// decodeFile reads a file back. A compressed one is read no further than one byte
+// past the size its manifest gives, so a small envelope cannot fill the memory.
+func decodeFile(s string, size int64) ([]byte, error) {
+	packed, ok := strings.CutPrefix(s, gzipMark)
+	if !ok {
+		return decodeB64(s)
+	}
+	raw, err := decodeB64(packed)
+	if err != nil {
+		return nil, err
+	}
+	z, err := gzip.NewReader(bytes.NewReader(raw))
+	if err != nil {
+		return nil, err
+	}
+	return io.ReadAll(io.LimitReader(z, size+1))
 }
 
 // decodeB64 accepts standard or URL-safe base64, padded or not (liberal in

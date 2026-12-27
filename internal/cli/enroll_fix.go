@@ -251,7 +251,7 @@ func publicationRefusal(p enrollPlan, verdict, serverReason string) *enrollRefus
 		return &enrollRefusal{Class: refuseRetryable, Code: "withdrawn", ServerReason: serverReason,
 			Reason: who + " is still listed but is no longer served; it was released or withdrawn. " +
 				"Look again in a few minutes in case it is still converging.",
-			Action: "whisper kill " + pasteWord(sel) + " --revoke"}
+			Action: "whisper kill " + pasteAgent(sel, p.Address) + " --revoke"}
 	case pubRepairable:
 		r := &enrollRefusal{Class: refuseAction, Code: "repairable", ServerReason: serverReason,
 			Reason: who + " is still yours but is not being served."}
@@ -732,7 +732,7 @@ func serviceNote(agent string) string {
 	}
 	sel := pastePlaceholder("agent")
 	if agent != "" && agent == stripHidden(agent) {
-		sel = pasteWord(agent)
+		sel = pasteAgent(agent)
 	}
 	return "This host's connection also runs as a system service, which keeps its own binding; this " +
 		"fix changes only yours. To point the service at this identity afterwards, run: " +
@@ -752,7 +752,7 @@ func nameArg(n string) string {
 	if n == "" || n != stripHidden(n) {
 		return ""
 	}
-	return " --name " + pasteWord(n)
+	return " --name " + pasteName(n, "name")
 }
 
 // refusalPlan is the plan shown beside a refusal that stopped before a decision: the name and

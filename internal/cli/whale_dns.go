@@ -69,7 +69,10 @@ func newWhaleDNSStatusCmd() *cobra.Command {
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			cx, cancel := ctx()
 			defer cancel()
-			st := loadResolverState()
+			st, err := loadResolverState()
+			if err != nil {
+				return err
+			}
 			view := map[string]any{
 				"applied":     st.Mode != "" || st.ResolverIP != "" || st.DoHURL != "",
 				"mode":        st.Mode,
@@ -277,7 +280,10 @@ func whaleResolverAddr(flag string) (string, string) {
 	if s := strings.TrimSpace(flag); s != "" {
 		return withDNSPort(s), "--server"
 	}
-	if st := loadResolverState(); st.ResolverIP != "" {
+	none := "no Whisper profile applied on this host"
+	if st, err := loadResolverState(); err != nil {
+		none = "the saved Whisper profile cannot be used (see `whisper resolver --print`)"
+	} else if st.ResolverIP != "" {
 		return withDNSPort(st.ResolverIP), "the Whisper resolver this host applied"
 	}
 	if cfg, err := dns.ClientConfigFromFile("/etc/resolv.conf"); err == nil && len(cfg.Servers) > 0 {
@@ -285,9 +291,9 @@ func whaleResolverAddr(flag string) (string, string) {
 		if port == "" {
 			port = "53"
 		}
-		return net.JoinHostPort(cfg.Servers[0], port), "the system resolver, no Whisper profile applied on this host"
+		return net.JoinHostPort(cfg.Servers[0], port), "the system resolver, " + none
 	}
-	return "1.1.1.1:53", "a public resolver, no Whisper profile and no system resolver found"
+	return "1.1.1.1:53", "a public resolver, no system resolver found, " + none
 }
 
 func withDNSPort(s string) string {

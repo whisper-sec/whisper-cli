@@ -85,6 +85,12 @@ func carryInstallation(inst instcfg.Installation, dir string) error {
 	if src := inst.Document(); src != "" {
 		doc, err := secfile.ReadFileTrusted(src)
 		if err == nil {
+			// What is written is what was looked at: the file is its owner's, who can change it in between.
+			if now, perr := instcfg.Parse(doc); perr != nil || !now.Same(inst) {
+				err = fmt.Errorf("%s changed while it was read", src)
+			}
+		}
+		if err == nil {
 			err = secfile.MkdirAllMachine(dir)
 		}
 		if err == nil {

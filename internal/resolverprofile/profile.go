@@ -326,7 +326,12 @@ type Rendered struct {
 
 // Render turns the profile into the exact plan for p.OS given the host facts.
 // Pure - no I/O, fully table-testable; this IS what --print shows.
+//
+// A profile with a value that Check refuses renders no step at all, neither to apply nor to revert.
 func (p Profile) Render(h Host) Rendered {
+	if err := p.Check(); err != nil {
+		return Rendered{OS: p.OS, Mode: p.Mode, Summary: "nothing to run: " + err.Error()}
+	}
 	switch p.OS {
 	case "windows":
 		return p.renderWindows()
@@ -810,7 +815,7 @@ func (p Profile) renderWindows() Rendered {
 	tpl := psQuote(p.DohTemplate)
 	r.Summary = "register the Whisper DoH template for " + dohHost + " and route DNS through it via an NRPT rule (encrypted, no adapter rewrite)"
 	r.Apply = []Step{
-		{Shell: "$ips = @((Resolve-DnsName " + dohHost + " -Type A -ErrorAction SilentlyContinue).IPAddress) + @((Resolve-DnsName " + dohHost + " -Type AAAA -ErrorAction SilentlyContinue).IPAddress) | Where-Object { $_ }"},
+		{Shell: "$ips = @((Resolve-DnsName " + psQuote(dohHost) + " -Type A -ErrorAction SilentlyContinue).IPAddress) + @((Resolve-DnsName " + psQuote(dohHost) + " -Type AAAA -ErrorAction SilentlyContinue).IPAddress) | Where-Object { $_ }"},
 		{Shell: "foreach ($srv in $ips) { Add-DnsClientDohServerAddress -ServerAddress $srv -DohTemplate " + tpl + " -AllowFallbackToUdp $false -AutoUpgrade $true -ErrorAction SilentlyContinue | Out-Null }"},
 		// Add-DnsClientNrptRule never replaces a rule, it adds another one beside it, so
 		// running `whisper resolver` twice left two identical "." rules on the machine
@@ -891,12 +896,16 @@ func (p Profile) renderDarwin() Rendered {
 			r.Revert = []Step{darwinNetRestore()}
 			return r
 		}
+		quoted := make([]string, 0, len(ips))
+		for _, ip := range ips {
+			quoted = append(quoted, shQuote(ip))
+		}
 		// networksetup is the ONE truly no-GUI macOS path (supported write, takes
 		// effect immediately, per network service).
 		r.Summary = "point every macOS network service at your dedicated Whisper resolver " + resolverLabel(ips) + " (networksetup - no GUI approval)"
 		r.Apply = []Step{
 			darwinNetCapture(),
-			{Shell: `( ` + darwinServices + ` | while IFS= read -r s; do networksetup -setdnsservers "$s" ` + strings.Join(ips, " ") + ` || exit 1; done ) || exit 1`},
+			{Shell: `( ` + darwinServices + ` | while IFS= read -r s; do networksetup -setdnsservers "$s" ` + strings.Join(quoted, " ") + ` || exit 1; done ) || exit 1`},
 		}
 		r.Apply = append(r.Apply, p.darwinSearchApply()...)
 		r.Revert = []Step{darwinNetRestore(), darwinUnrecordedRevert(ips)}

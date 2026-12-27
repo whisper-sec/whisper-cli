@@ -52,6 +52,9 @@ func newRulePackCmd() *cobra.Command {
 			"number when it runs the same rules.\n\n" +
 			"  whisper rulepack keygen --out rulepack.key     make a signing key, print the DNS record\n" +
 			"  whisper rulepack sign ./pack --account {tenant}  sign a directory into pack.json\n\n" +
+			"  whisper rulepack register {public-key}         let that key publish for your account\n" +
+			"  whisper rulepack publish pack.json             hand the pack to your sensors\n" +
+			"  whisper rulepack hosts                         which hosts run it, and which do not\n\n" +
 			"The key never leaves your machine. Sensors trust it through the\n" +
 			"_whisper-rulepack TXT record keygen prints (published in your DNSSEC-signed zone),\n" +
 			"or through \"sensor\":{\"rulepack\":{\"keys\":[...]}} in their config.\n\n" +
@@ -59,6 +62,8 @@ func newRulePackCmd() *cobra.Command {
 			"\"sensor\":{\"rulepack\":{\"enabled\":true,\"keys\":[...]}} (or \"zone\" in place of \"keys\").",
 	}
 	cmd.AddCommand(newRulePackKeygenCmd(), newRulePackSignCmd())
+	addRuleChannelCmds(cmd, ruleChannel{kind: "rulepack", what: "rule pack",
+		waitNote: "An agent whose sensor has\nnever asked is shown and not counted, because it may have no sensor."})
 	return asParent(cmd)
 }
 
@@ -178,6 +183,9 @@ func runRulePackSign(w io.Writer, dir, keyPath, out string, r rulepack.Release) 
 	raw, err := rulepack.Sign(r, files, priv)
 	if err != nil {
 		return err
+	}
+	if len(raw) > rulepack.MaxPublishBytes {
+		return fmt.Errorf("the signed pack is %d bytes and the control plane takes at most %d; leave out rules that ship with the sensor", len(raw), rulepack.MaxPublishBytes)
 	}
 	if err := os.WriteFile(out, raw, 0o644); err != nil {
 		return err

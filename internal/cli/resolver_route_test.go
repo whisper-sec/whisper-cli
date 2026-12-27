@@ -62,7 +62,7 @@ func TestResolverRoute_ShadowedNeverClaimsSuccess(t *testing.T) {
 		t.Fatalf("a shadowed apply exits non-zero so scripts notice, got %v", err)
 	}
 	// The state is kept so --off can still revert and revoke what was applied.
-	if st := loadResolverState(); st.AppliedAt == "" || st.Token == "" {
+	if st, lerr := loadResolverState(); lerr != nil || st.AppliedAt == "" || st.Token == "" {
 		t.Fatalf("state must be saved for --off: %+v", st)
 	}
 }

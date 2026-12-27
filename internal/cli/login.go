@@ -47,14 +47,16 @@ func newLoginCmd() *cobra.Command {
 			"device flow, RFC 8628) - or paste an API key instead, which you can get at\n" +
 			client.APIKeysURL + " for the public installation. Pass the key as an argument to skip\n" +
 			"the prompt entirely. The key is saved to the key file (mode 600) so every later\n" +
-			"command uses it with no further config, then verified with a quick op:list.\n\n" +
+			"command uses it with no further config, then verified with a quick op:list. When another\n" +
+			"key is saved there, that one is first kept beside it, in key.replaced (one copy, the last\n" +
+			"key that was replaced).\n\n" +
 			"  whisper login                 # press Enter to sign in via browser, or paste a key\n" +
 			"  whisper login {key}           # save a key non-interactively\n" +
 			"  whisper login -               # read the key from stdin (keeps it off the command line)\n" +
 			"  whisper login --web           # force the browser device flow (no prompt)\n" +
 			"  whisper login --manual        # force the manual key prompt\n\n" +
 			"On macOS, --keychain keeps the key in your login keychain instead of the key file,\n" +
-			"and removes the key file once the keychain holds the key. That keeps it encrypted at\n" +
+			"and removes the key file, and key.replaced, once the keychain holds the key. That keeps it encrypted at\n" +
 			"rest; like the key file, any program running as you can still read it (through\n" +
 			"/usr/bin/security), with no prompt. If the keychain will not take the key, it goes to\n" +
 			"the key file and login says so. --migrate moves a key file you already have into the\n" +
@@ -101,9 +103,9 @@ func newLoginCmd() *cobra.Command {
 					if err != nil {
 						return err
 					}
-					return saveAndVerify(k)
+					return saveGivenKey(k)
 				}
-				return saveAndVerify(strings.TrimSpace(args[0]))
+				return saveGivenKey(strings.TrimSpace(args[0]))
 			}
 
 			// 2) --web forces the device flow even with no TTY (e.g. paste the URL by hand).
@@ -124,7 +126,7 @@ func newLoginCmd() *cobra.Command {
 				if err != nil {
 					return err
 				}
-				return saveAndVerify(strings.TrimSpace(k))
+				return saveGivenKey(strings.TrimSpace(k))
 			}
 
 			// 4) Default interactive path: offer the browser sign-in, accept a pasted key.
@@ -142,7 +144,7 @@ func newLoginCmd() *cobra.Command {
 					return saveAndVerify(key)
 				}
 				// A pasted key -> the manual save+verify path.
-				return saveAndVerify(k)
+				return saveGivenKey(k)
 			}
 
 			// 5) No TTY and no key: a clear, helpful error (never an opaque hang).
@@ -306,10 +308,24 @@ func readKeyStdin(r io.Reader) (string, error) {
 	return "", usageErr("no key on stdin - usage: echo {key} | whisper login - (%s)", keyAdvice())
 }
 
-// saveAndVerify writes the key to the key file (mode 600), or with --keychain to the login
+// saveGivenKey is saveAndVerify for a key a person or a script gave us: a word that does not have
+// the form of a key is refused before anything is written, and it is not repeated, because it may
+// be a key with a mistake in it. A key the console just issued does not come through here.
+func saveGivenKey(key string) error {
+	if key != "" && !client.LooksLikeKey(key) {
+		return usageErr("that is not an API key, so nothing was changed (a key has 20 to 256 characters and no spaces, and usually begins with whisper_live_; %s)", keyAdvice())
+	}
+	return saveKey(key, false)
+}
+
+// saveAndVerify saves a key the console just issued. It is shown once, so it is saved even when
+// the key it replaces cannot be kept; the run says so.
+func saveAndVerify(key string) error { return saveKey(key, true) }
+
+// saveKey writes the key to the key file (mode 600), or with --keychain to the login
 // keychain, and verifies it with a quick op:list. A saved-but-unverified key is still saved
 // (fail-soft) - verification failure is reported but is not fatal.
-func saveAndVerify(key string) error {
+func saveKey(key string, issued bool) error {
 	if key == "" {
 		return usageErr("no key supplied - usage: whisper login <key> (%s)", keyAdvice())
 	}
@@ -336,6 +352,21 @@ func saveAndVerify(key string) error {
 		}
 	}
 	if !stored {
+		kept, err := "", error(nil)
+		if heldAgentKey(path) == "" { // an enrolled host's own agent key has its place in agent-key already
+			kept, err = client.KeepReplacedKey(path, key)
+		}
+		switch {
+		case err != nil && !issued:
+			return fmt.Errorf("another key is saved in %s and could not be kept, so it was not replaced: %w", path, err)
+		case err != nil:
+			fmt.Fprintf(os.Stderr, "whisper: another API key was saved here: it is replaced, and could not be kept: %v\n", err)
+		case kept != "":
+			fmt.Fprintf(os.Stderr, "whisper: another API key was saved here: it is kept in %s\n", kept)
+			if client.ReplacedKeyOpen(kept) {
+				fmt.Fprintf(os.Stderr, "whisper: other accounts may be able to read %s, and this run could not change that; remove it if you do not need it\n", kept)
+			}
+		}
 		if err := client.SaveKey(path, key); err != nil {
 			return fmt.Errorf("could not save the key to %s: %w", path, err)
 		}
@@ -375,15 +406,31 @@ var (
 // storeInKeychain writes key to the login keychain and, once it reads back, removes the key
 // file at path so the Mac holds the key in one place. It reports whether a file was removed.
 // A failed write leaves the earlier keychain item and the key file as they were. A key file
-// that cannot be removed is an error: the point is that it is gone.
+// that cannot be removed is an error: the point is that it is gone. For the same reason another
+// key that was here is replaced without a copy, and a copy of an earlier one goes; the run says both.
 func storeInKeychain(key, path string) (bool, error) {
 	cx, cancel := context.WithTimeout(context.Background(), keychainCallBudget)
 	defer cancel()
 	defer client.ForgetKeychainRead()
+	item, _ := loginKeychain().Read(cx)
+	file, _ := secfile.ReadFileTrusted(path)
 	if err := loginKeychain().Write(cx, key); err != nil {
 		return false, fmt.Errorf("could not keep the key in your login keychain: %w", err)
 	}
-	switch err := os.Remove(path); {
+	for _, old := range []string{item, strings.TrimSpace(string(file))} {
+		if old != key && client.LooksLikeKey(old) {
+			fmt.Fprintln(os.Stderr, "whisper: another API key was saved here: it is replaced, and no copy of it is kept")
+			break
+		}
+	}
+	copied := client.ReplacedKeyFile(path)
+	switch err := secfile.Remove(copied); {
+	case err == nil:
+		fmt.Fprintf(os.Stderr, "whisper: removed %s, a key that was replaced before\n", copied)
+	case !errors.Is(err, os.ErrNotExist):
+		return false, fmt.Errorf("the key is in your login keychain, but an earlier one in %s could not be removed: %w", copied, err)
+	}
+	switch err := secfile.Remove(path); {
 	case err == nil:
 		return true, nil
 	case errors.Is(err, os.ErrNotExist):

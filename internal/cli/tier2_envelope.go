@@ -4,10 +4,10 @@
 package cli
 
 import (
-	"net/netip"
 	"strings"
 
 	"github.com/whisper-sec/whisper-cli/internal/client"
+	"github.com/whisper-sec/whisper-cli/internal/resolverprofile"
 )
 
 // tier2_envelope.go - the Tier-2 slice of the op:register / op:identity result envelope.
@@ -47,21 +47,23 @@ func (t tier2Endpoints) empty() bool { return t.DoHURL == "" && t.ResolverIP == 
 // tier2FromRecord reads the Tier-2 fields from one column-keyed record of an op:register or
 // op:identity result. Liberal in what it accepts (a missing column, a null cell, surrounding
 // whitespace) and conservative in what it hands on: a doh_url that is not an https URL or a
-// resolver_ip that is not a real IP literal is dropped to "" (fail-soft to the DoH fallback)
-// rather than propagated into an OS resolver profile. A nil record yields the zero value.
+// resolver_ip that is not a plain IP literal (resolverprofile.CheckValues) is dropped to ""
+// (fail-soft to the DoH fallback) rather than propagated into an OS resolver profile. A nil record yields the zero value.
 func tier2FromRecord(rec map[string]any) tier2Endpoints {
 	if rec == nil {
 		return tier2Endpoints{}
 	}
 	var out tier2Endpoints
 	// DoH is HTTPS by definition (RFC 8484); anything else must never reach an OS DoH template.
-	if v := strings.TrimSpace(field(rec, "doh_url")); strings.HasPrefix(v, "https://") {
-		out.DoHURL = substituteDoHKey(v, rec)
+	if v := strings.TrimSpace(field(rec, "doh_url")); v != "" {
+		if u := substituteDoHKey(v, rec); resolverprofile.CheckValues([]string{u}, nil, nil) == nil {
+			out.DoHURL = u
+		}
 	}
 	// Only a parseable IP literal may become a nameserver line; canonical or not, pass the
 	// server's own literal through unchanged (the server emits the canonical form).
 	if v := strings.TrimSpace(field(rec, "resolver_ip")); v != "" {
-		if _, err := netip.ParseAddr(v); err == nil {
+		if resolverprofile.CheckValues(nil, []string{v}, nil) == nil {
 			out.ResolverIP = v
 		}
 	}
@@ -73,7 +75,7 @@ func tier2FromRecord(rec map[string]any) tier2Endpoints {
 }
 
 // resolverIPList reads a list-of-addresses column (resolver_ips, addresses): every
-// entry must be an IP literal, blanks and repeats are dropped, order is kept. When
+// entry must be a plain IP literal, blanks and repeats are dropped, order is kept. When
 // the column is absent, empty or holds nothing usable, the single fallback address
 // stands alone, so an older server that sends only the one address keeps working.
 // A list whose first entry differs from a non-empty fallback is put back in the
@@ -86,7 +88,7 @@ func resolverIPList(rec map[string]any, col, fallback string) []string {
 		if s == "" || seen[s] {
 			return
 		}
-		if _, err := netip.ParseAddr(s); err != nil {
+		if resolverprofile.CheckValues(nil, []string{s}, nil) != nil {
 			return
 		}
 		seen[s] = true

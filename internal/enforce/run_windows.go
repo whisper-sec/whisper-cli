@@ -159,15 +159,15 @@ func RunWindows(spec WindowsSpec, ready func()) (res WindowsResult, err error) {
 	}
 	defer windows.CloseHandle(job) //nolint:errcheck
 
-	if ready != nil {
-		ready()
-	}
-
 	// Ctrl-C (or a console close) ends the agent through the job, then the CLI tears down. The
 	// CLI must not die first: the job would still kill the agent, but the filters would stay.
 	intr := make(chan os.Signal, 2)
 	signal.Notify(intr, os.Interrupt)
 	defer signal.Stop(intr)
+
+	if ready != nil { // after the Notify: the caller stops waiting for Ctrl-C here
+		ready()
+	}
 
 	proc, err := spawnInJob(tok.tok, job, spec)
 	if err != nil {

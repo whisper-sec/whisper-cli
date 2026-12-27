@@ -6,8 +6,14 @@
 package fleetdns
 
 import (
+	"bufio"
+	"fmt"
+	"io"
 	"os"
+	"os/exec"
+	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 )
 
@@ -44,18 +50,95 @@ func TestTheRouteOnThisSystem(t *testing.T) {
 	if n := liveRoutes(t, domain); n != 0 {
 		t.Fatalf("%d routes left after the emptied set", n)
 	}
-	// The listener's own address binds here, and reads as in use only while it is held.
+	// The listener's own address binds here.
 	srv, err := Listen(ListenAddr, &Store{})
 	if err != nil {
 		t.Fatalf("the listener cannot bind %s on this system: %v", ListenAddr, err)
 	}
-	if !ListenerInUse() {
-		t.Fatal("a bound listener reads as free")
-	}
 	srv.Close()
-	if ListenerInUse() {
-		t.Fatal("a closed listener reads as in use")
+	<-srv.Done()
+}
+
+// The claim on this system: one holder at a time, across processes, free again when it is let go or
+// its process is killed, and closed to accounts that are not administrators.
+func TestTheClaimOnThisSystem(t *testing.T) {
+	if os.Getenv("WHISPER_ROUTE_LIVE") != "1" {
+		t.Skip("writes this machine's own whisper directory; set WHISPER_ROUTE_LIVE=1 on a throwaway one")
 	}
+	c, err := TakeClaim()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if out := claimInChild(t, false); !strings.Contains(out, ErrServed.Error()) {
+		t.Fatalf("a second process took a held claim: %s", out)
+	}
+	c.Release()
+	c.Release()
+	if out := claimInChild(t, true); !strings.Contains(out, "claimed") {
+		t.Fatalf("a released claim is free: %s", out)
+	}
+	// That child was killed with the claim in its hand.
+	c, err = TakeClaim()
+	if err != nil {
+		t.Fatalf("a killed holder still holds: %v", err)
+	}
+	defer c.Release()
+	if err := SaveStanding(Standing{Domains: []string{"acme.internal"}, Hosts: 2}); err != nil {
+		t.Fatal(err)
+	}
+	if s, ok := LoadStanding(); !ok || s.Hosts != 2 {
+		t.Fatalf("%+v %v", s, ok)
+	}
+	everyAccountMayRead(t, filepath.Join(stateDir(), standingFile))
+	Forget()
+	if _, ok := LoadStanding(); ok {
+		t.Fatal("forgotten, and still read")
+	}
+}
+
+// claimInChild runs TestClaimHelper in a second process and returns its first line. hold keeps the
+// child until it is killed here, claim in hand.
+func claimInChild(t *testing.T, hold bool) string {
+	t.Helper()
+	cmd := exec.Command(os.Args[0], "-test.run=^TestClaimHelper$", "-test.v")
+	cmd.Env = append(os.Environ(), "WHISPER_CLAIM_HELPER=1")
+	out, err := cmd.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	in, err := cmd.StdinPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	line := ""
+	for sc := bufio.NewScanner(out); sc.Scan(); {
+		if l, ok := strings.CutPrefix(sc.Text(), "claim: "); ok {
+			line = l
+			break
+		}
+	}
+	if hold {
+		_ = cmd.Process.Kill()
+	}
+	_ = in.Close()
+	_, _ = io.Copy(io.Discard, out)
+	_ = cmd.Wait()
+	return line
+}
+
+func TestClaimHelper(t *testing.T) {
+	if os.Getenv("WHISPER_CLAIM_HELPER") != "1" {
+		t.Skip("the child of TestTheClaimOnThisSystem")
+	}
+	if _, err := TakeClaim(); err != nil {
+		fmt.Println("\nclaim: " + err.Error())
+	} else {
+		fmt.Println("\nclaim: claimed")
+	}
+	_, _ = io.Copy(io.Discard, os.Stdin)
 }
 
 func liveRoutes(t *testing.T, domain string) int {

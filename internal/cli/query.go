@@ -122,14 +122,22 @@ func renderGraphResult(res *client.GraphResult) {
 		}
 		sort.Strings(cols)
 	}
-	rows := make([][]string, 0, len(res.Rows))
+	rows, hidden := make([][]string, 0, len(res.Rows)), 0
 	for _, rec := range res.Rows {
+		// a whisper.agents call answers with its reply, credentials and all, inside one cell, and a query may give one
+		// value a column of its own: the row is masked as one object, by its column names and inside its cells
+		masked, n := client.MaskValue(rec)
+		cells, _ := masked.(map[string]any)
+		hidden += n
 		row := make([]string, len(cols))
 		for i, col := range cols {
-			row[i] = asString(rec[col])
+			row[i] = asString(cells[col])
 		}
 		rows = append(rows, row)
 	}
 	printTable(cols, rows)
+	if hidden > 0 {
+		fmt.Fprintf(os.Stderr, "whisper: %d credential(s) hidden here; --json prints the whole answer\n", hidden)
+	}
 	fmt.Fprintf(os.Stderr, "%d row(s)\n", len(res.Rows))
 }

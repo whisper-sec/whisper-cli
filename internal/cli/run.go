@@ -211,6 +211,7 @@ func runWithEgress(agent, agentFile, tier, name string, childArgs []string, viaC
 	if err := child.Run(); err != nil {
 		// Surface the child's own exit code; a missing binary is a clean usage error.
 		if ee, ok := err.(*exec.ExitError); ok {
+			whaleFleetNames.end() // os.Exit skips what Execute does last
 			os.Exit(ee.ExitCode())
 		}
 		return &client.ProblemError{Status: 500, Detail: "the command exited unexpectedly"}

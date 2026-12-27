@@ -4,6 +4,7 @@
 package wgtun
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -251,6 +252,67 @@ func TestTunnel_SetPresharedKeyRotatesInPlace(t *testing.T) {
 	_ = tun.setPeerEndpoint()
 	if !echoOnce(tun, srv, liveness) {
 		t.Fatal("a fresh handshake under the rotated key carried nothing")
+	}
+}
+
+// A key write the device refuses is reported and not remembered as held, so the same call writes again.
+func TestSetPresharedKey_AFailedWriteIsMadeAgain(t *testing.T) {
+	tun := startPSKPairNoNet(t)
+	box := tun.cfg.ServerPublicKeyHex
+	if err := tun.SetPresharedKey(box, pskA); err != nil {
+		t.Fatal(err)
+	}
+	tun.pskSet = func(string) error { return errors.New("refused: preshared_key=" + pskB) }
+	err := tun.SetPresharedKey(box, pskB)
+	if err == nil {
+		t.Fatal("a failed key write was reported as done")
+	}
+	if strings.Contains(err.Error(), pskB) {
+		t.Fatal("the error carries the key")
+	}
+	if tun.pskFor(box) != pskA {
+		t.Fatal("the tunnel remembers a key the device did not take")
+	}
+	tun.pskSet = nil
+	if err := tun.SetPresharedKey(box, pskB); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(mustDump(t, tun), "preshared_key="+pskB) {
+		t.Fatal("the second call did not write the key")
+	}
+}
+
+// The same for a direct peer whose row brings a new key: the refresh reports the failed write, and the next
+// refresh with the same row makes it again. A peer armed in the same refresh takes its key with the arm.
+func TestSetDirectPeers_AFailedKeyWriteIsMadeAgain(t *testing.T) {
+	tun := startPSKPairNoNet(t)
+	far, err := GenerateKeypair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	farHex, _ := keyBase64ToHex(far.PublicKeyBase64)
+	row := Peer{Address: netip.MustParseAddr("2001:db8:4::19"), PublicKeyHex: farHex, Endpoint: "[::1]:7", PresharedKeyHex: pskA}
+	refuse := func(string) error { return errors.New("refused") }
+	tun.pskSet = refuse
+	if err := tun.SetDirectPeers([]Peer{row}); err != nil {
+		t.Fatalf("a fresh peer takes its key with the arm: %v", err)
+	}
+	if !strings.Contains(mustDump(t, tun), "preshared_key="+pskA) {
+		t.Fatal("the fresh peer was armed without its key")
+	}
+	row.PresharedKeyHex = pskB
+	if err := tun.SetDirectPeers([]Peer{row}); err == nil {
+		t.Fatal("a failed key write was swallowed")
+	}
+	if tun.pskFor(farHex) != pskA {
+		t.Fatal("the tunnel remembers a key the device did not take")
+	}
+	tun.pskSet = nil
+	if err := tun.SetDirectPeers([]Peer{row}); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(mustDump(t, tun), "preshared_key="+pskB) {
+		t.Fatal("the next refresh did not write the key again")
 	}
 }
 

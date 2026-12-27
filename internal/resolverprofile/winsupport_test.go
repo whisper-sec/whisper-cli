@@ -28,8 +28,8 @@ func TestT2ApplyWinNrptConstruction(t *testing.T) {
 	// The DoH template is registered per resolved address, both families,
 	// encrypted-only with AutoUpgrade (the WIN_TEMPLATE contract).
 	for _, want := range []string{
-		"Resolve-DnsName doh.whisper.online -Type A",
-		"Resolve-DnsName doh.whisper.online -Type AAAA",
+		"Resolve-DnsName 'doh.whisper.online' -Type A",
+		"Resolve-DnsName 'doh.whisper.online' -Type AAAA",
 		"Add-DnsClientDohServerAddress -ServerAddress $srv -DohTemplate '" + t2TestDoH + "'",
 		"-AllowFallbackToUdp $false",
 		"-AutoUpgrade $true",

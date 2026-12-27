@@ -16,6 +16,7 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/whisper-sec/whisper-cli/internal/client"
+	"github.com/whisper-sec/whisper-cli/internal/fleetdns"
 	"github.com/whisper-sec/whisper-cli/internal/wgtun"
 	"github.com/whisper-sec/whisper-cli/internal/whale"
 )
@@ -108,6 +109,8 @@ type whaleStatusPeer struct {
 	// published, so "relayed because the punch failed" is a finding here rather than the
 	// absence of a direct one.
 	Why string `json:"why,omitempty"`
+	// PSK is what the pre-shared key of the direct path to this peer is doing.
+	PSK string `json:"psk,omitempty"`
 	// evidence is the published record for this peer, carried so a --probe run can fold its
 	// measurement into the same observation instead of overwriting the path with a guess.
 	evidence whale.PunchEvidence
@@ -180,6 +183,11 @@ func buildWhaleStatus(cx context.Context, agentFile string, wantPeers, probe boo
 		if rec, ok := wgtun.ReadPathStateFor("", view.Self.Address); ok && rec.Names != nil {
 			view.Names = rec.Names
 		}
+	}
+	// The service that serves the names runs as another account, or has stopped. Either way what it
+	// said about this host is still readable, and a name that nothing answers is said in words.
+	if view.Names == nil {
+		view.Names = hostFleetNames()
 	}
 	// `whale serve` brings its own tunnel up in-process rather than joining the persistent
 	// session `whisper connect` installs, so this host can be carrying real traffic on a routable
@@ -276,6 +284,7 @@ func buildWhaleStatus(cx context.Context, agentFile string, wantPeers, probe boo
 		if !sp.Self {
 			obs := evidence.Observation(p.Address)
 			sp.evidence = obs.Punch
+			sp.PSK = obs.Punch.PSK
 			sp.Path = whale.PathFor(obs)
 			sp.Why = whale.ReasonFor(obs)
 		} else {
@@ -475,7 +484,14 @@ func renderWhalePathReasons(peers []whaleStatusPeer) {
 			fmt.Fprintln(os.Stdout)
 		}
 		shown++
-		whaleNote("%s: %s", orVal(p.Name, p.Address), p.Why)
+		why := p.Why
+		if p.PSK != "" {
+			why += "; " + p.PSK
+		}
+		if len(p.evidence.RelayUnstable) > 0 {
+			why += "; relay unstable for this peer, passed over for now: " + strings.Join(p.evidence.RelayUnstable, ", ")
+		}
+		whaleNote("%s: %s", orVal(p.Name, p.Address), why)
 	}
 	if hidden > 0 {
 		whaleNote("%d more peer path notes not shown - use --json for all of them", hidden)
@@ -558,6 +574,9 @@ func whaleNamesCell(n *wgtun.PathNamesRecord) (string, []string) {
 	}
 	var notes []string
 	for _, r := range n.Routes {
+		if r.State == string(fleetdns.StateNotAnswered) && len(n.Domains) > 0 {
+			cell = strings.Join(n.Domains, ", ") + " (not answered on this host now)"
+		}
 		if r.State != "routed" && r.Note != "" {
 			notes = append(notes, r.Note)
 		}

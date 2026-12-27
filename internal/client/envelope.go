@@ -50,6 +50,8 @@ func (e *ProblemError) Error() string {
 type Result struct {
 	Columns []string `json:"columns"`
 	Rows    [][]any  `json:"rows"`
+	// Sensitive names the columns that hold a credential; see Masked.
+	Sensitive []string `json:"sensitive,omitempty"`
 }
 
 // Envelope is the decoded, NORMALISED control-plane reply. Whichever wire shape the

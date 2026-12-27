@@ -1320,15 +1320,24 @@ func bringUpWireGuard(ce connectEnvelope, keys *connectKeys, port int) (*egressS
 	// PeerSource returning nothing - no key, no network, an empty map - leaves every east-west
 	// packet relayed, which is the behaviour this shipped with before direct paths. Start owns the
 	// socket from here, and lets it go if the bring-up fails.
-	tun, err := wgtun.Start(cfg, wgtun.Options{
-		Logf:       logf,
-		Port:       port,
-		PeerSource: whalePeerSource(),
-		Listen:     keys.takeHold(),
-		// Fleet names, answered by the proxy from the peer map and reported in the path record.
-		FleetNames: &whaleFleetNames.store,
-		NamesState: whaleFleetNames.state,
-	})
+	opts := wgtun.Options{}
+	var pairKeys pairKeyExchange
+	if startPairKeys != nil {
+		pairKeys = startPairKeys(cfg.Address)
+		opts.PairKeys, opts.Relays = pairKeys, pairKeys.relays()
+	} else {
+		noPairKeyNotice.say(logf)
+	}
+	opts.Logf = logf
+	opts.Port = port
+	opts.PeerSource = whalePeerSource(pairKeys)
+	opts.Listen = keys.takeHold()
+	// A route an earlier process left behind goes before this tunnel serves anything.
+	whaleFleetNames.begin()
+	// Fleet names, answered by the proxy from the peer map and reported in the path record.
+	opts.FleetNames = &whaleFleetNames.store
+	opts.NamesState = whaleFleetNames.state
+	tun, err := wgtun.Start(cfg, opts)
 	if err != nil {
 		return nil, &client.ProblemError{Status: 502, Detail: cleanWgError(err)}
 	}
