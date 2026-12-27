@@ -121,7 +121,9 @@ func newInitK8sCmd() *cobra.Command {
 		Long: "Write .whisper/whisper-sidecar.yaml - a NATIVE sidecar (initContainer restartPolicy: Always,\n" +
 			"Kubernetes >= 1.29) running the official image as `whisper connect`, plus the app-container\n" +
 			"proxy env. Merge it into your Deployment/Pod spec, set your app container's name, and create\n" +
-			"the api-key secret:  kubectl create secret generic whisper --from-literal=api-key=whisper_live_xxx\n\n" +
+			"the api-key secret from a file with only the key in it (`" + saveProjectKeyFileCmd + "`\n" +
+			"makes one, in the folder that git ignores):\n" +
+			"  " + projcfg.K8sSecretCmd + "\n\n" +
 			"No host daemon is started - the proxy runs in the Pod's sidecar container.",
 		Args: cobraNoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
@@ -198,7 +200,9 @@ func printInitContainerSummary(p projcfg.Paths, cfg projcfg.Config, target, mani
 	}
 	fmt.Fprintf(w, "  image    %s\n", projcfg.ContainerImage)
 	if target == "compose" {
-		fmt.Fprintln(w, "\nrun it (export WHISPER_API_KEY first):")
+		fmt.Fprintln(w, "\nrun it, with the key in the environment, from a file:")
+		fmt.Fprintf(w, "  %s   # asks for the key; git ignores the file\n", saveProjectKeyFileCmd)
+		fmt.Fprintf(w, "  %s\n", envFromFile(runtime.GOOS, "WHISPER_API_KEY", projcfg.ProjectKeyFile))
 		fmt.Fprintf(w, "  docker compose -f docker-compose.yml -f %s up\n", manifest)
 		if service == "" {
 			fmt.Fprintln(w, "  → add to your app service:  network_mode: \"service:whisper\"  +  env_file: [.whisper/proxy.env]")
@@ -207,7 +211,8 @@ func printInitContainerSummary(p projcfg.Paths, cfg projcfg.Config, target, mani
 		}
 	} else {
 		fmt.Fprintln(w, "\napply it:")
-		fmt.Fprintf(w, "  kubectl create secret generic whisper --from-literal=api-key=$WHISPER_API_KEY\n")
+		fmt.Fprintf(w, "  %s   # asks for the key; git ignores the file\n", saveProjectKeyFileCmd)
+		fmt.Fprintf(w, "  %s\n", projcfg.K8sSecretCmd)
 		fmt.Fprintf(w, "  → merge %s into your Deployment/Pod spec; set your app container's name (needs k8s >= 1.29).\n", manifest)
 	}
 }
@@ -303,9 +308,9 @@ func notebookCell(port int) []string {
 	}
 	return append(cell,
 		"    # Hosted Colab/Kaggle? the proxy must run INSIDE the VM - uncomment:",
-		"    # import subprocess; key = os.environ.get(\"WHISPER_API_KEY\", \"whisper_live_xxx\")",
+		"    # import getpass, subprocess; key = os.environ.get(\"WHISPER_API_KEY\") or getpass.getpass(\"Whisper API key: \")",
 		"    # subprocess.run(\"curl -fsSL https://cli.whisper.online/dl/linux-amd64/whisper -o /tmp/whisper && chmod +x /tmp/whisper\", shell=True, check=True)",
-		fmt.Sprintf("    # subprocess.Popen(f\"WHISPER_API_KEY={key} /tmp/whisper connect --port %d\", shell=True)", port),
+		fmt.Sprintf("    # subprocess.Popen([\"/tmp/whisper\", \"connect\", \"--port\", \"%d\"], env={**os.environ, \"WHISPER_API_KEY\": key})", port),
 	)
 }
 

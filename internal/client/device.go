@@ -276,7 +276,7 @@ func consoleIsOurs(base string) error {
 	}
 	if err := instcfg.Current().Refuses(u.Hostname()); err != nil {
 		return &ProblemError{Status: 400, Title: "no sign-in page for this installation",
-			Detail: "browser sign-in is not part of this installation; give the key its operator made for you: whisper login {key} (" + err.Error() + ")"}
+			Detail: "browser sign-in is not part of this installation; give the key its operator made for you: whisper login --manual (" + err.Error() + ")"}
 	}
 	return nil
 }

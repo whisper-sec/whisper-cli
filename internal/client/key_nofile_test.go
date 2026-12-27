@@ -190,7 +190,7 @@ func TestNoKeyErrorsFollowTheSwitch(t *testing.T) {
 		"text2cypher needs an API key":  func() error { _, err := c.Text2Cypher(ctx, "", Text2CypherRequest{}); return err },
 	}
 	for _, on := range []bool{false, true} {
-		advice := "run 'whisper login', set WHISPER_API_KEY, or pass --key"
+		advice := "run 'whisper login', set WHISPER_API_KEY, or pass --key-file"
 		if on {
 			t.Setenv(NoKeyFileEnv, "1")
 			advice = "put a key in WHISPER_API_KEY (" + NoKeyFileEnv + " is set)"

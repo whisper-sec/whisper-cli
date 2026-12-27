@@ -46,13 +46,12 @@ func newLoginCmd() *cobra.Command {
 			"open " + hostOf(client.DefaultConsoleURL) + " in your browser and approve the login (the\n" +
 			"device flow, RFC 8628) - or paste an API key instead, which you can get at\n" +
 			client.APIKeysURL + " for the public installation. Pass the key as an argument to skip\n" +
-			"the prompt entirely. The key is saved to the key file (mode 600) so every later\n" +
-			"command uses it with no further config, then verified with a quick op:list. When another\n" +
-			"key is saved there, that one is first kept beside it, in key.replaced (one copy, the last\n" +
-			"key that was replaced).\n\n" +
+			"the prompt entirely; your shell then keeps it in its history. The key is saved to the\n" +
+			"key file (mode 600) so every later command uses it with no further config, then verified\n" +
+			"with a quick op:list. When another key is saved there, that one is first kept beside it,\n" +
+			"in key.replaced (one copy, the last key that was replaced).\n\n" +
 			"  whisper login                 # press Enter to sign in via browser, or paste a key\n" +
-			"  whisper login {key}           # save a key non-interactively\n" +
-			"  whisper login -               # read the key from stdin (keeps it off the command line)\n" +
+			"  whisper login -               # read the key from stdin: " + loginFromFileCmd + "\n" +
 			"  whisper login --web           # force the browser device flow (no prompt)\n" +
 			"  whisper login --manual        # force the manual key prompt\n\n" +
 			"On macOS, --keychain keeps the key in your login keychain instead of the key file,\n" +
@@ -120,7 +119,7 @@ func newLoginCmd() *cobra.Command {
 			// 3) --manual forces the bare key prompt (interactive) or errors with guidance.
 			if manual {
 				if !isInteractive() {
-					return usageErr("no key supplied - usage: whisper login <key> (%s)", keyAdvice())
+					return usageErr("no key supplied - usage: "+loginFromFileCmd+" (%s)", keyAdvice())
 				}
 				k, err := promptForKey()
 				if err != nil {
@@ -149,9 +148,9 @@ func newLoginCmd() *cobra.Command {
 
 			// 5) No TTY and no key: a clear, helpful error (never an opaque hang).
 			if keyFromOperator() { // the browser sign-in is refused there
-				return usageErr("no key supplied - usage: whisper login <key> (%s)", keyAdvice())
+				return usageErr("no key supplied - usage: "+loginFromFileCmd+" (%s)", keyAdvice())
 			}
-			return usageErr("no key supplied - usage: whisper login <key>, or 'whisper login --web' to sign in via browser (%s)", keyAdvice())
+			return usageErr("no key supplied - usage: "+loginFromFileCmd+", or 'whisper login --web' to sign in via browser (%s)", keyAdvice())
 		},
 	}
 	cmd.Flags().BoolVar(&web, "web", false, "force the browser sign-in (device flow) - useful with no key on hand")
@@ -305,7 +304,7 @@ func readKeyStdin(r io.Reader) (string, error) {
 			return k, nil
 		}
 	}
-	return "", usageErr("no key on stdin - usage: echo {key} | whisper login - (%s)", keyAdvice())
+	return "", usageErr("no key on stdin - usage: "+loginFromFileCmd+" (%s)", keyAdvice())
 }
 
 // saveGivenKey is saveAndVerify for a key a person or a script gave us: a word that does not have
@@ -327,7 +326,7 @@ func saveAndVerify(key string) error { return saveKey(key, true) }
 // (fail-soft) - verification failure is reported but is not fatal.
 func saveKey(key string, issued bool) error {
 	if key == "" {
-		return usageErr("no key supplied - usage: whisper login <key> (%s)", keyAdvice())
+		return usageErr("no key supplied - usage: "+loginFromFileCmd+" (%s)", keyAdvice())
 	}
 	path := g.keyFile
 	if path == "" {

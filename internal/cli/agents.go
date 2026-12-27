@@ -563,8 +563,11 @@ func newCreateCmd() *cobra.Command {
 			"  --ephemeral      the node is released once it holds no connection for 15 minutes\n" +
 			"  --preapproved    admitted to east-west at once, even under a manual join rule\n" +
 			"  --ttl 24h        the key expires (not with --tag: a tag's authority outlives its minter)\n" +
-			"The node joins with `WHISPER_API_KEY={the key} whisper connect`; `whisper whale nodes`\n" +
-			"shows who joined and `whisper whale approve` admits a pending one.",
+			"The node joins with the new key from a file, so that the key is in no shell history:\n" +
+			"  " + saveKeyFileCmd + "   asks for the key; only you can read the file\n" +
+			"  " + joinFromKeyFileCmd + "\n" +
+			"A WHISPER_API_KEY that is set there wins over the file: unset it first.\n" +
+			"`whisper whale nodes` shows who joined and `whisper whale approve` admits a pending one.",
 		Args: cobraNoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			// --label is the legacy spelling of the name; --name wins.
@@ -712,7 +715,8 @@ func newCreateCmd() *cobra.Command {
 				renderCreated(env.Result, true)
 				if sum := join.summary(); sum != "" {
 					fmt.Fprintf(os.Stderr, "  join     %s\n", sum)
-					fmt.Fprintln(os.Stderr, "  next     on the node: WHISPER_API_KEY={the key above} whisper connect")
+					fmt.Fprintln(os.Stderr, "  next     on the node: "+saveKeyFileCmd+"   (it asks for the key above)")
+					fmt.Fprintln(os.Stderr, "           then:        "+joinFromKeyFileCmd)
 				}
 				return nil
 			}
@@ -1594,7 +1598,9 @@ func newKillCmd() *cobra.Command {
 				return killOutcome(full, perr)
 			}
 			renderKilled(env.Result, target)
-			if !full {
+			if full {
+				noteNext(env.Result.Records())
+			} else {
 				renderReleaseKeyNote(revokeAs)
 			}
 			return nil

@@ -20,7 +20,6 @@ import (
 	"runtime/debug"
 	"strings"
 	"time"
-	"unicode"
 
 	"github.com/spf13/cobra"
 
@@ -42,7 +41,7 @@ import (
 // In a release's source tree the fallback is that release, so a plain build of a release tag
 // reports it, and a tag whose source reports any other version names source that was never
 // released under it.
-const versionFallback = "0.302.0"
+const versionFallback = "0.302.1"
 
 var Version = versionFallback
 
@@ -146,6 +145,7 @@ func NewRootCommand() *cobra.Command {
 	pf.StringVar(&g.consoleURL, "console-url", "", "override the console endpoint for device login (default "+client.DefaultConsoleURL+")")
 	pf.StringVar(&g.keyFile, "key-file", "", "override the key file (default ~/.config/whisper/key); set "+client.NoKeyFileEnv+"=1 to never read a key file or the keychain")
 	pf.DurationVar(&g.timeout, "timeout", 30*time.Second, "per-call timeout")
+	timeoutGiven = func() bool { return pf.Changed("timeout") }
 	pf.BoolVar(&g.noColor, "no-color", false, "disable colour (NO_COLOR env also honoured)")
 	pf.StringVar(&g.themeName, "theme", "", "TUI theme: whisper (default) | nord | gruvbox")
 
@@ -301,15 +301,7 @@ func Execute() int {
 // text with a bidi override. Newlines and tabs stay (multi-line guidance is ours); every other
 // control or format character becomes a space.
 func terminalSafe(s string) string {
-	return strings.Map(func(r rune) rune {
-		if r == '\n' || r == '\t' {
-			return r
-		}
-		if unicode.IsControl(r) || unicode.Is(unicode.Cf, r) {
-			return ' '
-		}
-		return r
-	}, s)
+	return client.TerminalSafe(s)
 }
 
 // migrateLegacyConfigDir moves the pre-2026-08 state directory ~/.config/whisper-ns to its
@@ -389,7 +381,7 @@ func noKeyProblem() *client.ProblemError {
 		return &client.ProblemError{Status: 401, Title: "no key", Detail: client.NoKeyFileDetail}
 	}
 	return &client.ProblemError{Status: 401, Title: "no key",
-		Detail: "no API key - run 'whisper login', set WHISPER_API_KEY, or pass --key " +
+		Detail: "no API key - run 'whisper login', set WHISPER_API_KEY, or pass --key-file " +
 			"(" + keyAdvice() + ")"}
 }
 
@@ -410,7 +402,7 @@ func keyLadderPromptAllowed(promptOK, interactive bool) bool {
 // the package globals, so a goroutine that outlives its command must not call it: read
 // callTimeout() once when the goroutine starts instead.
 func ctx() (context.Context, context.CancelFunc) {
-	return context.WithTimeout(context.Background(), callTimeout())
+	return context.WithTimeout(withCommandLife(context.Background()), callTimeout())
 }
 
 // runDashboard resolves the credential (prompting as the last rung, since this only

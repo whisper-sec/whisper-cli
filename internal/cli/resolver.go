@@ -66,7 +66,7 @@ func errResolverNeedsKey() error {
 	return fmt.Errorf("Tier-2 DNS applies your per-tenant policy, so it needs a Whisper key - "+
 		"%s, then run `whisper resolver` (%s; "+
 		"preview the exact profile without a key: `whisper resolver --print`)",
-		keyAdvice(), client.NoKeyAdvice("save the key with `whisper login <key>`"))
+		keyAdvice(), client.NoKeyAdvice("save the key with `whisper login --manual`"))
 }
 
 // defaultResolverProbe53 answers "is the dedicated :53 resolver reachable from

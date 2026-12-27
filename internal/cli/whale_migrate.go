@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"runtime"
 	"sort"
 	"strings"
 	"time"
@@ -112,13 +113,14 @@ func tailscaleCredentialFromEnv() (whale.Credential, error) {
 	}
 	key := firstNonBlank(os.Getenv("TS_API_KEY"), os.Getenv("TAILSCALE_API_KEY"), os.Getenv("TAILSCALE_APIKEY"))
 	if key == "" {
-		return whale.Credential{}, usageErr("no Tailscale credential in the environment.\n" +
-			"  Read-only OAuth client (preferred):\n" +
-			"    export TS_OAUTH_CLIENT_ID=... TS_OAUTH_CLIENT_SECRET=...\n" +
-			"  or a personal API access token:\n" +
-			"    export TS_API_KEY=...\n" +
-			"Both are read from the environment on purpose: a secret passed as a flag lands in " +
-			"your shell history and in every ps listing on the box.")
+		return whale.Credential{}, usageErr("no Tailscale credential in the environment.\n"+
+			"  Read-only OAuth client (preferred):\n"+
+			"    TS_OAUTH_CLIENT_ID, and %s\n"+
+			"  or a personal API access token:\n"+
+			"    %s\n"+
+			"Both are read from the environment on purpose: a secret passed as a flag lands in "+
+			"your shell history and in every ps listing on the box.",
+			envFromFile(runtime.GOOS, "TS_OAUTH_CLIENT_SECRET", "ts.secret"), envFromFile(runtime.GOOS, "TS_API_KEY", "ts.key"))
 	}
 	if whale.LooksLikeTailscaleAuthKey(key) {
 		return whale.Credential{}, usageErr("that is a Tailscale NODE auth key, not an API credential. " +

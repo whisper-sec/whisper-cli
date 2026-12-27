@@ -84,7 +84,7 @@ func sysPolicySpecs() []sysPolicySpec {
 			Name:    "KeyFile",
 			Kind:    "string",
 			Applies: "the --key-file default",
-			Help: "the file the API key is read from, and the file `whisper login <key>` writes. It " +
+			Help: "the file the API key is read from, and the file `whisper login` writes. It " +
 				"fills --key-file when the command line did not pass one, so a key your MDM already " +
 				"dropped on the machine is the key every command uses.",
 		},
@@ -105,7 +105,7 @@ func sysPolicySpecs() []sysPolicySpec {
 			Help: "whether a person at this machine may sign in interactively; true unless you set it. " +
 				"When false, `whisper login` with no key argument refuses instead of opening the browser " +
 				"sign-in, bare `whisper` refuses instead of walking someone through one, and no command " +
-				"prompts for a key. `whisper login <key>` still saves a key you handed out.",
+				"prompts for a key. `whisper login -` still saves a key it gets on stdin.",
 		},
 	}
 }
@@ -561,7 +561,7 @@ func sysPolicyLoginRefusal() error {
 	} else {
 		msg += " Your administrator provisions the key for this host."
 	}
-	msg += " `whisper login <key>` still saves a key you were given."
+	msg += " `whisper login -` still saves a key you were given, from a file: " + loginFromFileCmd + "."
 	return errors.New(msg)
 }
 

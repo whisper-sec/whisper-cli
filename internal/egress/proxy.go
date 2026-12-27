@@ -200,11 +200,15 @@ func (p *Proxy) takeOnStop() func() {
 // upstream holds everything needed to open ONE tunnel to the HTTPS-CONNECT egress.
 // The bearer lives here, in memory only - never logged, never surfaced.
 type upstream struct {
-	host    string      // egress host:port, e.g. egress.whisper.online:443
-	auth    string      // the full Proxy-Authorization header value (Basic w:<bearer>)
-	tlsConf *tls.Config // SNI/roots for the TLS leg to the egress
-	dialTO  time.Duration
+	host    string        // egress host:port, e.g. egress.whisper.online:443
+	auth    string        // the full Proxy-Authorization header value (Basic w:<bearer>)
+	tlsConf *tls.Config   // SNI/roots for the TLS leg to the egress
+	dialTO  time.Duration // the whole budget of one Dial, every node and every new try (door.go); 0 is none, and one try
 
+	// onWait hears why a Dial is about to wait and try again (door.go); nil is nobody.
+	onWait func(error)
+	// waiting is how many streams wait for a door now (door.go).
+	waiting atomic.Int64
 	// alternates are the other egress endpoints the connect answer named (survivor.go).
 	alternates []string
 	// pinnedName is the TLS name a caller's own TLS config pins; "" presents each host's name.
@@ -221,13 +225,14 @@ type upstream struct {
 	health       nodeHealth
 }
 
-// Options tunes a local proxy. The zero value is sensible (TLS verify on, 30s dials).
+// Options tunes a local proxy. The zero value is sensible (TLS verify on, dials of up to 90s).
 type Options struct {
 	// TLSConfig overrides the TLS config for the leg to the egress (tests use this to
 	// point at a fake CONNECT server with its own roots). nil ⇒ a default with the
 	// egress hostname as ServerName and the system/embedded roots.
 	TLSConfig *tls.Config
-	// DialTimeout bounds a single upstream dial+CONNECT. 0 ⇒ 30s.
+	// DialTimeout bounds one upstream dial+CONNECT, with every new try at a node whose door is
+	// not open yet (door.go). 0 ⇒ DoorBudget, 90s.
 	DialTimeout time.Duration
 	// Port pins the LOCAL loopback port the proxy listens on. 0 ⇒ pick a free port
 	// (the zero-config default, every persistent connect today). `whisper init` sets a
@@ -283,7 +288,7 @@ func StartLocalProxy(ctx context.Context, upstreamHostPort, bearer string, opts 
 	}
 	dialTO := opts.DialTimeout
 	if dialTO <= 0 {
-		dialTO = 30 * time.Second
+		dialTO = DoorBudget
 	}
 
 	_ = ctx // accepted for API symmetry + setup, but deliberately NOT the lifetime signal
@@ -302,14 +307,25 @@ func StartLocalProxy(ctx context.Context, upstreamHostPort, bearer string, opts 
 			return nil, fmt.Errorf("egress: %w", err)
 		}
 	}
-	return startWithDialer(&upstream{
+	up := &upstream{
 		host:       host,
 		auth:       "Basic " + base64.StdEncoding.EncodeToString([]byte("w:"+tok)),
 		tlsConf:    tlsConf,
 		dialTO:     dialTO,
 		alternates: alts,
 		pinnedName: pinned,
-	}, nil, opts.Port)
+	}
+	var self atomic.Pointer[Proxy] // the proxy serves before its constructor returns
+	up.onWait = func(err error) {
+		if p := self.Load(); p != nil {
+			p.noteDialFailure(err)
+		}
+	}
+	p, err := startWithDialer(up, nil, opts.Port)
+	if err == nil {
+		self.Store(p)
+	}
+	return p, err
 }
 
 // StartWithDialer starts the SAME local forward proxy front-end (SOCKS5 + HTTP-CONNECT,
@@ -581,7 +597,9 @@ func (p *Proxy) handleSocks5(ctx context.Context, conn net.Conn, br *bufio.Reade
 	}
 	ad.admit()
 
-	up, err := p.dialer.Dial(ctx, target)
+	dctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	up, err := p.dialWatched(dctx, cancel, conn, br, target)
 	if err == nil && up == nil {
 		// A dialer that reports success with no connection has nothing to splice; refuse
 		// the stream with a general failure rather than dereference it.
@@ -723,7 +741,9 @@ func (p *Proxy) handleHTTP(ctx context.Context, conn net.Conn, br *bufio.Reader,
 		return
 	}
 	ad.admit()
-	up, err := p.dialer.Dial(ctx, target)
+	dctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	up, err := p.dialWatched(dctx, cancel, conn, br, target)
 	if err == nil && up == nil {
 		// The same guard as the SOCKS path: no connection means a 502, never a dereference.
 		err = errors.New("cannot reach the Whisper egress")
@@ -752,18 +772,23 @@ func (p *Proxy) handleHTTP(ctx context.Context, conn net.Conn, br *bufio.Reader,
 // (in-memory only) and is NEVER logged or returned in any error.
 //
 // Every egress node is a candidate (survivor.go): a node that cannot be reached, or hangs up
-// before it answers, passes the stream on to the next one; the egress's own verdict is final.
-func (u *upstream) Dial(ctx context.Context, target string) (net.Conn, error) {
+// before it answers, passes the stream on to the next one; the egress's own verdict is final. When
+// no node carries it because their doors are not open yet, Dial (door.go) asks for another round.
+//
+// ctx is the stream's own life and bctx the same with the budget of the whole Dial on it.
+func (u *upstream) round(ctx, bctx context.Context, target string, st *doorState) (net.Conn, error) {
 	var lastErr, certErr error
-	pending := u.health.order(u.candidates(ctx))
-	failedOne := false
-	for len(pending) > 0 && ctx.Err() == nil {
+	pending := st.due(u.health.order(u.candidates(bctx)))
+	for len(pending) > 0 && bctx.Err() == nil {
 		// The TCP connects race (Happy Eyeballs, survivor.go): the first candidate to connect
 		// carries the stream, and only a candidate that actually failed is put in the cooldown.
-		r := u.race(ctx, pending)
+		r := u.race(bctx, pending)
 		for _, f := range r.failed {
 			u.health.failed(f.addr)
-			failedOne = true
+			st.failedOne = true
+		}
+		if r.closed {
+			st.notReady("", 0)
 		}
 		if r.err != nil {
 			lastErr = r.err
@@ -771,10 +796,10 @@ func (u *upstream) Dial(ctx context.Context, target string) (net.Conn, error) {
 		if r.conn == nil {
 			break
 		}
-		conn, err := u.handshake(ctx, r.conn, r.won, target)
+		conn, err := u.handshake(bctx, r.conn, r.won, target, len(r.rest) > 0)
 		if err == nil {
 			u.health.good(r.won.addr)
-			if failedOne {
+			if st.failedOne {
 				u.health.redials.Add(1)
 			}
 			return conn, nil
@@ -782,16 +807,19 @@ func (u *upstream) Dial(ctx context.Context, target string) (net.Conn, error) {
 		if ctx.Err() != nil {
 			// The stream was stopped mid-dial. That says nothing about the node, so it is
 			// not put in the cooldown, and no other node is asked.
-			lastErr = err
+			lastErr = errGivenUp
 			break
 		}
 		if !isRetryable(err) {
 			return nil, err
 		}
 		u.health.failed(r.won.addr)
-		failedOne = true
+		st.failedOne = true
 		if isCertificateFailure(err) && certErr == nil {
 			certErr = err
+		}
+		if !isLasting(err) {
+			st.notReady(r.won.addr, retryAfter(err))
 		}
 		lastErr = err
 		pending = r.rest
@@ -803,13 +831,7 @@ func (u *upstream) Dial(ctx context.Context, target string) (net.Conn, error) {
 	}
 	if lastErr == nil {
 		// No candidate was tried: none to try, or the stream was stopped before the first.
-		return nil, errors.New("cannot reach the Whisper egress")
-	}
-	// Drop the retryable marker so a caller sees the plain reason, but never trade an error
-	// for nil: a (nil, nil) here is a nil conn the caller would dereference.
-	var r retryableError
-	if errors.As(lastErr, &r) && r.err != nil {
-		return nil, r.err
+		lastErr = errors.New("cannot reach the Whisper egress")
 	}
 	return nil, lastErr
 }
@@ -837,6 +859,9 @@ func (u *upstream) tcpConnect(ctx context.Context, c candidate) (net.Conn, error
 	}
 	raw, err := dial(cctx, "tcp", c.addr)
 	if err != nil {
+		if noWayOut(err) {
+			return nil, retryable(lastingError{errors.New("cannot reach the Whisper egress")})
+		}
 		return nil, retryable(fmt.Errorf("cannot reach the Whisper egress"))
 	}
 	if raw == nil {
@@ -850,12 +875,16 @@ func (u *upstream) tcpConnect(ctx context.Context, c candidate) (net.Conn, error
 // handshake is TLS and the CONNECT over a TCP connection one candidate accepted. A failure that
 // is the node's, not the egress's verdict, comes back marked retryable. raw is closed on every
 // failure.
-func (u *upstream) handshake(ctx context.Context, raw net.Conn, c candidate, target string) (net.Conn, error) {
+//
+// ctx carries the budget: a node that accepted and says nothing may still be starting, so it is
+// waited for until that budget is over. Only while another node is left to try (more) does a silent
+// TLS handshake cost no more than a share of it.
+func (u *upstream) handshake(ctx context.Context, raw net.Conn, c candidate, target string, more bool) (net.Conn, error) {
 	tlsConn := tls.Client(raw, u.tlsFor(c))
 	hsCtx := ctx
-	if u.dialTO > 0 {
+	if u.dialTO > 0 && more {
 		var cancel context.CancelFunc
-		hsCtx, cancel = context.WithTimeout(ctx, u.dialTO)
+		hsCtx, cancel = context.WithTimeout(ctx, u.dialTO/doorShare)
 		defer cancel()
 	}
 	if err := tlsConn.HandshakeContext(hsCtx); err != nil {
@@ -868,7 +897,12 @@ func (u *upstream) handshake(ctx context.Context, raw net.Conn, c candidate, tar
 			return nil, retryable(certificateError{errors.New(
 				"TLS handshake to the Whisper egress failed: its certificate did not verify")})
 		}
-		return nil, retryable(fmt.Errorf("TLS handshake to the Whisper egress failed"))
+		failed := errors.New("TLS handshake to the Whisper egress failed")
+		var notTLS tls.RecordHeaderError
+		if errors.As(err, &notTLS) {
+			return nil, retryable(lastingError{failed})
+		}
+		return nil, retryable(failed)
 	}
 
 	// The CONNECT request - target sent as a NAME so the egress resolves it remotely.
@@ -878,22 +912,19 @@ func (u *upstream) handshake(ctx context.Context, raw net.Conn, c candidate, tar
 		"Proxy-Authorization: " + u.auth + "\r\n" +
 		"User-Agent: whisper-cli/2\r\n" +
 		"Proxy-Connection: Keep-Alive\r\n\r\n"
-	if u.dialTO > 0 {
-		_ = tlsConn.SetWriteDeadline(time.Now().Add(u.dialTO))
-	}
+	// The end of ctx, by the budget or because the stream was stopped, ends the wait at once.
+	stop := context.AfterFunc(ctx, func() { _ = raw.SetDeadline(time.Unix(1, 0)) })
+	defer stop()
 	if _, err := io.WriteString(tlsConn, req); err != nil {
 		tlsConn.Close()
 		return nil, retryable(fmt.Errorf("egress CONNECT write failed"))
 	}
 
 	br := bufio.NewReader(tlsConn)
-	if u.dialTO > 0 {
-		_ = tlsConn.SetReadDeadline(time.Now().Add(u.dialTO))
-	}
 	resp, err := http.ReadResponse(br, &http.Request{Method: http.MethodConnect})
 	if err != nil {
 		tlsConn.Close()
-		rerr := connectReplyError(err, u.dialTO)
+		rerr := connectReplyError(err, u.spent(ctx))
 		if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) || isConnReset(err) {
 			// A hang-up or a reset before any answer is a node going away, not a verdict on
 			// the target. A timeout is not in this set: the egress held the CONNECT while its
@@ -914,12 +945,20 @@ func (u *upstream) handshake(ctx context.Context, raw net.Conn, c candidate, tar
 		}
 		if resp.StatusCode == http.StatusServiceUnavailable {
 			// A node that is draining or not ready: another node can take the stream.
-			return nil, retryable(fmt.Errorf("the Whisper egress refused the connection"))
+			// It may say when to come back; Dial keeps to that when no other node takes it.
+			return nil, retryableError{
+				err:   errors.New("the Whisper egress is not ready to take the connection yet"),
+				after: parseRetryAfter(resp.Header.Get("Retry-After"), time.Now()),
+			}
 		}
 		return nil, fmt.Errorf("the Whisper egress refused the connection")
 	}
-	// Clear deadlines; from here it is an unbounded byte pipe.
-	_ = tlsConn.SetDeadline(time.Time{})
+	if !stop() {
+		// The stream was stopped while the answer came in; its deadline is set and nobody waits.
+		tlsConn.Close()
+		return nil, retryable(errors.New("the Whisper egress did not answer the CONNECT in time"))
+	}
+	// From here it is an unbounded byte pipe: no deadline is set, and none can be any more.
 	// If the egress sent extra buffered bytes after the CONNECT reply, preserve them.
 	if n := br.Buffered(); n > 0 {
 		pre, _ := br.Peek(n)
@@ -1072,9 +1111,10 @@ func (p *Proxy) SetDialObserver(f DialObserver) {
 // sees its own request fail through this proxy can report the real cause instead of guessing
 // at one. The dialer's error text is already written for a person and is already non-leaky by
 // contract - it never carries the target, the bearer, or a raw netstack error - which is
-// exactly what makes it worth keeping. A nil error records nothing and clears nothing.
+// exactly what makes it worth keeping. A nil error records nothing and clears nothing, and so
+// does a dial its own program gave up.
 func (p *Proxy) noteDialFailure(err error) {
-	if err == nil {
+	if err == nil || errors.Is(err, errGivenUp) {
 		return
 	}
 	p.failMu.Lock()
