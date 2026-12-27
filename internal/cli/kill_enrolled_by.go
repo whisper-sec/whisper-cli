@@ -87,6 +87,7 @@ func revokeEnrolledBy(keyID string, count int, yes bool) error {
 	recs := env.Result.Records()
 	if !g.jsonOut {
 		printEnrolledBy(recs)
+		noteNext(recs)
 	}
 	if !enrolledByComplete(recs) {
 		left := "it did not say how many"
@@ -147,6 +148,19 @@ func printEnrolledBy(recs []map[string]any) {
 		rows = append(rows, row)
 	}
 	printTable([]string{"AGENT", "STATUS", "LABEL", "DETAIL"}, rows)
+}
+
+// noteNext prints what the control plane says is still to do after a revoke, in its own words and
+// once, however many rows carry it. Most answers have no such column, and then nothing is said.
+func noteNext(recs []map[string]any) {
+	said := map[string]bool{}
+	for _, r := range recs {
+		next := client.NextStep(r)
+		if next != "" && !said[next] {
+			said[next] = true
+			fmt.Fprintf(os.Stderr, "whisper: %s\n", next)
+		}
+	}
 }
 
 func noteUnknownKey(rec map[string]any) {

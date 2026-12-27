@@ -1445,7 +1445,9 @@ var verifyEgress = verifyEgressLive
 
 func verifyEgressLive(ctx context.Context, c *client.Client, s *egressSession) error {
 	started := time.Now()
-	observed, err := c.ObservedEgressIP(ctx, s.useEndpoint())
+	ctx, limit, cancel := egressCheckContext(ctx, s.tier)
+	defer cancel()
+	observed, err := c.ObservedEgressIPWithin(ctx, s.useEndpoint(), limit)
 	if err != nil {
 		return explainVerifyFailure(s, started, err)
 	}

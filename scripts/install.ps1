@@ -486,13 +486,13 @@ function Start-StoppedSensor([bool]$Stopped, [string]$KeyWhy, [bool]$KeyKept) {
 # Get-WhisperElevatedLine: the one command that finishes a sensor install from an elevated
 # PowerShell: it puts whisper where only administrators can change it, binds the host and starts the
 # service. A key that is saved for this account is found again by the elevated run; without one
-# ($NeedKey) the line carries a quoted placeholder for it, never a real key. $Base is the base
-# someone chose with $WhisperCliBase, '' for none. A base from the environment is never passed on:
+# ($NeedKey) the line asks for it, unseen, so that no key is on the screen or kept in a history.
+# $Base is the base someone chose with $WhisperCliBase, '' for none. A base from the environment is never passed on:
 # an elevated run ignores that variable, and a line it is told to paste must not bring it back.
 # A base with a character a URL does not need is left out (Test-WhisperPlainBase).
 function Get-WhisperElevatedLine([string]$Base, [bool]$NeedKey) {
     $line = "`$env:WHISPER_SENSOR='1'; "
-    if ($NeedKey) { $line += "`$env:WHISPER_KEY='{your-key}'; " }
+    if ($NeedKey) { $line += "`$env:WHISPER_KEY=(New-Object Net.NetworkCredential('',(Read-Host 'Whisper API key' -AsSecureString))).Password; " }
     if (Test-WhisperPlainBase $Base) { $line += "`$WhisperCliBase='$Base'; " }
     return $line + 'irm https://get.whisper.online/install.ps1 | iex'
 }

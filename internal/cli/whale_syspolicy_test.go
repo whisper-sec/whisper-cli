@@ -189,7 +189,7 @@ func TestManagedPolicyRefusesInteractiveLoginFromTheRealLoginCommand(t *testing.
 	if !strings.Contains(err.Error(), wantKeyFile) {
 		t.Errorf("the refusal does not tell the user where the key they DO have comes from: %v", err)
 	}
-	if !strings.Contains(err.Error(), "whisper login <key>") {
+	if !strings.Contains(err.Error(), loginFromFileCmd) {
 		t.Errorf("the refusal does not name the way forward: %v", err)
 	}
 

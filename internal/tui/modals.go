@@ -249,6 +249,9 @@ func renderWriteCard(m writeResultMsg) string {
 	case "revoke", "identity-release":
 		b.WriteString("agent revoked\n\n")
 		writeKV(&b, m.summary, "agent", "status")
+		if next := client.NextStep(m.summary); next != "" {
+			b.WriteString("\n" + next + "\n")
+		}
 	case "policy":
 		b.WriteString("policy applied\n")
 	default:

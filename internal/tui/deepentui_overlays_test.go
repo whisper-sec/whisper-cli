@@ -486,6 +486,14 @@ func TestRenderWriteCardShapes(t *testing.T) {
 	if !strings.Contains(out, "agent revoked") || !strings.Contains(out, "revoked") {
 		t.Errorf("revoke card wrong: %q", out)
 	}
+	for _, next := range []any{nil, "", 7.0} {
+		if got := renderWriteCard(writeResultMsg{op: "revoke", summary: map[string]any{"agent": "a1", "status": "revoked", "next": next}}); got != out {
+			t.Errorf("with next %v the revoke card must stay as it is: %q", next, got)
+		}
+	}
+	if got := renderWriteCard(writeResultMsg{op: "revoke", summary: map[string]any{"agent": "a1", "status": "revoked", "next": "Do this next.\x1b[2J"}}); got != out+"\nDo this next. [2J\n" {
+		t.Errorf("the revoke card must end with what is left to do: %q", got)
+	}
 	out = renderWriteCard(writeResultMsg{op: "policy"})
 	if !strings.Contains(out, "policy applied") {
 		t.Errorf("policy card wrong: %q", out)

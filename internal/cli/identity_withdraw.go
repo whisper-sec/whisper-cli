@@ -46,6 +46,9 @@ type identityWithdrawal struct {
 	Stops      []string `json:"stops,omitempty"`
 	Stays      []string `json:"stays,omitempty"`
 	FQDN       string   `json:"fqdn,omitempty"`
+	// Next is what the plane says is still to do after a withdraw, in its own words. Most answers
+	// have none.
+	Next string `json:"next,omitempty"`
 	// Code and Message carry the plane's refusal when Status is failed, so the app, which reads
 	// only stdout, can say it in words (a missing scope, a reallocated address).
 	Code    string `json:"code,omitempty"`
@@ -166,6 +169,9 @@ func newIdentityWithdrawCmd() *cobra.Command {
 				return failWithdrawal(doc, withdrawScopeHint(err))
 			}
 			doc.Status = "withdrawn"
+			if recs := env.Result.Records(); len(recs) > 0 {
+				doc.Next = client.NextStep(recs[0])
+			}
 			return printWithdrawal(cmd, doc)
 		},
 	}
@@ -410,6 +416,9 @@ func printWithdrawal(cmd *cobra.Command, doc identityWithdrawal) error {
 		fmt.Fprintf(out, "whisper: %s withdrawn\n", doc.Address)
 		if doc.Reversible != nil && *doc.Reversible {
 			fmt.Fprintf(out, "whisper: to take it back: whisper identity restore %s\n", doc.Address)
+		}
+		if doc.Next != "" {
+			fmt.Fprintf(out, "whisper: %s\n", doc.Next)
 		}
 	case "restored":
 		fmt.Fprintf(out, "whisper: %s restored\n", firstNonBlank(doc.Address, doc.Agent))

@@ -58,7 +58,7 @@ func (w *controlWait) ctx() (context.Context, context.CancelFunc) {
 			d = left
 		}
 	}
-	return context.WithTimeout(context.Background(), d)
+	return context.WithTimeout(withCommandLife(context.Background()), d)
 }
 
 // do runs step until it succeeds, gets a real answer, or the budget is spent.

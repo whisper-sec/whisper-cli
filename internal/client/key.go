@@ -196,7 +196,7 @@ func NoKeyHint() string { return NoKeyAdvice("run: whisper login") }
 // noKeyError is the refusal of a call that needs a key; need opens its sentence.
 func noKeyError(need string) *ProblemError {
 	return &ProblemError{Status: 401, Title: "no key",
-		Detail: need + " - " + NoKeyAdvice("run 'whisper login', set WHISPER_API_KEY, or pass --key")}
+		Detail: need + " - " + NoKeyAdvice("run 'whisper login', set WHISPER_API_KEY, or pass --key-file")}
 }
 
 // readKeyFileFn is the key-file read, a variable so a test can prove the file is never
@@ -298,7 +298,7 @@ func ResolveCredential(opts KeyLadderOptions) (Credential, error) {
 type KeychainError struct{ Err error }
 
 func (e *KeychainError) Error() string {
-	return fmt.Sprintf("could not read the Whisper key from the login keychain: %v (unlock the keychain, sign in again with 'whisper login', or pass --key)", e.Err)
+	return fmt.Sprintf("could not read the Whisper key from the login keychain: %v (unlock the keychain, sign in again with 'whisper login', or pass --key-file)", e.Err)
 }
 
 func (e *KeychainError) Unwrap() error { return e.Err }

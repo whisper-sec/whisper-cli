@@ -458,16 +458,23 @@ func stopAsked(stop <-chan struct{}) bool {
 // stop ends then, not at its own timeout.
 func ctxUntilStop(stop <-chan struct{}) (context.Context, context.CancelFunc) {
 	cx, cancel := ctx()
-	if stop != nil {
-		go func() {
-			select {
-			case <-stop:
-				cancel()
-			case <-cx.Done():
-			}
-		}()
+	if stop == nil {
+		return cx, cancel
 	}
-	return cx, cancel
+	// The stop ends the life itself, so it also ends the egress check, which may outlast cx.
+	life, end := context.WithCancel(context.Background())
+	go func() {
+		select {
+		case <-stop:
+			end()
+		case <-life.Done():
+		}
+	}()
+	context.AfterFunc(life, cancel)
+	if commandLife(cx) != nil {
+		cx = context.WithValue(cx, commandLifeKey{}, life)
+	}
+	return cx, end
 }
 
 // removeOwnPIDFile removes the pidfile only while it still names this process. A daemon that

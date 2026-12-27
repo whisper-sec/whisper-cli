@@ -53,8 +53,21 @@ func (c *Client) ObservedEgressIP(ctx context.Context, proxyEndpoint string) (st
 	if err != nil {
 		return "", &ProblemError{Status: 400, Detail: "the local egress proxy endpoint is malformed"}
 	}
-	return c.fetchEchoIP(ctx, pu)
+	return c.fetchEchoIP(ctx, pu, EchoTimeout)
 }
+
+// ObservedEgressIPWithin is ObservedEgressIP for a caller that waits longer: limit bounds the whole
+// request, the local proxy's own wait for the egress included. The end of ctx still ends it.
+func (c *Client) ObservedEgressIPWithin(ctx context.Context, proxyEndpoint string, limit time.Duration) (string, error) {
+	pu, err := url.Parse(strings.TrimSpace(proxyEndpoint))
+	if err != nil || pu.Host == "" {
+		return c.ObservedEgressIP(ctx, proxyEndpoint) // which says what is wrong with it
+	}
+	return c.fetchEchoIP(ctx, pu, limit)
+}
+
+// EchoTimeout is how long one echo request may take where nobody asked for more.
+const EchoTimeout = 25 * time.Second
 
 // DirectEgressIP fetches the same keyless echo WITHOUT the local egress proxy, so the
 // observed source is the host's OWN (direct, un-tunnelled) public IP. verifyEgress uses it
@@ -64,12 +77,12 @@ func (c *Client) ObservedEgressIP(ctx context.Context, proxyEndpoint string) (st
 // DIFFERS from this direct source proves the traffic is genuinely leaving through Whisper and
 // not leaking straight out of the host. Never logs the URL or body.
 func (c *Client) DirectEgressIP(ctx context.Context) (string, error) {
-	return c.fetchEchoIP(ctx, nil) // nil proxy → direct
+	return c.fetchEchoIP(ctx, nil, EchoTimeout) // nil proxy → direct
 }
 
 // fetchEchoIP GETs the keyless source-IP echo, routed via proxyURL when non-nil (through the
 // Whisper egress) or directly when nil. Returns the observed source IP the server saw.
-func (c *Client) fetchEchoIP(ctx context.Context, proxyURL *url.URL) (string, error) {
+func (c *Client) fetchEchoIP(ctx context.Context, proxyURL *url.URL, limit time.Duration) (string, error) {
 	echoURL := orDefault(c.echoURL, DefaultEcho(c.controlURL))
 
 	var proxy func(*http.Request) (*url.URL, error)
@@ -84,7 +97,7 @@ func (c *Client) fetchEchoIP(ctx context.Context, proxyURL *url.URL) (string, er
 		ExpectContinueTimeout: 1 * time.Second,
 		DialContext:           guardedDial(&net.Dialer{Timeout: 15 * time.Second}),
 	}
-	httpc := &http.Client{Transport: tr, Timeout: 25 * time.Second}
+	httpc := &http.Client{Transport: tr, Timeout: limit}
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, echoURL, nil)
 	if err != nil {

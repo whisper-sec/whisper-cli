@@ -187,6 +187,22 @@ func TestLoadPolicyAndRunWrite(t *testing.T) {
 	}
 }
 
+// The policy view writes what is staged in it and nothing else.
+func TestThePolicyViewWritesOnlyWhatIsStaged(t *testing.T) {
+	c, lastQ := deepentui_control(t, 200, deepentui_env(`"key","value"`, `["default","deny"]`))
+	a := newTestApp(t, 100, 30)
+	a.client = c
+	a.policyView.defaultAction = "deny"
+	a.policyView.block = []string{"bad.example"}
+	if m := a.policyView.write()().(writeResultMsg); m.err != nil {
+		t.Fatalf("write: %v", m.err)
+	}
+	want := client.BuildAgentsQuery("policy", map[string]any{"default": "deny", "block": []any{"bad.example"}})
+	if *lastQ != want {
+		t.Fatalf("sent %q, want %q", *lastQ, want)
+	}
+}
+
 // TestLgEnrichASNFailOpen covers the one-round-trip ASN enrichment: a hit, an honest
 // empty miss, and a transport error that folds as a miss (never load-bearing).
 func TestLgEnrichASNFailOpen(t *testing.T) {

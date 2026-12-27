@@ -31,6 +31,8 @@ import (
 //     is the egress's verdict (a 407 for the token, a refusal, a target that did not answer)
 //     is returned at once: another node would say the same, only later.
 //
+// When no node carries the stream because none is ready yet, door.go waits and asks again.
+//
 // A stream that breaks after bytes have flowed cannot be re-dialled without corrupting it, so
 // it is counted instead (Proxy.MidStreamBreaks) and the client sees the close it would have
 // seen anyway. Its next stream goes to a survivor.
@@ -55,12 +57,15 @@ type candidate struct {
 }
 
 // retryableError marks a dial failure that is the node's, not the egress's verdict.
-type retryableError struct{ err error }
+type retryableError struct {
+	err   error
+	after time.Duration // when the node said to come back, from now; 0 when it did not say
+}
 
 func (r retryableError) Error() string { return r.err.Error() }
 func (r retryableError) Unwrap() error { return r.err }
 
-func retryable(err error) error { return retryableError{err} }
+func retryable(err error) error { return retryableError{err: err} }
 
 // certificateError marks a node whose certificate did not verify. Another node can still be
 // tried, because the bearer is sent only after a verified handshake; the reason is reported
@@ -209,6 +214,7 @@ type raceResult struct {
 	won    candidate   // the candidate it belongs to
 	rest   []candidate // the candidates still to try if the winner fails later, in order
 	failed []candidate // the candidates whose TCP connect failed in this race
+	closed bool        // at least one of them failed at the node, in a way that waiting may cure
 	err    error       // the last connect failure, or the stream's own end
 }
 
@@ -278,6 +284,7 @@ func (u *upstream) race(ctx context.Context, cands []candidate) raceResult {
 				continue
 			}
 			res.failed = append(res.failed, cands[a.i])
+			res.closed = res.closed || !isLasting(a.err)
 			res.err = a.err
 			if started < len(cands) {
 				start()

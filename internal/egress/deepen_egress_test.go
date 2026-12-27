@@ -711,7 +711,7 @@ func TestDeepenEgress_UpstreamErrorMapping(t *testing.T) {
 // TestDeepenEgress_HostNormalization pins StartLocalProxy's liberal-accept
 // input handling (Postel): a bare hostname defaults to :443, a scheme /
 // userinfo / path are stripped, the SNI is the hostname alone, the bearer is
-// encoded exactly as Basic w:<bearer>, and the dial timeout defaults to 30s.
+// encoded exactly as Basic w:<bearer>, and the dial timeout defaults to 90s.
 // White-box on the same-package upstream, because these values only otherwise
 // surface against a live egress.
 func TestDeepenEgress_HostNormalization(t *testing.T) {
@@ -732,8 +732,8 @@ func TestDeepenEgress_HostNormalization(t *testing.T) {
 	if u.tlsConf.ServerName != "egress.whisper.online" {
 		t.Fatalf("SNI = %q, want egress.whisper.online (hostname only, no port)", u.tlsConf.ServerName)
 	}
-	if u.dialTO != 30*time.Second {
-		t.Fatalf("default dial timeout = %v, want 30s", u.dialTO)
+	if u.dialTO != 90*time.Second {
+		t.Fatalf("default dial timeout = %v, want 90s", u.dialTO)
 	}
 	if want := "Basic " + base64.StdEncoding.EncodeToString([]byte("w:et_norm")); u.auth != want {
 		t.Fatalf("auth header = %q, want %q", u.auth, want)

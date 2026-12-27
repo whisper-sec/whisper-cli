@@ -19,6 +19,10 @@ import (
 // Like every init target these files live ONLY under .whisper/ (clobber-safe, never the user's own
 // docker-compose.yml / manifests) - they are overlays the user composes in, not edits to their files.
 
+// ProjectKeyFile is where the lines we print for a project keep its key: git ignores .whisper/, so
+// the key is not committed with the project.
+const ProjectKeyFile = ".whisper/whisper.key"
+
 // ContainerImage is the official multi-arch image the sidecar runs.
 const ContainerImage = "ghcr.io/whisper-sec/whisper:latest"
 
@@ -63,7 +67,9 @@ func composeContent(cfg Config, service string) string {
 	s := "# whisper-managed - `whisper init compose`. A Whisper egress sidecar; merge it alongside\n" +
 		"# your compose:  docker compose -f docker-compose.yml -f .whisper/compose.yml up\n" +
 		"# Give the app service that should egress:  network_mode: \"service:whisper\"  +  env_file: [.whisper/proxy.env]\n" +
-		"# Export WHISPER_API_KEY in your shell first (it is read from the environment, never written here).\n" +
+		"# Set WHISPER_API_KEY in your shell first, from a file (it is read from the environment, never written here):\n" +
+		"#   export WHISPER_API_KEY=\"$(cat " + ProjectKeyFile + ")\"\n" +
+		"#   PowerShell: $env:WHISPER_API_KEY = cat " + ProjectKeyFile + "\n" +
 		"services:\n" +
 		"  whisper:\n" +
 		fmt.Sprintf("    image: %s\n", ContainerImage) +
@@ -82,6 +88,10 @@ func composeContent(cfg Config, service string) string {
 	return s
 }
 
+// K8sSecretCmd makes the secret the sidecar reads its key from, out of a file, so that the key is not
+// on a command line.
+const K8sSecretCmd = "kubectl create secret generic whisper --from-file=api-key=" + ProjectKeyFile
+
 func k8sContent(cfg Config) string {
 	port := cfg.Port
 	ep := fmt.Sprintf("http://127.0.0.1:%d", port)
@@ -89,7 +99,7 @@ func k8sContent(cfg Config) string {
 	return "# whisper-managed - `whisper init k8s`. A NATIVE sidecar (initContainer restartPolicy: Always,\n" +
 		"# Kubernetes >= 1.29) that egresses the Pod through a Whisper /128. Merge into your\n" +
 		"# Deployment/Pod spec (spec.template.spec) and set the app container name + the WHISPER_API_KEY secret:\n" +
-		"#   kubectl create secret generic whisper --from-literal=api-key=whisper_live_xxx\n" +
+		"#   " + K8sSecretCmd + "   (a file with only the key in it)\n" +
 		"spec:\n" +
 		"  template:\n" +
 		"    spec:\n" +

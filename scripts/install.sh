@@ -2,9 +2,8 @@
 # -----------------------------------------------------------------------------
 # install.sh - the ONE Whisper installer (POSIX).   curl -fsSL https://get.whisper.online | sh
 #
-#   curl -H "X-API-Key: whisper_live_xxx" https://get.whisper.online | sh   # zero prompts
-#   curl https://get.whisper.online | sh -s -- whisper_live_xxx              # key as first arg
-#   curl https://get.whisper.online | sh                                     # then: whisper
+#   curl https://get.whisper.online | sh                                       # then: whisper
+#   curl https://get.whisper.online | WHISPER_API_KEY="$(cat whisper.key)" sh  # zero prompts, the key from a file
 #
 # This is the SAME installer that get.whisper.online serves - it is published here,
 # in the public whisper-cli repo, so the entire install path is inspectable. By
