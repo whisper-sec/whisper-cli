@@ -44,17 +44,49 @@ func allowControlWait(t *testing.T, budget time.Duration) {
 	t.Cleanup(func() { controlWaitBudget, controlWaitSteps = b, s })
 }
 
-// lateControl runs start against the address of a control API that refuses connections until after
-// has passed, and answers with h from then on. When another process took the number meanwhile, start
-// runs again on a fresh one; h was never reached then, so what it recorded is the last run's alone.
+// onceSaid is a writer that closes seen when what was written to it holds line.
+type onceSaid struct {
+	line string
+	seen chan struct{}
+	got  []byte
+	done bool
+}
+
+func (o *onceSaid) Write(b []byte) (int, error) {
+	if o.got = append(o.got, b...); !o.done && bytes.Contains(o.got, []byte(o.line)) {
+		o.done = true
+		close(o.seen)
+	}
+	return len(b), nil
+}
+
+// lateControl runs start against the address of a control API that refuses connections at first and
+// answers with h later: once start has said, through captureStd, that it waits, or, for a start whose
+// words are not captured, when after has passed (more than zero). A clock would not do for a test that
+// asserts the wait: on a busy host the start's first call can come after any delay chosen here, find the
+// API there, and rightly not wait. A start that never says it waits meets no API until it gives up.
+//
+// When another process took the number meanwhile, start runs again on a fresh one; h was never reached
+// then, so what it recorded is the last run's alone.
 func lateControl(t *testing.T, h http.Handler, after time.Duration, start func(url string)) {
 	t.Helper()
 	testenv.NumberedPort(t, func(port int) error {
 		addr := net.JoinHostPort("127.0.0.1", strconv.Itoa(port))
 		lost := make(chan error, 1)
 		done := make(chan struct{})
+		said := &onceSaid{line: waitLine, seen: make(chan struct{})}
+		var due <-chan time.Time
+		if after > 0 {
+			due = time.After(after)
+		}
+		stderrTap = said
+		defer func() { stderrTap = nil }()
 		go func() {
-			time.Sleep(after)
+			select {
+			case <-said.seen:
+			case <-due:
+			case <-done: // start ended without a wait: the bind below still tells whether another process answered it
+			}
 			l, err := net.Listen("tcp", addr)
 			if err != nil {
 				lost <- fmt.Errorf("%w: %w", testenv.ErrPortTaken, err)
@@ -145,7 +177,7 @@ func TestAStartWhileTheControlAPIRefusesWaitsAndMakesOneAgent(t *testing.T) {
 			p := &pickPlane{agents: pickFleet}
 			var url, stderr string
 			var err error
-			lateControl(t, p.serve(t).Config.Handler, 300*time.Millisecond, func(u string) {
+			lateControl(t, p.serve(t).Config.Handler, 0, func(u string) {
 				url = u
 				stderr, err = runRoot(t, u, tc.args(filepath.Join(t.TempDir(), "agent"))...)
 			})
@@ -302,7 +334,7 @@ func TestAnAgentSomebodyElseMadeIsStillRefused(t *testing.T) {
 		`"message":"an identical registration already produced agent ag_1","agent":"ag_1","address":"` + pickMinted + `"}}`}
 	var stderr string
 	var err error
-	lateControl(t, p.serve(t).Config.Handler, 200*time.Millisecond, func(url string) {
+	lateControl(t, p.serve(t).Config.Handler, 0, func(url string) {
 		stderr, err = runRoot(t, url, "run", "--create", "--name", "fresh", "--agent-file", filepath.Join(t.TempDir(), "a"), "--", "true")
 	})
 	if n := len(p.bodies("register")); n != 1 || waitLines(stderr) != 1 {
@@ -344,7 +376,7 @@ func TestEnsureAsksForTheControlAPIBeforeItStartsADaemon(t *testing.T) {
 	p := &pickPlane{agents: pickFleet}
 	var stderr string
 	var err error
-	lateControl(t, p.serve(t).Config.Handler, 200*time.Millisecond, func(url string) {
+	lateControl(t, p.serve(t).Config.Handler, 0, func(url string) {
 		g = globalFlags{controlURL: url, key: "whisper_live_test"}
 		_, stderr = captureStd(t, func() { err = controlReadyLive() })
 	})
@@ -421,7 +453,7 @@ func TestAQuietEnsureLeavesTheWaitToItsDaemon(t *testing.T) {
 	if err := os.MkdirAll(filepath.Dir(cfg), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(cfg, []byte(`{"schemaVersion":1,"agent":"2a04:2a01::2","tier":"socks5","port":29091}`), 0o600); err != nil {
+	if err := os.WriteFile(cfg, []byte(`{"schemaVersion":1,"agent":"2a04:2a01::2","tier":"socks5","port":29091}`), 0o600); err != nil { // agent block: the profile as connect writes it
 		t.Fatal(err)
 	}
 	for quiet, want := range map[bool]int{true: 0, false: 1} {
@@ -430,7 +462,7 @@ func TestAQuietEnsureLeavesTheWaitToItsDaemon(t *testing.T) {
 		controlReady = func() error { asked++; return nil }
 		spawnConnectDaemon = func(projcfg.Paths) error {
 			live = true
-			writeSessionRecord(ownedSession("2a04:2a01::2", "socks5h://127.0.0.1:29091", "socks5"))
+			writeSessionRecord(ownedSession("2a04:2a01::2", "socks5h://127.0.0.1:29091", "socks5")) // agent block: the same agent
 			return nil
 		}
 		g = globalFlags{quiet: quiet}

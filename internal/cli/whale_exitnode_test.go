@@ -5,9 +5,12 @@ package cli
 
 import (
 	"encoding/json"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
+	"github.com/whisper-sec/whisper-cli/internal/instcfg"
 	"github.com/whisper-sec/whisper-cli/internal/whale"
 )
 
@@ -43,7 +46,7 @@ func TestExitCandidatesCarryTheMeasuredRTT(t *testing.T) {
 	if got[0].RTTMs != 24.3 || !strings.Contains(got[0].Note, "ipv6") {
 		t.Fatalf("candidate = %+v, want the measurement and the family it came from", got[0])
 	}
-	if got[0].ASN != whisperEgressASN {
+	if got[0].ASN != egressASN() {
 		t.Fatalf("asn = %q, want the ASN an agent's traffic actually presents", got[0].ASN)
 	}
 }
@@ -167,9 +170,9 @@ func TestAppendUniqueDoesNotRepeatANote(t *testing.T) {
 // reads like a broken feature, so the list must say how to make the graph ranking visible.
 func TestExitNodeListHintsHowToSeeTheGraphRankingWhenNothingIsKnown(t *testing.T) {
 	view := whaleExitView{Candidates: []whale.ExitCandidate{
-		{Name: "ns1.whisper.online", Kind: "box", ASN: whisperEgressASN, RTTMs: 31,
+		{Name: "ns1.whisper.online", Kind: "box", ASN: egressASN(), RTTMs: 31,
 			Density: whale.NewDensity(nil, nil, "no-routed-space")},
-		{Name: "ns2.whisper.online", Kind: "box", ASN: whisperEgressASN, RTTMs: 33,
+		{Name: "ns2.whisper.online", Kind: "box", ASN: egressASN(), RTTMs: 33,
 			Density: whale.NewDensity(nil, nil, "no-routed-space")},
 	}}
 	hint := densityHintFor(view.Candidates)
@@ -177,9 +180,32 @@ func TestExitNodeListHintsHowToSeeTheGraphRankingWhenNothingIsKnown(t *testing.T
 		t.Fatal("no hint on a list where every density is unknown: the reader is left thinking the " +
 			"graph ranking does not work")
 	}
-	for _, want := range []string{"--asn", whisperEgressASN, "round trip"} {
+	for _, want := range []string{"--asn", egressASN(), "round trip"} {
 		if !strings.Contains(hint, want) {
 			t.Fatalf("hint %q does not mention %q", hint, want)
+		}
+	}
+}
+
+// Another installation's egress points carry its own AS number, or none; never the public one's.
+func TestExitCandidatesCarryTheInstallationsOwnASN(t *testing.T) {
+	report := whale.NetcheckReport{Boxes: []whale.BoxReport{{Host: "ns1.example.net"}}}
+	if got := exitCandidatesFromReport(report)[0].ASN; got != "AS219419" {
+		t.Fatalf("control: the public installation's candidate has asn %q", got)
+	}
+	for network, want := range map[string]string{"asn: 64496, ": "AS64496", "": ""} {
+		doc := filepath.Join(t.TempDir(), "installation.yaml")
+		body := "installation: { name: lab, base_domain: example.net }\nnetwork: { " + network + "agent_prefix: 2001:db8:a000::/35 }\n"
+		if err := os.WriteFile(doc, []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv(instcfg.EnvVar, doc)
+		instcfg.Reset()
+		t.Cleanup(instcfg.Reset)
+		got := exitCandidatesFromReport(report)
+		hint := densityHintFor(got)
+		if got[0].ASN != want || !strings.Contains(hint, want) || strings.Contains(hint, "219419") {
+			t.Errorf("with %q: asn %q, hint %q; want %q", network, got[0].ASN, hint, want)
 		}
 	}
 }
@@ -189,7 +215,7 @@ func TestExitNodeListHintsHowToSeeTheGraphRankingWhenNothingIsKnown(t *testing.T
 func TestExitNodeHintDisappearsOnceADensityIsKnown(t *testing.T) {
 	known := 0.0002
 	cands := []whale.ExitCandidate{
-		{Name: "ns1.whisper.online", Kind: "box", ASN: whisperEgressASN,
+		{Name: "ns1.whisper.online", Kind: "box", ASN: egressASN(),
 			Density: whale.NewDensity(nil, nil, "no-routed-space")},
 		{Name: "AS3320", Kind: "asn", ASN: "AS3320",
 			Density: whale.NewDensity(&known, &known, "computed")},

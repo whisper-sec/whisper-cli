@@ -825,7 +825,7 @@ func mcpToolEgressConfig(args json.RawMessage) mcpToolResult {
 	}
 	start := fmt.Sprintf("whisper connect --port %d", port)
 	if agent := strings.TrimSpace(a.Agent); agent != "" {
-		start = fmt.Sprintf("whisper connect --agent %s --port %d", agent, port)
+		start = fmt.Sprintf("whisper connect --agent %s --port %d", pasteName(agent, "agent"), port)
 	}
 	out := map[string]any{
 		"proxy_http":   fmt.Sprintf("http://127.0.0.1:%d", port),

@@ -5,6 +5,7 @@ package wgtun
 
 import (
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
 	"errors"
@@ -46,6 +47,28 @@ func GenerateKeypair() (Keypair, error) {
 		PrivateKeyHex:   hex.EncodeToString(priv[:]),
 		PublicKeyBase64: base64.StdEncoding.EncodeToString(pub),
 	}, nil
+}
+
+// KeyFingerprint names a public key without showing it: the first 16 characters, lower-case hex, of
+// the sha256 over the key in base64 as `wg` prints it, with no newline. Whoever can see the peer on
+// the box makes the same sum there. "" when the key is not one.
+func KeyFingerprint(publicKeyBase64 string) string {
+	raw, err := base64.StdEncoding.DecodeString(publicKeyBase64)
+	// The decoder skips line breaks, and a key with one in it would give another sum.
+	if err != nil || len(raw) != 32 || base64.StdEncoding.EncodeToString(raw) != publicKeyBase64 {
+		return ""
+	}
+	sum := sha256.Sum256([]byte(publicKeyBase64))
+	return hex.EncodeToString(sum[:8])
+}
+
+// KeyFingerprint names the key this tunnel's device runs with (see the function of that name).
+func (t *Tunnel) KeyFingerprint() string {
+	raw, err := hex.DecodeString(t.selfPubHex)
+	if err != nil {
+		return ""
+	}
+	return KeyFingerprint(base64.StdEncoding.EncodeToString(raw))
 }
 
 // publicKeyHexOf is the public half of a hex private key, in hex, or "" when it is not a key. The
@@ -107,6 +130,9 @@ func FromWgQuick(serverPubB64, endpoint, address, dns, nat64Prefix, wgQuick, pri
 	dnsStr := firstNonEmpty(strings.TrimSpace(dns), firstField(pq["DNS"]))
 	if d, err := netip.ParseAddr(dnsStr); err == nil {
 		cfg.DNS = d
+	}
+	if list := DNSServers(dns, wgQuick); len(list) > 1 && list[0] == cfg.DNS {
+		cfg.SecondDNS = list[1]
 	}
 
 	if p, perr := ParseNAT64Prefix(nat64Prefix); perr == nil {

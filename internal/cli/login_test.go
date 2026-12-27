@@ -45,7 +45,7 @@ func TestLogin_KeyArg_SavesAndVerifies(t *testing.T) {
 	defer restore()
 
 	cmd := newLoginCmd()
-	cmd.SetArgs([]string{"whisper_live_argkey"})
+	cmd.SetArgs([]string{"whisper_live_argument_key"})
 	if err := cmd.Execute(); err != nil {
 		t.Fatalf("login <key> errored: %v", err)
 	}
@@ -53,8 +53,8 @@ func TestLogin_KeyArg_SavesAndVerifies(t *testing.T) {
 	if err != nil {
 		t.Fatalf("key file not written: %v", err)
 	}
-	if string(got) != "whisper_live_argkey" {
-		t.Fatalf("saved key = %q, want whisper_live_argkey", string(got))
+	if string(got) != "whisper_live_argument_key" {
+		t.Fatalf("saved key = %q, want whisper_live_argument_key", string(got))
 	}
 	if !verified {
 		t.Fatal("expected the control plane to be hit for verification")

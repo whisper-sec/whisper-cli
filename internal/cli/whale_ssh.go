@@ -485,6 +485,7 @@ func dialWhaleSSH(cx context.Context, v whaleSSHVerification, user string, port 
 			if cleanup != nil {
 				cleanup()
 			}
+			whaleFleetNames.end() // os.Exit skips what Execute does last
 			os.Exit(ee.ExitCode())
 		}
 		if _, lookErr := exec.LookPath(sshPath); lookErr != nil {

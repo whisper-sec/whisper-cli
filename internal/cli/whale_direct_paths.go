@@ -8,11 +8,14 @@ import (
 	"encoding/json"
 	"errors"
 	"math"
+	"net/http"
 	"net/netip"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
+	"github.com/whisper-sec/whisper-cli/internal/client"
 	"github.com/whisper-sec/whisper-cli/internal/wgtun"
 	"github.com/whisper-sec/whisper-cli/internal/whale"
 )
@@ -49,7 +52,9 @@ import (
 // that sends the packets, so it checks that each row names exactly one /128 inside
 // 2a04:2a01::/32 and an endpoint that is not loopback, not link-local, not on a tailnet and
 // not our own overlay. A row that fails is skipped and the rest are installed.
-func whalePeerSource() func(context.Context) ([]wgtun.Peer, error) {
+//
+// keys, when not nil, exchanges the pairs' pre-shared keys on the same read and learns the relays from it.
+func whalePeerSource(keys pairKeyExchange) func(context.Context) ([]wgtun.Peer, error) {
 	renewer := &enrolRenewer{}
 	return func(ctx context.Context) ([]wgtun.Peer, error) {
 		c, err := resolveClient(false, false)
@@ -69,7 +74,13 @@ func whalePeerSource() func(context.Context) ([]wgtun.Peer, error) {
 		if r := renewer.arg(sent, signEnrolRenewal); r != nil {
 			args["enrol_renewal"] = r
 		}
-		env, err := c.Agents(ctx, "list", args)
+		if keys != nil {
+			keys.fill(args, sent)
+		}
+		env, err := readWithoutRefusedExtras(args, func() (*client.Envelope, error) {
+			sent = time.Now()
+			return c.Agents(ctx, "list", args)
+		})
 		received := time.Now()
 		if err != nil {
 			return nil, err
@@ -90,7 +101,80 @@ func whalePeerSource() func(context.Context) ([]wgtun.Peer, error) {
 		// The same good read carries the fleet's members-only names; a failed read (above)
 		// never reaches here, so the names already held keep answering through it.
 		whaleFleetNames.apply(fleetSnapshotFromRows(records))
-		return peersFromRowsRead(records, sent, received), nil
+		peers := peersFromRowsRead(records, sent, received)
+		if keys != nil {
+			peers = keys.observe(records, peers, received)
+		}
+		return peers, nil
+	}
+}
+
+// readWithoutRefusedExtras reads the peer map, and once more without the pair keys and the relays when a read that
+// carried either is refused: neither ever costs a node its peers.
+func readWithoutRefusedExtras(args map[string]any, read func() (*client.Envelope, error)) (*client.Envelope, error) {
+	env, err := read()
+	_, keys := args["pair_keys"]
+	_, relays := args["relay"]
+	if !(keys || relays) || !refusedForItsContent(env, err) {
+		return env, err
+	}
+	debugf("whale: the peer map was refused with pair keys or relays on it, so it is read without them: %v", err)
+	delete(args, "pair_keys")
+	delete(args, "relay")
+	return read()
+}
+
+// refusedForItsContent reports an answer that a smaller question may not get: not a fault on the way, a busy
+// service or a credential.
+func refusedForItsContent(env *client.Envelope, err error) bool {
+	status := 0
+	var p *client.ProblemError
+	switch {
+	case errors.As(err, &p):
+		status = p.Status
+	case err != nil || env == nil || env.Ok:
+		return false
+	case env.Err != nil && env.Err.Status != 0:
+		status = env.Err.Status
+	default:
+		status = env.Status
+	}
+	switch status {
+	case http.StatusBadRequest, http.StatusRequestEntityTooLarge, http.StatusUnprocessableEntity,
+		http.StatusInternalServerError:
+		return true
+	}
+	return false
+}
+
+// pairKeyExchange agrees on a pre-shared key with each direct peer, and finds the relays for the peers without a
+// direct path. fill puts what it has to say into the next peer-map read; observe takes the answer and returns the
+// peers with their keys, and with the relayed ones among them.
+type pairKeyExchange interface {
+	wgtun.PairKeys
+	fill(args map[string]any, now time.Time)
+	observe(records []map[string]any, peers []wgtun.Peer, now time.Time) []wgtun.Peer
+	relays() wgtun.Relays
+}
+
+// startPairKeys makes the exchange for one tunnel, that of the node at self. nil in a build without one: direct
+// peers then carry no pre-shared key and no relay is used, as before.
+var startPairKeys func(self netip.Addr) pairKeyExchange
+
+// noPairKeyLine is what `connect` says in a build without the exchange, such as one made from the public
+// source: the tunnel works, and its direct peers have no pre-shared key.
+const noPairKeyLine = "This build sets no extra pre-shared key between direct peers; the official whisper binary agrees on one with peers that can. " +
+	"The tunnel is encrypted either way."
+
+// noPairKeyNotice says noPairKeyLine once per process, however often a tunnel is brought up again.
+var noPairKeyNotice onceNotice
+
+type onceNotice struct{ once sync.Once }
+
+// say prints through logf, which is nil under --quiet: that says nothing and does not spend the one line.
+func (n *onceNotice) say(logf func(string, ...any)) {
+	if logf != nil {
+		n.once.Do(func() { logf(noPairKeyLine) })
 	}
 }
 

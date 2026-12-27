@@ -287,6 +287,7 @@ func runEnforced(agent, agentFile, tier, flagUser, name string, childArgs []stri
 			n = int(ss)
 		}
 		fmt.Fprintf(os.Stderr, "whisper: %v: the enforced run was torn down (agent session killed%s)\n", s, icmpEnded(icmpRefused))
+		whaleFleetNames.end() // os.Exit skips what Execute does last
 		os.Exit(128 + n)
 	}()
 
@@ -331,6 +332,7 @@ func runEnforced(agent, agentFile, tier, flagUser, name string, childArgs []stri
 	// CLI waits it out. A SIGTERM or SIGHUP sent to the CLI is passed on to the agent's group.
 	fwd := make(chan os.Signal, 4)
 	signal.Notify(fwd, syscall.SIGTERM, syscall.SIGHUP)
+	defer whaleFleetNames.stops.leaveTo(stopSignals...)()
 	signal.Ignore(syscall.SIGINT, syscall.SIGQUIT)
 	defer signal.Stop(fwd)
 	early.stop()
@@ -388,6 +390,7 @@ func runEnforced(agent, agentFile, tier, flagUser, name string, childArgs []stri
 	// os.Exit runs no deferred call, so the /128, the tunnel and the lock are let go here.
 	hold.release(sess.Stop)
 	lock.Release()
+	whaleFleetNames.end() // os.Exit skips what Execute does last
 	os.Exit(code)
 	return nil
 }

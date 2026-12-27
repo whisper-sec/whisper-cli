@@ -8,12 +8,14 @@ import (
 	"encoding/json"
 	"fmt"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
 	"github.com/spf13/cobra"
 
 	"github.com/whisper-sec/whisper-cli/internal/client"
+	"github.com/whisper-sec/whisper-cli/internal/instcfg"
 	"github.com/whisper-sec/whisper-cli/internal/whale"
 )
 
@@ -145,8 +147,8 @@ func buildWhaleExitNodes(cx context.Context, extraASNs []string) whaleExitView {
 }
 
 // densityHintFor is the line that makes this verb's own promise reachable. The default
-// candidate set is the Whisper egress points, all of which present AS219419, and the graph
-// holds no routed space for our own ASN - so a plain `exit-node list` shows two rows of
+// candidate set is the installation's egress points, which all present one ASN, and the graph
+// holds no routed space for the public one's - so a plain `exit-node list` shows two rows of
 // `unknown` and a reader could reasonably conclude the graph ranking does not work. It
 // works; it has nothing to rank. Saying how to give it something to rank is the difference
 // between a help text that is true and one that is merely defensible.
@@ -158,9 +160,12 @@ func densityHintFor(candidates []whale.ExitCandidate) string {
 			return ""
 		}
 	}
+	why := "the Whisper egress points all present " + egressASN() + ", and the graph holds no routed space for it"
+	if egressASN() == "" {
+		why = "this installation's document names no AS number for its egress points, so there was nothing to ask"
+	}
 	return "no candidate here has a graph density, so this list is ordered on the measured round trip. " +
-		"That is not the graph failing: the Whisper egress points all present AS219419, and the graph " +
-		"holds no routed space for it. To see the graph ranking, name transit ASNs to compare: " +
+		"That is not the graph failing: " + why + ". To see the graph ranking, name transit ASNs to compare: " +
 		"`whisper whale exit-node list --asn AS3320,AS20473`."
 }
 
@@ -170,7 +175,7 @@ func densityHintFor(candidates []whale.ExitCandidate) string {
 func exitCandidatesFromReport(report whale.NetcheckReport) []whale.ExitCandidate {
 	out := make([]whale.ExitCandidate, 0, len(report.Boxes))
 	for _, b := range report.Boxes {
-		c := whale.ExitCandidate{Name: b.Host, Kind: "box", ASN: whisperEgressASN, Address: b.IPv6.Addr}
+		c := whale.ExitCandidate{Name: b.Host, Kind: "box", ASN: egressASN(), Address: b.IPv6.Addr}
 		if msVal, fam, ok := b.BestMs(); ok {
 			c.RTTMs = msVal
 			c.Note = "measured over " + fam
@@ -182,11 +187,18 @@ func exitCandidatesFromReport(report whale.NetcheckReport) []whale.ExitCandidate
 	return out
 }
 
-// whisperEgressASN is the ASN an agent's traffic presents to the internet whichever box
-// carries it: the /128 comes out of 2a04:2a01::/32, announced by AS219419. Naming it is
-// the point - the density column then honestly reports what the graph holds for OUR space,
-// which today is nothing, rather than implying each box is a different neighbourhood.
-const whisperEgressASN = "AS219419"
+// egressASN is the ASN an agent's traffic presents to the internet whichever box carries it:
+// the /128 comes out of the installation's agent block, which its own AS announces. Naming it is
+// the point - the density column then reports what the graph holds for THAT space, rather than
+// implying each box is a different neighbourhood. It is "" when the installation's document names
+// none: then nothing is shown and nothing is asked.
+func egressASN() string {
+	asn := instcfg.Current().ASN
+	if asn == 0 {
+		return ""
+	}
+	return "AS" + strconv.FormatUint(uint64(asn), 10)
+}
 
 // readASNDensity reads the two machine-readable density fields for one ASN. Both reads are
 // independent and either may come back empty; a failure is a note, never an error, and

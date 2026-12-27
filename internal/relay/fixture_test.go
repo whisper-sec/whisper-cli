@@ -86,11 +86,21 @@ func newKeys(t testing.TB) keys {
 	return k
 }
 
+// proof is the tunnel key's own word that this identity holds it.
+func (k keys) proof(t testing.TB) []byte {
+	t.Helper()
+	p, err := relay.ProveHolder(k.priv, k.id.digest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return p
+}
+
 // side is the node's signed half of a pair-list row: its tunnel key, bound to its identity.
 func (k keys) side(t testing.TB) json.RawMessage {
 	t.Helper()
 	sig := k.id.sign(t, relay.LabelTunnelBinding, relay.BindingPayload(k.id.digest, k.pub))
-	return relay.MarshalSide(k.id.digest, [][]byte{k.id.spki(t)}, k.pub, sig)
+	return relay.MarshalSide(k.id.digest, [][]byte{k.id.spki(t)}, k.pub, sig, k.proof(t))
 }
 
 func must(t testing.TB, cond bool, format string, args ...any) {

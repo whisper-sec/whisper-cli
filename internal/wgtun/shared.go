@@ -30,8 +30,8 @@ func ParseHandshakeDump(dump string) map[string]time.Time { return parseHandshak
 func ParseCounterDump(dump, field string) map[string]uint64 { return parseCounterDump(dump, field) }
 
 // DNSServers returns every resolver the connect envelope names, in order and without
-// duplicates: the structured field first, then the wg-quick DNS line. Config.DNS keeps only
-// the first, which is all a netstack needs; a namespace's resolv.conf and its DNS steering
+// duplicates: the structured field first, then the wg-quick DNS line. Config keeps the
+// first two, DNS and SecondDNS; a namespace's resolv.conf and its DNS steering
 // need the whole list, or a glibc failover to the second resolver is refused.
 func DNSServers(dns, wgQuick string) []netip.Addr {
 	var out []netip.Addr

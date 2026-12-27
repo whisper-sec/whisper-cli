@@ -675,12 +675,12 @@ func TestDeepenCLI_LoginCmd_KeyArgSavesModeSixHundredAndVerifies(t *testing.T) {
 	deepencli_globals(t, globalFlags{controlURL: srv.URL, keyFile: kf, timeout: 5 * time.Second})
 
 	_, stderr := captureStd(t, func() {
-		if err := deepencli_exec(t, newLoginCmd(), " whisper_live_pasted "); err != nil {
+		if err := deepencli_exec(t, newLoginCmd(), " whisper_live_pastedkey "); err != nil {
 			t.Errorf("login <key> errored: %v", err)
 		}
 	})
 	b, err := os.ReadFile(kf)
-	if err != nil || !strings.Contains(string(b), "whisper_live_pasted") {
+	if err != nil || !strings.Contains(string(b), "whisper_live_pastedkey") {
 		t.Fatalf("the key must be saved (trimmed), got %q err=%v", b, err)
 	}
 	fi, _ := os.Stat(kf)
@@ -706,7 +706,7 @@ func TestDeepenCLI_LoginCmd_VerifyFailureIsFailSoft(t *testing.T) {
 	deepencli_globals(t, globalFlags{controlURL: srv.URL, keyFile: kf, timeout: 2 * time.Second})
 
 	var err error
-	_, stderr := captureStd(t, func() { err = deepencli_exec(t, newLoginCmd(), "whisper_live_x") })
+	_, stderr := captureStd(t, func() { err = deepencli_exec(t, newLoginCmd(), "whisper_live_xxxxxxxx") })
 	if err != nil {
 		t.Fatalf("a failed verify must NOT fail the login (the key IS saved), got %v", err)
 	}

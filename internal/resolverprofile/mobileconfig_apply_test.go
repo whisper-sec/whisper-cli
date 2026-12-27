@@ -13,7 +13,7 @@ import (
 
 // The apply-cluster tests for the DARWIN side of the Tier-2 plan: the
 // .mobileconfig renders valid XML and round-trips, the deterministic UUIDs
-// hold the Java UUID.nameUUIDFromBytes contract, and the darwin plan stays
+// are version 8 and made with SHA-256, and the darwin plan stays
 // HONEST about the one gesture Apple requires. Pure - they run anywhere.
 
 func TestT2ApplyMobileconfigValidXML(t *testing.T) {
@@ -62,27 +62,29 @@ func TestT2ApplyMobileconfigRoundTrip(t *testing.T) {
 
 func TestT2ApplyMobileconfigDeterministicUUIDs(t *testing.T) {
 	url := "https://doh.whisper.online/dns-query"
-	// Golden vectors computed independently (MD5-based RFC 4122 v3, the Java
-	// UUID.nameUUIDFromBytes contract): same seed, same UUID, forever.
+	// Golden vectors computed independently (the first 16 bytes of SHA-256, RFC 9562
+	// version 8): same seed, same UUID. Until now they were version 3, the form of the UUIDs in
+	// the server's own profiles. Nothing needs the two forms to match: macOS replaces a profile
+	// by its PayloadIdentifier (TestT2ApplyMobileconfigStableIdentifiers), not by its UUID.
 	doc := AppleMobileconfig(url)
 	for _, uuid := range []string{
-		"63F707EE-6272-3B9B-9043-3C7BF1EAAB02", // dns payload (salt whisper-resolver-dns:)
-		"EEF35138-97BB-383C-89C3-E387EA28AA2E", // configuration (salt whisper-resolver-cfg:)
+		"B40A6052-43D8-8CE1-8D4C-CE00399F9C44", // dns payload (salt whisper-resolver-dns:)
+		"5DC31CB2-5DDE-8933-98C0-B20F5642A6C8", // configuration (salt whisper-resolver-cfg:)
 	} {
 		if !strings.Contains(doc, uuid) {
-			t.Fatalf("deterministic UUID %s missing (nameUUIDFromBytes contract broken):\n%s", uuid, doc)
+			t.Fatalf("deterministic UUID %s missing:\n%s", uuid, doc)
 		}
 	}
 	if doc != AppleMobileconfig(url) {
 		t.Fatalf("the render must be byte-stable for a given URL")
 	}
-	// Version and variant bits: xxxxxxxx-xxxx-3xxx-[89AB]xxx-...
+	// Version and variant bits: xxxxxxxx-xxxx-8xxx-[89AB]xxx-...
 	u := deterministicUUID("whisper-resolver-dns:", "any-seed")
-	if u[14] != '3' {
-		t.Fatalf("UUID version nibble = %c, want 3 (name-based md5): %s", u[14], u)
+	if u[14] != '8' {
+		t.Fatalf("UUID version nibble = %c, want 8: %s", u[14], u)
 	}
 	if !strings.ContainsRune("89AB", rune(u[19])) {
-		t.Fatalf("UUID variant nibble = %c, want RFC 4122 (8/9/A/B): %s", u[19], u)
+		t.Fatalf("UUID variant nibble = %c, want RFC 9562 (8/9/A/B): %s", u[19], u)
 	}
 	if u != strings.ToUpper(u) {
 		t.Fatalf("UUIDs are uppercased in Apple profiles: %s", u)
@@ -90,14 +92,18 @@ func TestT2ApplyMobileconfigDeterministicUUIDs(t *testing.T) {
 }
 
 func TestT2ApplyMobileconfigStableIdentifiers(t *testing.T) {
-	doc := AppleMobileconfig("https://doh.whisper.online/dns-query")
-	// Stable identifiers are what `--off` addresses; they must not drift.
-	for _, want := range []string{
-		"<string>online.whisper.resolver</string>",
-		"<string>online.whisper.resolver.dns</string>",
+	// The identifiers are what macOS replaces a profile by and what `--off` addresses, the
+	// inner payload's as much as the profile's own. They are the same for every address and
+	// every search list, so they must not drift with the UUIDs.
+	const inner = "      <key>PayloadIdentifier</key>\n      <string>online.whisper.resolver.dns</string>\n"
+	const outer = "\n  <key>PayloadIdentifier</key>\n  <string>online.whisper.resolver</string>\n"
+	for _, doc := range []string{
+		AppleMobileconfig("https://doh.whisper.online/dns-query"),
+		AppleMobileconfig("https://doh.whisper.online/tok_abc123/dns-query"),
+		AppleMobileconfigWithSearch("https://doh.whisper.online/dns-query", []string{"corp.example"}),
 	} {
-		if !strings.Contains(doc, want) {
-			t.Fatalf("stable PayloadIdentifier %q missing:\n%s", want, doc)
+		if strings.Count(doc, inner) != 1 || strings.Count(doc, outer) != 1 || strings.Count(doc, "<key>PayloadIdentifier</key>") != 2 {
+			t.Fatalf("the profile must carry exactly its two stable PayloadIdentifiers:\n%s", doc)
 		}
 	}
 }
@@ -179,6 +185,12 @@ func TestT2ApplyDarwinRevertAddressesStableIdentifier(t *testing.T) {
 	}
 	if !strings.Contains(joined, "profiles remove -identifier online.whisper.resolver") {
 		t.Fatalf("DoH revert must address the profile by its stable identifier: %s", joined)
+	}
+	// Never by a UUID: a profile of an earlier version carries other ones and has to go too.
+	for _, salt := range []string{"whisper-resolver-dns:", "whisper-resolver-cfg:"} {
+		if strings.Contains(strings.ToUpper(joined), deterministicUUID(salt, p.DohTemplate)) {
+			t.Fatalf("DoH revert must not depend on a UUID: %s", joined)
+		}
 	}
 	if !strings.Contains(joined, "remove "+darwinMobileconfigFile) {
 		t.Fatalf("DoH revert must clean up the staged file: %s", joined)

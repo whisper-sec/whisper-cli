@@ -202,10 +202,13 @@ type nameService struct {
 	resolver   netip.Addr
 	resolverOK bool
 	confirmed  bool
+	// pair is set while names are on one of the two resolvers the config named (nameservice_pair.go).
+	// nil is one resolver: the config named one, or names are on a fallback.
+	pair *resolverPair
 	// namedRefused: the named resolver replied with something other than an answer, and not a
 	// policy refusal, so it is known not to serve names.
 	namedRefused bool
-	// policyRefused: the named resolver refused by policy (EDE 15 to 17), so names stay on it.
+	// policyRefused: the named resolver, or the second of a pair, refused by policy (EDE 15 to 17), so names stay on it.
 	policyRefused bool
 	// silent: no resolver replied at all in the walk that settled this service, so the answer is
 	// worth asking again once the tunnel carries traffic.
@@ -320,20 +323,23 @@ const secondRetryAfter = 3 * time.Second
 // retry in the background.
 func settleNameService(
 	ctx context.Context, stack tunnelStack, resolver netip.Addr, declared netip.Prefix,
-	afterHandshake func(context.Context) bool,
+	afterHandshake func(context.Context) bool, second ...netip.Addr,
 ) *nameService {
-	first := firstNameService(ctx, stack, resolver, declared)
+	first := firstNameService(ctx, stack, resolver, declared, second...)
 	if !first.silent || afterHandshake == nil {
 		return first
 	}
-	return retrySilentNameService(ctx, first, stack, resolver, declared, afterHandshake)
+	return retrySilentNameService(ctx, first, stack, resolver, declared, afterHandshake, second...)
 }
 
 // firstNameService is one walk of the ladder plus RFC 7050 discovery, under one bring-up budget.
-func firstNameService(ctx context.Context, stack tunnelStack, resolver netip.Addr, declared netip.Prefix) *nameService {
+// second is the config's second resolver, when it named one.
+func firstNameService(
+	ctx context.Context, stack tunnelStack, resolver netip.Addr, declared netip.Prefix, second ...netip.Addr,
+) *nameService {
 	probeCtx, cancel := context.WithTimeout(ctx, deadlinesFor(stack).bringUp)
 	defer cancel()
-	return walkNameService(probeCtx, stack, resolver, declared)
+	return walkNameService(probeCtx, stack, resolver, declared, second...)
 }
 
 // retrySilentNameService waits for the first handshake and walks the ladder once more. When the
@@ -341,7 +347,7 @@ func firstNameService(ctx context.Context, stack tunnelStack, resolver netip.Add
 // sentence, because the user is owed which of the two it was.
 func retrySilentNameService(
 	ctx context.Context, first *nameService, stack tunnelStack, resolver netip.Addr, declared netip.Prefix,
-	afterHandshake func(context.Context) bool,
+	afterHandshake func(context.Context) bool, second ...netip.Addr,
 ) *nameService {
 	waitCtx, cancelWait := context.WithTimeout(ctx, firstHandshakeWait)
 	landed := afterHandshake(waitCtx)
@@ -351,13 +357,13 @@ func retrySilentNameService(
 			firstHandshakeWait.String() + ", so this is more likely the tunnel than DNS.")
 		return first
 	}
-	again := firstNameService(ctx, stack, resolver, declared)
+	again := firstNameService(ctx, stack, resolver, declared, second...)
 	if again.silent {
 		pause := time.NewTimer(secondRetryAfter)
 		select {
 		case <-ctx.Done():
 		case <-pause.C:
-			again = firstNameService(ctx, stack, resolver, declared)
+			again = firstNameService(ctx, stack, resolver, declared, second...)
 		}
 		pause.Stop()
 	}
@@ -368,10 +374,13 @@ func retrySilentNameService(
 }
 
 // walkNameService settles both questions under ctx: which resolver, and which NAT64 prefix.
-func walkNameService(probeCtx context.Context, stack tunnelStack, resolver netip.Addr, declared netip.Prefix) *nameService {
+func walkNameService(
+	probeCtx context.Context, stack tunnelStack, resolver netip.Addr, declared netip.Prefix, second ...netip.Addr,
+) *nameService {
 	envPrefix, envSource := NAT64Prefix()
 	_, overridden := nat64PrefixOverride()
 	ns := &nameService{prefix: envPrefix, prefixSource: envSource, hostLookup: lookupOnThisHost}
+	ns.pair = pairOf(resolver, second)
 	if !overridden && declared.IsValid() {
 		ns.prefix, ns.prefixSource = declared, "the control plane"
 	}
@@ -488,7 +497,12 @@ func (n *nameService) ladder(ctx context.Context, stack tunnelStack, named netip
 		}
 		return netip.Addr{}, why, probeAnswered
 	}
-	first := n.probeRecursion(ctx, stack, named)
+	var first, second probeResult
+	if n.pair == nil {
+		first = n.probeRecursion(ctx, stack, named)
+	} else {
+		first, second = n.probePair(ctx, stack)
+	}
 	namedReplied := first.replied
 	n.namedRefused = first.replied && !first.ok && !first.policyRefusal()
 	n.policyRefused = first.policyRefusal()
@@ -533,8 +547,18 @@ func (n *nameService) ladder(ctx context.Context, stack tunnelStack, named netip
 			broken += "This is a fault on the Whisper side, not on yours. "
 		}
 	}
+	if n.pair != nil {
+		more, settled, outcome := n.judgeSecond(second)
+		broken += more
+		if outcome != probeSilent {
+			return settled, broken, outcome
+		}
+		// Only the first's silence counts below: a second that replied with an error must not end the
+		// background retry that a silent single address gets.
+	}
 	fallback, fok, fallbackReplied := n.probeFallbacks(ctx, stack, named)
 	if fok {
+		n.pair = nil // names are on neither of the two
 		return fallback, broken + "Names are being resolved through " + fallback.String() +
 			" inside the tunnel instead, so they still leave from your /128.", probeConfirmed
 	}
@@ -561,10 +585,12 @@ func (n *nameService) settleUnconfirmed(named netip.Addr, namedRefused bool) {
 	// plain refusal or error it is known not to serve names, so the first agent-plane fallback is
 	// the better bet: if it too was only silent, it starts working when the path converges.
 	stay := named
-	if !stay.IsValid() || namedRefused {
+	if n.pair != nil && n.pair.secondRefused {
+		stay = n.pair.second // by policy, which must keep applying
+	} else if !stay.IsValid() || namedRefused {
 		for _, r := range fallbackResolvers() {
 			if r != named {
-				stay = r
+				stay, n.pair = r, nil
 				break
 			}
 		}
@@ -588,7 +614,8 @@ const perResolverProbe = 1200 * time.Millisecond
 // unconfirmedPrefix picks the NAT64 prefix for a tunnel whose resolver could not be confirmed, so
 // RFC 7050 discovery never ran. An operator pin or the control plane's declaration already stands;
 // with neither, the RFC 6052 well-known prefix would be the office-plane translator, which SNATs to
-// the shared edge address, so the agent-plane prefix is used instead and the verdict says so.
+// the shared edge address, so the installation's own agent-plane prefix is used instead and the
+// verdict says so. An installation that states none runs no NAT64: the prefix then stays as it was.
 //
 // When the resolver names stay on REPLIED (it refused the control question but answers), discovery is
 // still a measurement worth taking: the Whisper resolver answers ipv4only.arpa unconditionally, even for
@@ -610,13 +637,21 @@ func (n *nameService) unconfirmedPrefix(ctx context.Context, stack tunnelStack, 
 			}
 		}
 	}
-	n.prefix, n.prefixSource = agentPlaneNAT64, "the agent-plane default (no resolver confirmed to discover it)"
-	n.appendVerdict("IPv4 destinations are wrapped into the agent-plane prefix " + agentPlaneNAT64.String() +
+	own := agentPlaneNAT64()
+	if !own.IsValid() {
+		n.appendVerdict("No resolver could be asked which NAT64 prefix it translates, and this installation states" +
+			" none (network.nat64_prefix), so IPv4 destinations keep the prefix " + n.prefix.String() +
+			" and may not be reachable.")
+		return
+	}
+	n.prefix, n.prefixSource = own, "the agent-plane default (no resolver confirmed to discover it)"
+	n.appendVerdict("IPv4 destinations are wrapped into the agent-plane prefix " + own.String() +
 		" because no resolver could be asked which prefix it translates.")
 }
 
-// agentPlaneNAT64 is the prefix the agent-plane resolvers synthesise into (see agentPlaneResolvers).
-var agentPlaneNAT64 = netip.MustParsePrefix("2a04:2a00:64::/96")
+// agentPlaneNAT64 is the prefix the agent-plane resolvers synthesise into (see agentPlaneResolvers):
+// network.nat64_prefix of the installation in effect, the zero Prefix when it states none.
+func agentPlaneNAT64() netip.Prefix { return instcfg.Current().NAT64 }
 
 // probeResult is what one resolver said to the control question.
 type probeResult struct {
@@ -640,8 +675,11 @@ type probeResult struct {
 // stop obeying it. 18 (Prohibited, "this resolver does not serve you") is not one of them: it says
 // nothing about the names, only about this resolver, so trying the next one is right.
 func (r probeResult) policyRefusal() bool {
-	return r.hasEDE && r.ede >= 15 && r.ede <= 17
+	return r.hasEDE && isPolicyCode(r.ede)
 }
+
+// isPolicyCode reports whether an RFC 8914 info-code is Blocked, Censored or Filtered.
+func isPolicyCode(code uint16) bool { return code >= edeBlocked && code <= edeFiltered }
 
 // probeRecursion asks one resolver the control question, under its own perResolverProbe deadline.
 //
@@ -685,7 +723,7 @@ func (n *nameService) probeFallbacks(ctx context.Context, stack tunnelStack, nam
 		// SHARED agent resolver rather than a per-tenant one, in which case rung 1 and the first
 		// candidate here are the same address: asking it twice costs a timeout and, if it somehow
 		// answered the second time, would hand back a resolver the ladder has already rejected.
-		if named.IsValid() && r == named {
+		if named.IsValid() && r == named || n.pair != nil && r == n.pair.second {
 			continue
 		}
 		candidates = append(candidates, r)
@@ -757,11 +795,13 @@ func (n *nameService) resolve(ctx context.Context, stack tunnelStack, host strin
 		// Bounded per query: a resolver that black-holes must not spend the whole dial budget, or
 		// the dial after the lookup runs on a dead context.
 		qctx, cancel := context.WithTimeout(ctx, deadlinesFor(stack).perQuery)
-		rcode, answers, err := dnsQuery(qctx, stack, n.resolver, dnsName(host), qtype)
+		rcode, answers, err := n.lookup(qctx, stack, dnsName(host), qtype)
 		cancel()
 		switch {
 		case err != nil:
 			return nil, err
+		case rcode == rcodeNXDomain:
+			return nil, fmt.Errorf("the in-tunnel resolver answered %s: %w", rcodeName(rcode), errNoSuchName)
 		case rcode != 0:
 			return nil, errors.New("the in-tunnel resolver answered " + rcodeName(rcode))
 		case len(answers) == 0:
@@ -780,7 +820,13 @@ func (n *nameService) resolve(ctx context.Context, stack tunnelStack, host strin
 	}
 	addrs, err := lookup(ctx, network, host)
 	if err != nil {
-		return nil, errNoSuchAddress
+		// Go's resolver says "not found" both for a name that does not exist and for one without such an
+		// address, so only the second is claimed. Anything else (a timeout, SERVFAIL) is no answer.
+		var de *net.DNSError
+		if errors.As(err, &de) && de.IsNotFound {
+			return nil, errNoSuchAddress
+		}
+		return nil, errors.New("this host's resolver gave no answer")
 	}
 	out := make([]netip.Addr, 0, len(addrs))
 	for _, a := range addrs {
@@ -797,10 +843,12 @@ func (n *nameService) resolve(ctx context.Context, stack tunnelStack, host strin
 // perQueryTimeout bounds one in-tunnel lookup on the dial path.
 const perQueryTimeout = 3 * time.Second
 
-// nameDeadlines are the name service's three bounds: the whole bring-up probe, one resolver's answer to it,
+// nameDeadlines are the name service's bounds: the whole bring-up probe, one resolver's answer to it,
 // and one lookup on the dial path.
 type nameDeadlines struct {
 	bringUp, perResolver, perQuery time.Duration
+	// second is how long a lookup waits before it asks the pair's other resolver; 0 is secondResolverAfter.
+	second time.Duration
 }
 
 // deadlineStack is a tunnelStack that names its own deadlines. The tunnel's netstack does not, so a tunnel
@@ -822,6 +870,74 @@ func deadlinesFor(stack tunnelStack) nameDeadlines {
 // fault. It is a sentinel so the dual-stack check below can tell it from a resolver that
 // could not be asked at all.
 var errNoSuchAddress = errors.New("the name has no address of that family")
+
+// errNoSuchName is NXDOMAIN, an answer too: the name itself does not exist.
+var errNoSuchName = errors.New("the name does not exist")
+
+const rcodeNXDomain uint8 = 3
+
+// policyRefused is a name that policy keeps from resolving. The reply itself may be NXDOMAIN or empty,
+// and looks like a name that does not exist but for the info-code it carries.
+type policyRefused struct{ code uint16 }
+
+func (e *policyRefused) Error() string {
+	return "the in-tunnel resolver did not resolve the name: " + describeExtendedError(e.code, "")
+}
+
+// whyNoAddress is err, or a *policyRefused when the reply gave no address and says that policy is why. The
+// resolver's own words are left out: they may name what was asked.
+func whyNoAddress(raw []byte, answers []netip.Addr, err error) error {
+	if len(answers) == 0 && raw != nil {
+		if code, _, ok := parseExtendedError(raw); ok && isPolicyCode(code) {
+			return &policyRefused{code: code}
+		}
+	}
+	return err
+}
+
+// nameFailure is a name neither of whose lookups, AAAA and A, gave an address, with how each ended.
+type nameFailure struct{ aaaa, a error }
+
+func (f *nameFailure) Error() string { return "no address for the name" }
+
+// answered reports whether the resolver answered both questions, so that the failure is the name's.
+func (f *nameFailure) answered() bool {
+	said := func(err error) bool { return errors.Is(err, errNoSuchName) || errors.Is(err, errNoSuchAddress) }
+	return said(f.aaaa) && said(f.a)
+}
+
+// refused is the info-code of a policy that kept the name from resolving, or 0. When the two answers name
+// different ones it is the lower: Whisper's own block comes first, because the caller cannot lift that one.
+func (f *nameFailure) refused() uint16 {
+	var code uint16
+	for _, err := range []error{f.aaaa, f.a} {
+		var p *policyRefused
+		if errors.As(err, &p) && (code == 0 || p.code < code) {
+			code = p.code
+		}
+	}
+	return code
+}
+
+// sentence says what the lookups found, never the name itself. A policy on either answer explains both.
+// "does not exist" needs both answers to say so; a timeout or a server failure on either is no answer, and
+// is not blamed on the name.
+func (f *nameFailure) sentence(onHost bool) string {
+	who := "the resolver inside the tunnel"
+	if onHost {
+		who = "this computer's own resolver"
+	}
+	switch code := f.refused(); {
+	case code != 0:
+		return who + " did not resolve this name: " + describeExtendedError(code, "")
+	case errors.Is(f.aaaa, errNoSuchName) && errors.Is(f.a, errNoSuchName):
+		return who + " says that the name does not exist - check how it is spelled"
+	case f.answered():
+		return who + " says that the name has no address, neither IPv6 nor IPv4"
+	}
+	return who + " gave no usable answer for this name, so this is name resolution and says" +
+		" nothing about the destination"
+}
 
 // dnsQuery asks one resolver one question over the tunnel, on TCP.
 //
@@ -1044,6 +1160,12 @@ func skipName(msg []byte, off int) (int, error) {
 
 // ednsOptionExtendedError is EDNS option code 15, the RFC 8914 Extended DNS Error.
 const ednsOptionExtendedError = 15
+
+// The RFC 8914 info-codes that name a policy: 15 Blocked, 16 Censored, 17 Filtered.
+const (
+	edeBlocked  uint16 = 15
+	edeFiltered uint16 = 17
+)
 
 // parseExtendedError pulls an RFC 8914 Extended DNS Error out of a response's OPT record.
 //

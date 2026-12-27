@@ -4,6 +4,7 @@
 package relay_test
 
 import (
+	"encoding/base64"
 	"encoding/json"
 	"net/netip"
 	"strings"
@@ -35,15 +36,15 @@ func TestList_AcceptsGoodRowsAndSkipsEachBadOne(t *testing.T) {
 
 	// A binding signed under another label (a row signature replayed as a binding) is refused.
 	wrongLabel := relay.MarshalSide(c.id.digest, [][]byte{c.id.spki(t)}, c.pub,
-		c.id.sign(t, "whalenet-v1/row", relay.BindingPayload(c.id.digest, c.pub)))
+		c.id.sign(t, "whalenet-v1/row", relay.BindingPayload(c.id.digest, c.pub)), c.proof(t))
 	// A binding for another tunnel key is refused.
 	_, otherKey := newX25519(t)
 	wrongKey := relay.MarshalSide(c.id.digest, [][]byte{c.id.spki(t)}, otherKey,
-		c.id.sign(t, relay.LabelTunnelBinding, relay.BindingPayload(c.id.digest, c.pub)))
+		c.id.sign(t, relay.LabelTunnelBinding, relay.BindingPayload(c.id.digest, c.pub)), c.proof(t))
 	// A binding by another identity's key is refused.
 	stranger := newIdentity(t)
 	wrongSigner := relay.MarshalSide(c.id.digest, [][]byte{c.id.spki(t)}, c.pub,
-		stranger.sign(t, relay.LabelTunnelBinding, relay.BindingPayload(c.id.digest, c.pub)))
+		stranger.sign(t, relay.LabelTunnelBinding, relay.BindingPayload(c.id.digest, c.pub)), c.proof(t))
 	l, err := relay.ParseList(listOf(t, good,
 		[2]json.RawMessage{a.side(t), wrongLabel},
 		[2]json.RawMessage{a.side(t), wrongKey},
@@ -66,12 +67,54 @@ func TestList_ABindingByThePreviousHeadVerifies(t *testing.T) {
 	a, b := newKeys(t), newKeys(t)
 	next := newIdentity(t)
 	sig := a.id.sign(t, relay.LabelTunnelBinding, relay.BindingPayload(a.id.digest, a.pub)) // by the old head
-	side := relay.MarshalSide(a.id.digest, [][]byte{next.spki(t), a.id.spki(t)}, a.pub, sig)
+	side := relay.MarshalSide(a.id.digest, [][]byte{next.spki(t), a.id.spki(t)}, a.pub, sig, a.proof(t))
 	l, err := relay.ParseList(listOf(t, [2]json.RawMessage{side, b.side(t)}))
 	must(t, err == nil && len(l.Pairs) == 1, "a previous-head binding was refused: %v %+v", err, l)
-	only := relay.MarshalSide(a.id.digest, [][]byte{next.spki(t)}, a.pub, sig)
+	only := relay.MarshalSide(a.id.digest, [][]byte{next.spki(t)}, a.pub, sig, a.proof(t))
 	l, _ = relay.ParseList(listOf(t, [2]json.RawMessage{only, b.side(t)}))
 	must(t, len(l.Pairs) == 0, "a binding by a key the row does not list verified")
+}
+
+// claims is k's own signature over another node's tunnel key, with whatever proof it can show.
+func claims(t *testing.T, k keys, tunnelKey [relay.KeySize]byte, proof []byte) json.RawMessage {
+	t.Helper()
+	return relay.MarshalSide(k.id.digest, [][]byte{k.id.spki(t)}, tunnelKey,
+		k.id.sign(t, relay.LabelTunnelBinding, relay.BindingPayload(k.id.digest, tunnelKey)), proof)
+}
+
+// An identity that signed a tunnel key it does not hold gets no pair with it, whatever it shows, and the case counts.
+func TestList_ATunnelKeyGoesOnlyWithTheIdentityThatHoldsIt(t *testing.T) {
+	victim, peer, thief, c := newKeys(t), newKeys(t), newKeys(t), newKeys(t)
+	own, err := relay.ProveHolder(thief.priv, thief.id.digest)
+	must(t, err == nil, "%v", err)
+	for name, proof := range map[string][]byte{
+		"none":                           nil,
+		"the holder's, copied":           victim.proof(t),
+		"one of its own key":             own,
+		"its identity key's, not a hold": thief.id.sign(t, relay.LabelTunnelHolder, relay.BindingPayload(thief.id.digest, victim.pub)),
+	} {
+		l, err := relay.ParseList(listOf(t,
+			[2]json.RawMessage{claims(t, thief, victim.pub, proof), c.side(t)}, // the claim comes first
+			[2]json.RawMessage{victim.side(t), peer.side(t)}))
+		must(t, err == nil && len(l.Pairs) == 1 && l.Pairs[0].Tag == relay.PairTag(victim.id.digest, peer.id.digest),
+			"%s: the pairs are %+v, %v", name, l.Pairs, err)
+		must(t, l.Rejected == 1 && l.SharedKeys == 1, "%s: rejected %d, shared %d", name, l.Rejected, l.SharedKeys)
+	}
+	l, _ := relay.ParseList(listOf(t, [2]json.RawMessage{victim.side(t), peer.side(t)}, [2]json.RawMessage{victim.side(t), c.side(t)}))
+	must(t, len(l.Pairs) == 2 && l.SharedKeys == 0, "a node with two pairs shares its key with nobody: %+v", l)
+}
+
+// The control plane checks the same bytes.
+func TestVerifyHolder_AKnownProof(t *testing.T) {
+	var id relay.Digest
+	for i := range id {
+		id[i] = byte(i)
+	}
+	key, _ := base64.StdEncoding.DecodeString("ELYkmBbQWTZLSj/aJX5p6YXO0d6MLH1oFCzGb4JIGkk=")
+	proof, _ := base64.StdEncoding.DecodeString("jL8nAtAAtMDemG9CeHPpAELy+p9HaUgjiLDvjqSH8bwTOMv31nrBSGFvzusSxCjobG5AooFmH3POtNBnPcH5DA==")
+	must(t, relay.VerifyHolder(id, [relay.KeySize]byte(key), proof), "a known proof does not check")
+	id[0] ^= 1
+	must(t, !relay.VerifyHolder(id, [relay.KeySize]byte(key), proof), "it checks for another identity")
 }
 
 func TestList_AnUnreadableListIsAnError(t *testing.T) {

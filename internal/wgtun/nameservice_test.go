@@ -595,7 +595,7 @@ func TestAnUnusableResolverFallsBackToThisHostOnlyWhenAsked(t *testing.T) {
 		t.Fatalf("Dial: %v", err)
 	}
 	// No resolver confirmed, so no discovery: the agent-plane prefix, not the office one.
-	want := "[" + synth(t, agentPlaneNAT64.String(), "203.0.113.7").String() + "]:80"
+	want := "[" + synth(t, agentPlaneNAT64().String(), "203.0.113.7").String() + "]:80"
 	if last := s.dialed[len(s.dialed)-1]; last != want {
 		t.Fatalf("last dial = %s, want %s", last, want)
 	}
@@ -677,6 +677,117 @@ func TestAFailedDialNamesWhichLayerFailed(t *testing.T) {
 				t.Fatalf("err = %q, want it to contain %q", err, tc.want)
 			}
 		})
+	}
+}
+
+// A target whose NAME gave no address is not a destination that failed. "Does not exist" and "has no
+// address" are the resolver's own answers; a server failure or silence is neither.
+func TestAFailedLookupNamesTheNameAndNotTheDestination(t *testing.T) {
+	const (
+		host    = "secret-internal.example"
+		target  = host + ":443"
+		absent  = "says that the name does not exist"
+		empty   = "says that the name has no address"
+		silent  = "gave no usable answer for this name"
+		faraway = "this is the destination"
+		theirs  = "did not resolve this name: refused by your own DNS policy"
+		ours    = "did not resolve this name: blocked by Whisper's threat policy"
+	)
+	six, four := key(host, dnsTypeAAAA), key(host, dnsTypeA)
+	twice := func(rcode uint8, codeSix, codeFour uint16) *dnsStack {
+		s := &dnsStack{rcodes: map[string]uint8{six: rcode, four: rcode}, edes: map[string]ede{}}
+		for k, code := range map[string]uint16{six: codeSix, four: codeFour} {
+			if code != 0 {
+				s.edes[k] = ede{code: code, text: "policy for " + host}
+			}
+		}
+		return s
+	}
+	native := netip.MustParseAddr("2001:db8::7")
+	notFound := func(context.Context, string, string) ([]netip.Addr, error) {
+		return nil, &net.DNSError{Err: "no such host", IsNotFound: true}
+	}
+	timedOut := func(context.Context, string, string) ([]netip.Addr, error) {
+		return nil, &net.DNSError{Err: "i/o timeout", IsTimeout: true}
+	}
+	for _, tc := range []struct {
+		name   string
+		stack  *dnsStack
+		onHost func(context.Context, string, string) ([]netip.Addr, error)
+		want   string
+		rep    byte
+	}{
+		{"NXDOMAIN twice", &dnsStack{rcodes: map[string]uint8{six: 3, four: 3}}, nil, absent, socksHostUnreachable},
+		{"no address of either family", &dnsStack{}, nil, empty, socksHostUnreachable},
+		{"NXDOMAIN for one question only", &dnsStack{rcodes: map[string]uint8{six: 3}}, nil, empty, socksHostUnreachable},
+		{"SERVFAIL twice", &dnsStack{rcodes: map[string]uint8{six: 2, four: 2}}, nil, silent, socksGeneralFailure},
+		{"NXDOMAIN and SERVFAIL", &dnsStack{rcodes: map[string]uint8{six: 3, four: 2}}, nil, silent, socksGeneralFailure},
+		{"REFUSED twice", &dnsStack{rcodes: map[string]uint8{six: 5, four: 5}}, nil, silent, socksGeneralFailure},
+		{"NXDOMAIN by the caller's own policy", twice(3, 17, 17), nil, theirs, socksNotAllowed},
+		{"NXDOMAIN by Whisper's policy", twice(3, 15, 15), nil, ours, socksNotAllowed},
+		{"no address by the caller's own policy", twice(0, 17, 17), nil, theirs, socksNotAllowed},
+		{"REFUSED by the caller's own policy", twice(5, 17, 17), nil, theirs, socksNotAllowed},
+		{"policy on one answer only", twice(0, 0, 17), nil, theirs, socksNotAllowed},
+		{"both policies", twice(3, 17, 15), nil, ours, socksNotAllowed},
+		{"NXDOMAIN with a code that is no policy", twice(3, 18, 18), nil, absent, socksHostUnreachable},
+		{"the resolver cannot be reached", &dnsStack{refuseConnect: true}, nil, silent, socksGeneralFailure},
+		{"a reply to another question", &dnsStack{garble: true}, nil, silent, socksGeneralFailure},
+		{"it resolves and the dial fails", &dnsStack{answers: map[string][]netip.Addr{six: {native}},
+			failDial: map[string]bool{"[2001:db8::7]:443": true}}, nil, faraway, socksGeneralFailure},
+		{"this computer says not found", &dnsStack{}, notFound, "this computer's own resolver " + empty, socksHostUnreachable},
+		{"this computer's resolver is silent", &dnsStack{}, timedOut, "this computer's own resolver " + silent, socksGeneralFailure},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.stack.failDial == nil {
+				tc.stack.failDial = map[string]bool{}
+			}
+			tc.stack.failDial[target] = true // the netstack's own lookup fails as well
+			names := &nameService{prefix: netip.MustParsePrefix(nsp), resolver: resolverAddr(), resolverOK: true,
+				confirmed: true, onHost: tc.onHost != nil, hostLookup: tc.onHost}
+			d := &netDialer{stack: tc.stack, timeout: liveness, names: names,
+				handshake: func() (time.Time, bool) { return time.Now(), true }}
+			_, err := d.Dial(context.Background(), target)
+			var failed *dialFailure
+			if !errors.As(err, &failed) {
+				t.Fatalf("err = %v, want a failed dial", err)
+			}
+			for _, sentence := range []string{absent, empty, silent, faraway, theirs, ours} {
+				if got, want := strings.Contains(err.Error(), sentence), strings.Contains(tc.want, sentence); got != want {
+					t.Errorf("err = %q, says %q: %v, want %v", err, sentence, got, want)
+				}
+			}
+			if !strings.Contains(err.Error(), tc.want) || strings.Contains(err.Error(), "secret-internal") {
+				t.Errorf("err = %q, want %q and never the name", err, tc.want)
+			}
+			if failed.rep != tc.rep {
+				t.Errorf("reply code = %d, want %d", failed.rep, tc.rep)
+			}
+		})
+	}
+}
+
+// An address that comes with a policy code is still an address: the caller's own policy may point a name
+// somewhere else on purpose.
+func TestAnAddressWithAPolicyCodeIsStillUsed(t *testing.T) {
+	native := netip.MustParseAddr("2001:db8::7")
+	s := &dnsStack{answers: map[string][]netip.Addr{key("moved.example", dnsTypeAAAA): {native}},
+		edes: map[string]ede{key("moved.example", dnsTypeAAAA): {code: 17}}}
+	names := &nameService{resolver: resolverAddr(), resolverOK: true, confirmed: true}
+	got, err := names.resolve(context.Background(), s, "moved.example", dnsTypeAAAA)
+	if err != nil || len(got) != 1 || got[0] != native {
+		t.Fatalf("resolve = %v, %v", got, err)
+	}
+}
+
+// A resolver that never replies ends in "no usable answer" too.
+func TestASilentResolverIsNotAMissingName(t *testing.T) {
+	s := &dnsStack{blackhole: map[string]bool{resolverAddr().String(): true}, failDial: map[string]bool{"gone.example:443": true},
+		deadlines: &nameDeadlines{bringUp: liveness, perResolver: liveness, perQuery: 20 * time.Millisecond}}
+	d := &netDialer{stack: s, timeout: liveness, names: &nameService{prefix: netip.MustParsePrefix(nsp),
+		resolver: resolverAddr(), resolverOK: true, confirmed: true}}
+	_, err := d.Dial(context.Background(), "gone.example:443")
+	if err == nil || !strings.Contains(err.Error(), "gave no usable answer for this name") {
+		t.Fatalf("err = %v, want no usable answer", err)
 	}
 }
 
@@ -978,8 +1089,8 @@ func TestAnUnconfirmedTunnelStaysOnTheBestResolver(t *testing.T) {
 func TestAnUnconfirmedTunnelWrapsIntoTheAgentPlanePrefix(t *testing.T) {
 	t.Setenv(nat64PrefixEnv, "")
 	ns := newNameService(context.Background(), &dnsStack{refuseConnect: true}, resolverAddr(), netip.Prefix{})
-	if ns.prefix != agentPlaneNAT64 {
-		t.Fatalf("prefix = %v, want the agent-plane %v", ns.prefix, agentPlaneNAT64)
+	if ns.prefix != agentPlaneNAT64() {
+		t.Fatalf("prefix = %v, want the agent-plane %v", ns.prefix, agentPlaneNAT64())
 	}
 	declared := netip.MustParsePrefix(nsp)
 	if ns := newNameService(context.Background(), &dnsStack{refuseConnect: true}, resolverAddr(), declared); ns.prefix != declared {

@@ -542,7 +542,8 @@ func rootReaders() []rootReader {
 			saved := resolverStatePathFn
 			resolverStatePathFn = func() string { return path }
 			defer func() { resolverStatePathFn = saved }()
-			return loadResolverState().Token != ""
+			st, _ := loadResolverState()
+			return st.Token != ""
 		}},
 		{"enroll result", func(t *testing.T) []byte {
 			return []byte(`{"address":"2a04:2a01::5"}`)

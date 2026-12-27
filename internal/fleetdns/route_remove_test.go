@@ -5,14 +5,9 @@ package fleetdns
 
 import (
 	"errors"
-	"fmt"
-	"net"
 	"slices"
-	"strconv"
 	"strings"
 	"testing"
-
-	"github.com/whisper-sec/whisper-cli/internal/testenv"
 )
 
 func TestRemoveTakesOnlyOurRoutes(t *testing.T) {
@@ -30,7 +25,7 @@ func TestRemoveTakesOnlyOurRoutes(t *testing.T) {
 func TestRemoveKeepsWhatIsInUseOrUnread(t *testing.T) {
 	never := func(string) error { t.Fatal("nothing may be removed"); return nil }
 	ours := []ExistingRoute{{Domain: "acme.internal", Ours: true}}
-	if _, err := removeOurs(Evidence{Routes: ours}, func() bool { return true }, never); !errors.Is(err, ErrListenerInUse) ||
+	if _, err := removeOurs(Evidence{Routes: ours}, func() bool { return true }, never); !errors.Is(err, ErrServed) ||
 		!strings.Contains(err.Error(), "acme.internal") {
 		t.Fatalf("a served route is kept and named: %v", err)
 	}
@@ -54,29 +49,4 @@ func TestOneRouteThatStaysDoesNotStopTheOthers(t *testing.T) {
 	if !slices.Equal(removed, []string{"b.internal"}) || err == nil || !strings.Contains(err.Error(), "a.internal") {
 		t.Fatalf("removed %v err %v", removed, err)
 	}
-}
-
-func TestAddrInUseSeesEitherTransport(t *testing.T) {
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = ln.Close() }()
-	if !addrInUse(ln.Addr().String()) {
-		t.Fatal("a held TCP port reads as free")
-	}
-	pc, err := net.ListenPacket("udp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = pc.Close() }()
-	if !addrInUse(pc.LocalAddr().String()) {
-		t.Fatal("a held UDP port reads as free")
-	}
-	testenv.NumberedPort(t, func(port int) error {
-		if addrInUse(net.JoinHostPort("127.0.0.1", strconv.Itoa(port))) {
-			return fmt.Errorf("a free port reads as in use: %w", testenv.ErrPortTaken)
-		}
-		return nil
-	})
 }

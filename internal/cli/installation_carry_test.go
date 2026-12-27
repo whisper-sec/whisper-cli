@@ -6,6 +6,7 @@ package cli
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/whisper-sec/whisper-cli/internal/instcfg"
@@ -120,5 +121,33 @@ func TestAProfileChangesInstallationOnlyWithoutAKey(t *testing.T) {
 	}
 	if err := carryInstallation(instcfg.Installation{Warning: "refused"}, dir); err == nil {
 		t.Fatal("a document that was refused was carried")
+	}
+}
+
+// An installation that adds its NAT64 or changes its AS number keeps its backends. A profile with the document from
+// before gets the new one, key or no key.
+func TestAChangedDocumentReachesAProfileThatIsInTheInstallation(t *testing.T) {
+	testenv.HermeticHome(t)
+	inCorp(t)
+	dir := systemProfileDir(t)
+	if err := carryInstallation(instcfg.Current(), dir); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "key"), []byte("whisper_live_x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	withNAT64 := corpDoc + "  nat64_prefix: 2001:db8:64::/96\n"
+	for _, doc := range []string{withNAT64, strings.Replace(withNAT64, "65000", "65001", 1), corpDoc} {
+		if _, err := instcfg.Save([]byte(doc)); err != nil {
+			t.Fatal(err)
+		}
+		instcfg.Reset()
+		want := instcfg.Current()
+		if err := carryInstallation(want, dir); err != nil {
+			t.Fatal(err)
+		}
+		if got := profileInstallation(dir); got.NAT64 != want.NAT64 || got.ASN != want.ASN || got.Name != "corp" {
+			t.Fatalf("the profile has NAT64 %v and AS%d, wanted %v and AS%d", got.NAT64, got.ASN, want.NAT64, want.ASN)
+		}
 	}
 }

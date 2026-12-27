@@ -70,6 +70,7 @@ func runEnforced(agent, agentFile, tier, flagUser, name string, childArgs []stri
 		}
 	}
 
+	names := func() {}
 	res, err := enforce.RunWindows(enforce.WindowsSpec{
 		Path:      path,
 		Args:      append([]string{name}, childArgs...),
@@ -78,11 +79,14 @@ func runEnforced(agent, agentFile, tier, flagUser, name string, childArgs []stri
 		ProxyPort: port,
 		Logf:      logf,
 	}, func() {
+		// From here the run takes Ctrl-C itself and ends the agent's tree on it; the names end below.
+		names = whaleFleetNames.stops.leaveTo(os.Interrupt)
 		logf("Enforced as %s - %s ✓ verified through the agent's only door, the local proxy; every other "+
 			"connection from the agent is refused, on IPv4 and IPv6", label, sess.addr)
 		logf("whisper: ICMP echo is refused on this host while the agent runs (Windows sends every ping as " +
 			"the system, so it cannot be refused for the agent alone)")
 	})
+	names()
 	if err != nil {
 		return &client.ProblemError{Status: 500, Detail: strings.TrimPrefix(err.Error(), "enforce: ") +
 			"; the agent was not started or has been stopped"}
@@ -95,7 +99,9 @@ func runEnforced(agent, agentFile, tier, flagUser, name string, childArgs []stri
 	default:
 		logf("whisper: enforced run stopped: %s", res.Killed)
 	}
-	sess.Stop() // os.Exit runs no deferred call
+	// os.Exit runs no deferred call and skips what Execute does last.
+	sess.Stop()
+	whaleFleetNames.end()
 	os.Exit(res.Code)
 	return nil
 }

@@ -17,7 +17,7 @@
 package resolverprofile
 
 import (
-	"crypto/md5"
+	"crypto/sha256"
 	"encoding/base64"
 	"errors"
 	"fmt"
@@ -326,7 +326,12 @@ type Rendered struct {
 
 // Render turns the profile into the exact plan for p.OS given the host facts.
 // Pure - no I/O, fully table-testable; this IS what --print shows.
+//
+// A profile with a value that Check refuses renders no step at all, neither to apply nor to revert.
 func (p Profile) Render(h Host) Rendered {
+	if err := p.Check(); err != nil {
+		return Rendered{OS: p.OS, Mode: p.Mode, Summary: "nothing to run: " + err.Error()}
+	}
 	switch p.OS {
 	case "windows":
 		return p.renderWindows()
@@ -810,7 +815,7 @@ func (p Profile) renderWindows() Rendered {
 	tpl := psQuote(p.DohTemplate)
 	r.Summary = "register the Whisper DoH template for " + dohHost + " and route DNS through it via an NRPT rule (encrypted, no adapter rewrite)"
 	r.Apply = []Step{
-		{Shell: "$ips = @((Resolve-DnsName " + dohHost + " -Type A -ErrorAction SilentlyContinue).IPAddress) + @((Resolve-DnsName " + dohHost + " -Type AAAA -ErrorAction SilentlyContinue).IPAddress) | Where-Object { $_ }"},
+		{Shell: "$ips = @((Resolve-DnsName " + psQuote(dohHost) + " -Type A -ErrorAction SilentlyContinue).IPAddress) + @((Resolve-DnsName " + psQuote(dohHost) + " -Type AAAA -ErrorAction SilentlyContinue).IPAddress) | Where-Object { $_ }"},
 		{Shell: "foreach ($srv in $ips) { Add-DnsClientDohServerAddress -ServerAddress $srv -DohTemplate " + tpl + " -AllowFallbackToUdp $false -AutoUpgrade $true -ErrorAction SilentlyContinue | Out-Null }"},
 		// Add-DnsClientNrptRule never replaces a rule, it adds another one beside it, so
 		// running `whisper resolver` twice left two identical "." rules on the machine
@@ -891,12 +896,16 @@ func (p Profile) renderDarwin() Rendered {
 			r.Revert = []Step{darwinNetRestore()}
 			return r
 		}
+		quoted := make([]string, 0, len(ips))
+		for _, ip := range ips {
+			quoted = append(quoted, shQuote(ip))
+		}
 		// networksetup is the ONE truly no-GUI macOS path (supported write, takes
 		// effect immediately, per network service).
 		r.Summary = "point every macOS network service at your dedicated Whisper resolver " + resolverLabel(ips) + " (networksetup - no GUI approval)"
 		r.Apply = []Step{
 			darwinNetCapture(),
-			{Shell: `( ` + darwinServices + ` | while IFS= read -r s; do networksetup -setdnsservers "$s" ` + strings.Join(ips, " ") + ` || exit 1; done ) || exit 1`},
+			{Shell: `( ` + darwinServices + ` | while IFS= read -r s; do networksetup -setdnsservers "$s" ` + strings.Join(quoted, " ") + ` || exit 1; done ) || exit 1`},
 		}
 		r.Apply = append(r.Apply, p.darwinSearchApply()...)
 		r.Revert = []Step{darwinNetRestore(), darwinUnrecordedRevert(ips)}
@@ -1100,13 +1109,14 @@ func appleSearchDomains(search []string) string {
 	return b.String()
 }
 
-// deterministicUUID is an RFC 4122 v3 (name-based, md5) UUID from salt+name,
-// uppercased - the server's UUID.nameUUIDFromBytes contract: same input, same
-// UUID, forever.
+// deterministicUUID is an RFC 9562 version 8 UUID, uppercased: the first 16 bytes of
+// SHA-256 over salt+name with the version and variant bits set. The same input always
+// gives the same UUID. macOS replaces an installed profile by its PayloadIdentifier, and
+// the revert removes it by that too, so a profile an earlier version made is still found.
 func deterministicUUID(salt, name string) string {
-	sum := md5.Sum([]byte(salt + name))
-	sum[6] = (sum[6] & 0x0f) | 0x30 // version 3
-	sum[8] = (sum[8] & 0x3f) | 0x80 // RFC 4122 variant
+	sum := sha256.Sum256([]byte(salt + name))
+	sum[6] = (sum[6] & 0x0f) | 0x80 // version 8
+	sum[8] = (sum[8] & 0x3f) | 0x80 // RFC 9562 variant
 	return strings.ToUpper(fmt.Sprintf("%x-%x-%x-%x-%x", sum[0:4], sum[4:6], sum[6:8], sum[8:10], sum[10:16]))
 }
 

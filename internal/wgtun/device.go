@@ -69,6 +69,9 @@ func Start(cfg Config, opts Options) (_ *Tunnel, err error) {
 	if cfg.DNS.IsValid() {
 		dnsServers = append(dnsServers, cfg.DNS)
 	}
+	if cfg.SecondDNS.IsValid() {
+		dnsServers = append(dnsServers, cfg.SecondDNS)
+	}
 	tunDev, tnet, err := netstack.CreateNetTUN([]netip.Addr{cfg.Address}, dnsServers, mtu)
 	if err != nil {
 		return nil, fmt.Errorf("could not start the WireGuard tunnel - please try again")
@@ -86,6 +89,34 @@ func Start(cfg Config, opts Options) (_ *Tunnel, err error) {
 	var bind conn.Bind = conn.NewDefaultBind()
 	if opts.Listen != nil {
 		bind = opts.Listen
+	}
+	var tap pairHook // these two stay nil interfaces without the exchange and the relay client
+	var relays relayHook
+	hasKeys := opts.PairKeys != nil && newPairHook != nil
+	hasRelays := opts.Relays != nil && newRelayHook != nil
+	if hasKeys || hasRelays {
+		if opts.Listen == nil {
+			// The platform bind behind a wrapper does not get the device's own route listener, and a hold
+			// is the bind that does without it (listenhold.go).
+			if h := HoldListenPort(); h != nil {
+				opts.Listen, bind = h, h
+			}
+		}
+	}
+	if hasRelays { // without the wrapping the peers that have no direct path stay on the box
+		if wrapped, werr := opts.Relays.Wrap(bind, cfg.PrivateKeyHex); werr == nil {
+			bind, relays = wrapped, newRelayHook(opts.Relays)
+		}
+	}
+	if hasKeys {
+		tap = newPairHook(bind, opts.PairKeys)
+		for _, p := range cfg.Peers {
+			tap.know(p.PublicKeyHex)
+		}
+		for key, psk := range bringUpPSKs(cfg) {
+			tap.slot(key, psk)
+		}
+		bind = tap
 	}
 	dev := device.NewDevice(tunDev, bind, device.NewLogger(device.LogLevelSilent, ""))
 	directKA := keepaliveSeconds(opts.DirectKeepalive)
@@ -121,8 +152,18 @@ func Start(cfg Config, opts Options) (_ *Tunnel, err error) {
 		instance:    newInstanceID(),
 		routeEpoch:  newRouteEpochBase(),
 		psk:         bringUpPSKs(cfg),
+		tap:         tap,
+		pairKeys:    opts.PairKeys,
+		relays:      relays,
 	}
 	t.rebindUDP = dev.BindUpdate
+	if t.relays != nil {
+		t.rebindUDP = func() error { // new sockets are new to every relay
+			err := dev.BindUpdate()
+			opts.Relays.Kick(time.Now())
+			return err
+		}
+	}
 
 	// 4. Settle names and IPv4 BEFORE the front-end accepts its first connection.
 	// Both answers are properties of the far end, not of this process, so we ask rather
@@ -143,7 +184,7 @@ func Start(cfg Config, opts Options) (_ *Tunnel, err error) {
 	if last, ok := t.readHandshake(); ok {
 		t.lastH = last
 	}
-	names := firstNameService(context.Background(), tnet, cfg.DNS, cfg.NAT64Prefix)
+	names := firstNameService(context.Background(), tnet, cfg.DNS, cfg.NAT64Prefix, cfg.SecondDNS)
 	t.names = names
 	t.nameState = newSettledNames(names)
 	if !names.silent {
@@ -196,6 +237,12 @@ func Start(cfg Config, opts Options) (_ *Tunnel, err error) {
 		go t.publisher()
 	}
 	go t.monitor()
+	if t.tap != nil {
+		go t.tap.run(t)
+	}
+	if t.relays != nil {
+		go t.relays.run(t)
+	}
 
 	// 7. The direct-path work: the direct-peer map, refreshed from the control plane. Absent a PeerSource
 	// nothing here runs and every east-west packet is relayed, exactly as before direct paths.
@@ -527,8 +574,10 @@ func (d *netDialer) Dial(ctx context.Context, target string) (net.Conn, error) {
 	// consulted, because it only ever governed the retry below, not this path.
 	//
 	// So the ladder governs the primary path now. An IP literal still goes straight through.
+	var lookupErr error // set when the name did not resolve; a name that did and whose dial failed leaves it nil
 	if !isIPLiteralTarget(dialTarget) && d.names != nil {
-		if conn, ok := d.dialResolved(dctx, dialTarget); ok {
+		var conn net.Conn
+		if conn, lookupErr = d.dialResolved(dctx, dialTarget); conn != nil {
 			return conn, nil
 		}
 	}
@@ -542,15 +591,29 @@ func (d *netDialer) Dial(ctx context.Context, target string) (net.Conn, error) {
 	// dial it through NAT64 rather than leave the caller with nothing. Only on the failure
 	// path, so the healthy dial pays nothing for it.
 	if dialTarget == target {
-		if retried, rerr := d.dialV4OnlyName(dctx, target); rerr == nil {
+		retried, rerr := d.dialV4OnlyName(dctx, target)
+		if rerr == nil {
 			return retried, nil
+		}
+		if lookupErr != nil {
+			lookupErr = rerr
 		}
 	}
 	// Non-leaky: never echo the target (it can name a sensitive host) or the netstack error.
 	// The diagnosis says which of the three layers failed, which is the whole difference
 	// between a user who can act and one who reverts a toggle and files "it killed my
 	// network". The reply code says which kind of failure the netstack saw, as RFC 1928 has it.
-	return nil, &dialFailure{msg: "could not reach the target over the Whisper tunnel" + d.diagnosis(), rep: stackReply(err)}
+	rep := stackReply(err)
+	var unnamed *nameFailure
+	if errors.As(lookupErr, &unnamed) {
+		switch {
+		case unnamed.refused() != 0:
+			rep = socksNotAllowed
+		case unnamed.answered():
+			rep = socksHostUnreachable
+		}
+	}
+	return nil, &dialFailure{msg: "could not reach the target over the Whisper tunnel" + d.diagnosis(unnamed), rep: rep}
 }
 
 // The RFC 1928 replies a failed dial maps to (egress.ReplyCoder).
@@ -612,18 +675,21 @@ func (d *netDialer) nat64() netip.Prefix {
 }
 
 // diagnosis is the sentence that turns "it did not work" into "here is which of the three
-// things it was". It is appended to a failed dial, and it names ONE layer:
+// things it was". It is appended to a failed dial, and it names ONE layer. unnamed is what the
+// lookups of this target ended with when it is a name that gave no address, else nil:
 //
 // - ROUTING - the tunnel has no recent handshake, so nothing is getting through and no
 // amount of DNS or destination health would help.
 // - DNS - the tunnel is carrying, but no in-tunnel resolver was confirmed at bring-up, which
 // settleNameService already said once.
+// - THIS NAME - the resolver works, and this one name is refused by policy, does not exist, has no
+// address, or got no usable answer. Which of the four it is, is said: each has another remedy.
 // - THE DESTINATION - the tunnel is carrying and names resolve, so the failure is at the
 // far end. That is the honest answer, and it stops a user from re-configuring a client
 // that was never the problem.
 //
 // It returns "" when it has nothing to add, so a caller can always concatenate it.
-func (d *netDialer) diagnosis() string {
+func (d *netDialer) diagnosis(unnamed *nameFailure) string {
 	if d.handshake != nil {
 		last, ok := d.handshake()
 		if ok && (last.IsZero() || time.Since(last) > tunnelDead) {
@@ -636,6 +702,9 @@ func (d *netDialer) diagnosis() string {
 		return ". The tunnel is carrying traffic, but the in-tunnel resolver could not be" +
 			" confirmed when the tunnel came up (see the note printed then), so this may be" +
 			" name resolution rather than routing"
+	}
+	if unnamed != nil {
+		return ". The tunnel is carrying traffic, but " + unnamed.sentence(d.names != nil && d.names.onHost)
 	}
 	return ". The tunnel is carrying traffic and names resolve, so this is the destination" +
 		" rather than the Whisper connection"
@@ -690,18 +759,18 @@ func isIPLiteralTarget(target string) bool {
 
 // dialResolved resolves the name on the tunnel's settled resolver and dials the answers in order,
 // preferring a native v6 address over a NAT64 synthesis: the native form keeps the agent's own /128
-// as the source, while a synthesis egresses from a shared v4 SNAT. Reports ok=false when it cannot
-// resolve or cannot connect, so the caller still falls through to the paths below rather than
-// turning a resolvable name into a hard failure.
-func (d *netDialer) dialResolved(ctx context.Context, target string) (net.Conn, bool) {
+// as the source, while a synthesis egresses from a shared v4 SNAT. Without a connection the caller
+// still falls through to the paths below rather than turning a resolvable name into a hard failure;
+// the error is then the lookup's, and nil when the name resolved and no address of it could be dialled.
+func (d *netDialer) dialResolved(ctx context.Context, target string) (net.Conn, error) {
 	host, port, err := net.SplitHostPort(target)
 	if err != nil {
-		return nil, false
+		return nil, nil
 	}
 	prefix := d.nat64()
 	aaaa, aerr := d.names.resolve(ctx, d.stack, host, dnsTypeAAAA)
-	if aerr != nil || len(aaaa) == 0 {
-		return nil, false
+	if aerr != nil {
+		return nil, aerr
 	}
 	var synth []netip.Addr
 	for _, a := range aaaa {
@@ -710,15 +779,15 @@ func (d *netDialer) dialResolved(ctx context.Context, target string) (net.Conn, 
 			continue
 		}
 		if conn, derr := d.stack.DialContext(ctx, "tcp", net.JoinHostPort(a.String(), port)); derr == nil {
-			return conn, true
+			return conn, nil
 		}
 	}
 	for _, a := range synth {
 		if conn, derr := d.stack.DialContext(ctx, "tcp", net.JoinHostPort(a.String(), port)); derr == nil {
-			return conn, true
+			return conn, nil
 		}
 	}
-	return nil, false
+	return nil, nil
 }
 
 // dialV4OnlyName is the second half of the v4 story, and until it was a half that could
@@ -738,7 +807,8 @@ func (d *netDialer) dialResolved(ctx context.Context, target string) (net.Conn, 
 // that with WHISPER_RESOLVE_ON_HOST, because doing so gives up the socks5h property that the
 // lookup leaves from the /128.
 //
-// Returns an error unless the name really is v4-only and translatable.
+// Returns an error unless the name really is v4-only and translatable; a *nameFailure when neither
+// question gave an address.
 func (d *netDialer) dialV4OnlyName(ctx context.Context, target string) (net.Conn, error) {
 	host, port, err := net.SplitHostPort(target)
 	if err != nil {
@@ -773,7 +843,8 @@ func (d *netDialer) dialV4OnlyName(ctx context.Context, target string) (net.Conn
 	// dial. Keep the first error we saw and let every rung have its turn.
 	var firstErr error
 	var native []netip.Addr
-	if aaaa, aerr := d.names.resolve(ctx, d.stack, host, dnsTypeAAAA); aerr == nil {
+	aaaa, aerr := d.names.resolve(ctx, d.stack, host, dnsTypeAAAA)
+	if aerr == nil {
 		for _, a := range aaaa {
 			if !prefix.Contains(a) {
 				native = append(native, a)
@@ -824,6 +895,9 @@ func (d *netDialer) dialV4OnlyName(ctx context.Context, target string) (net.Conn
 	// No DNS64 on the path, so do the synthesis ourselves from the A record.
 	addrs, rerr := d.names.resolve(ctx, d.stack, host, dnsTypeA)
 	if rerr != nil {
+		if aerr != nil {
+			return nil, &nameFailure{aaaa: aerr, a: rerr}
+		}
 		return nil, rerr
 	}
 	for _, v4 := range addrs {

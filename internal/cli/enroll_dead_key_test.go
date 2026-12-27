@@ -104,7 +104,8 @@ func TestDeadKey_WithNoAccountKeyTheHostSaysWhatToRun(t *testing.T) {
 		hostKeyWord(res.hostKey) != "dead" {
 		t.Fatalf("want one line with the two steps, got %q", buf.String())
 	}
-	if strings.Contains(buf.String(), "--key") {
+	// On a Mac the line also says "--keychain", which carries no key.
+	if strings.Contains(strings.ReplaceAll(buf.String(), "--keychain", ""), "--key") {
 		t.Fatalf("an account key does not belong on a command line: %q", buf.String())
 	}
 }
@@ -127,5 +128,53 @@ func TestDeadKey_ALoginThenASudoEnrollGivesTheHostANewKey(t *testing.T) {
 	res, err := runEnroll("", false)
 	if err != nil || res.hostKey.dead || !res.hostKey.rekeyed || keyAt(kp) != "whisper_live_rekeyed" {
 		t.Fatalf("the host has a working key of its own: key %q %+v %v", keyAt(kp), res.hostKey, err)
+	}
+}
+
+// The same two steps where sudo keeps the person's HOME, as macOS does: this process is not in the
+// service's own context, so the login's key is found by the ordinary ladder and the new key goes to
+// the service's profile.
+func TestDeadKey_ALoginThenASudoEnrollThatKeepsHOMEGivesTheHostANewKey(t *testing.T) {
+	deadKeyHost(t, &client.ProblemError{Status: 401, Title: "UNAUTHORIZED"})
+	dir := filepath.Join(t.TempDir(), "root", ".config", "whisper")
+	withServiceContext(t, serviceIdentityContext{Installed: true, Service: "whisper-sensor", Account: "root",
+		Dir: dir, Elevated: true, CanRead: true, Reach: "sudo ", Sensor: true})
+	if err := client.WriteServiceBoundFile(filepath.Join(dir, "bound"), "existing", mustAddr(sharedAddr), "lab-01", "ag_1"); err != nil {
+		t.Fatal(err)
+	}
+	if err := saveAgentKey(dir, "ag_1", deadKey); err != nil {
+		t.Fatal(err)
+	}
+	service, own := filepath.Join(dir, "key"), client.DefaultKeyFile()
+	writeKey(t, service, deadKey)
+	g.key = "" // nothing on the command line
+	writeKey(t, own, "whisper_live_account")
+	savedRekey := enrollRekeyFn
+	t.Cleanup(func() { enrollRekeyFn = savedRekey })
+	enrollRekeyFn = func(c *client.Client, _ string) (string, error) {
+		if c.Credential().Value != "whisper_live_account" {
+			return "", &client.ProblemError{Status: 401, Title: "UNAUTHORIZED"}
+		}
+		return "whisper_live_rekeyed", nil
+	}
+	res, err := runEnroll("", false)
+	if err != nil || res.hostKey.dead || !res.hostKey.rekeyed || keyAt(service) != "whisper_live_rekeyed" {
+		t.Fatalf("the service has a working key of its own: key %q %+v %v", keyAt(service), res.hostKey, err)
+	}
+	if keyAt(own) != "whisper_live_account" {
+		t.Fatalf("the person's login is theirs and stays, got %q", keyAt(own))
+	}
+}
+
+// A key kept in the login keychain leaves no file for the sudo step, so macOS says so.
+func TestDeadKey_OnMacOSTheNoteSaysSudoCannotReadTheKeychain(t *testing.T) {
+	for goos, want := range map[string]bool{"darwin": true, "linux": false} {
+		withPasteGOOS(t, goos)
+		var buf bytes.Buffer
+		writeHostKeyNote(&buf, "ag_1", hostKeyOutcome{dead: true, path: "/k"})
+		if got := strings.Contains(buf.String(), "without --keychain"); got != want ||
+			strings.Count(buf.String(), "\n") != 1 {
+			t.Errorf("%s: %q", goos, buf.String())
+		}
 	}
 }

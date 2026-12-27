@@ -315,9 +315,10 @@ func TestDarwinRevertRestoresTheRecordInEveryMode(t *testing.T) {
 }
 
 func TestDarwinSearchDomainIsShellQuoted(t *testing.T) {
-	r := macDNS53("odd'name.example")
-	if !strings.Contains(r.Apply[2].Shell, `'odd'\''name.example'`) {
-		t.Fatalf("a suffix must reach networksetup as one quoted word: %q", r.Apply[2].Shell)
+	// Check refuses such a name before a plan is rendered; the step quotes it all the same.
+	step := Profile{SearchDomains: []string{"odd'name.example"}}.darwinSearchApply()[0]
+	if !strings.Contains(step.Shell, `'odd'\''name.example'`) {
+		t.Fatalf("a suffix must reach networksetup as one quoted word: %q", step.Shell)
 	}
 }
 

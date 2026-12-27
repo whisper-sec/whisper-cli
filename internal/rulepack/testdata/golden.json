@@ -1,0 +1,6 @@
+{
+  "key": "A6EHv/POEL4dcN0Y50vAmWfk1jCbpQ1fHdyGZBJVMbg=",
+  "key_id": "56475aa75463474c",
+  "digest": "8ae9a1b1692961bec17f50cfc4cd63d14a8dba9ae0c4fbc4dbdf883b9eef3c11",
+  "document": "{\"manifest\":\"eyJzY2hlbWEiOjMsImF1ZGllbmNlIjoiYWNjdC1hIiwiZXBvY2giOjEsInZlcnNpb24iOjE4MDAwMDAwMDAsInB1Ymxpc2hlZCI6IjIwMjctMDEtMTVUMDg6MDA6MDBaIiwicnVsZXMiOjEsIm92ZXJyaWRlcyI6WyJ3YXRjaDpkYXRhYmFzZSJdLCJkaXNhYmxlcyI6W10sImZpbGVzIjpbeyJwYXRoIjoic2lnbWEvY2FuYXJ5LnltbCIsInNpemUiOjM5Nywic2hhMjU2IjoiODBmN2QxMDViMTIzOGFlNDgxMDg2ZTI0MWI1M2M2NWMxMTA5MDQzMzMzYmMwYTExZWQwMmM0MzhiOTFmYTMzZSJ9LHsicGF0aCI6IndhdGNoL2RhdGFiYXNlLmpzb24iLCJzaXplIjozOSwic2hhMjU2IjoiMDQxMmJjMjA2Y2EwZGNkMWE5ZWY0MGUzNjc1Mjk3ZDcyYjgxZDQxM2MzODIxNmNjMWQ1NWJmODhmMWRhYzIxZCJ9XX0=\",\"key_id\":\"56475aa75463474c\",\"sig\":\"DbHnYEG8ToXOwUzZTyZXVRuAYRQpZzQqWfmxBMytayMaXmKTzl6j3fDFN4IBS5SLPG0+71NPrdMuFw+ARxgCDQ==\",\"files\":{\"sigma/canary.yml\":\"gz:H4sIAAAAAAACA91NOwrDMAzdfQpBh4zdfYOeoghZdQy2FSSVEujh68RDe4a+6T3ez4tXjkDYUfdQJZs8lTgGGCB0zqJ7hE2F2OxOyuhFekjsTAebSeP6Kw/cGmZ+c0/2Kr5GWK7zZJnT0lM5C99uuAAOozXuDr6ig/I2/gyKj9Dj7/0PBDX+j40BAAA=\",\"watch/database.json\":\"eyJyb2xlIjoiZGF0YWJhc2UiLCJkaXJzIjpbIi9kYXRhL3BnIl19\"}}"
+}

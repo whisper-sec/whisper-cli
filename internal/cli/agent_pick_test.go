@@ -602,6 +602,27 @@ func TestPolicyAgentScopesToTheDevice(t *testing.T) {
 	}
 }
 
+// --of-agent takes a name like every other selector, and naming both policies at once writes neither.
+func TestPolicyOfAgentIsTheAgentsOwnPolicy(t *testing.T) {
+	pickHarness(t)
+	p := &pickPlane{agents: pickFleet}
+	srv := p.serve(t)
+	_, err := runRoot(t, srv.URL, "policy", "--agent", "demo", "--of-agent", "demo", "--default", "deny")
+	if err == nil || !strings.Contains(err.Error(), "two different policies") {
+		t.Fatalf("both selectors must be refused, got %v", err)
+	}
+	if b := p.bodies("policy"); len(b) != 0 {
+		t.Fatalf("a refused call must write nothing: %v", b)
+	}
+	if _, err := runRoot(t, srv.URL, "policy", "--of-agent", "demo", "--default", "deny"); err != nil {
+		t.Fatalf("policy --of-agent: %v", err)
+	}
+	b := p.bodies("policy")
+	if len(b) != 1 || !strings.Contains(b[0], "of_agent:'"+pickDemo+"'") || strings.Contains(b[0], "address:") {
+		t.Fatalf("--of-agent names the agent's own policy: %v", b)
+	}
+}
+
 // Every path globalFlagReaders names is a real command, so an entry cannot outlive a rename and
 // quietly start refusing a flag its command reads.
 func TestGlobalFlagReadersAreRealCommands(t *testing.T) {
