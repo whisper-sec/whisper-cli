@@ -232,6 +232,19 @@ func BuildAgentsQuery(op string, args map[string]any) string {
 	return b.String()
 }
 
+// maxInlineQuery is the longest map literal the control plane reads out of a query's text.
+const maxInlineQuery = 64 << 10
+
+// agentsRequest is a whisper.agents call as it goes on the wire: the arguments in the query's text, or beside it as a
+// parameter when they are too long for that (a signed document is).
+func agentsRequest(op string, args map[string]any) (query string, params map[string]any) {
+	query = BuildAgentsQuery(op, args)
+	if len(query) <= maxInlineQuery {
+		return query, nil
+	}
+	return "CALL whisper.agents($p)", map[string]any{"p": map[string]any{"op": op, "args": args}}
+}
+
 func toString(v any) string {
 	switch x := v.(type) {
 	case string:

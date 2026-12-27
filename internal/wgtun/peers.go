@@ -161,6 +161,10 @@ type Peer struct {
 	// peer), which is not a refusal. Only such a row keeps a peer in place (keepsHeld). A Listed row
 	// without it (a verdict of "unlikely" or "not-needed", or none at all) keeps nothing.
 	Hold bool
+	// RelayOnly marks a peer that no direct endpoint is known for but that a relay may carry. It is
+	// armed silent and aimed at a relay. With Hold set, a peer already armed with endpoints of its own keeps them
+	// for a bounded number of reads, because the answering box had no evidence about the pair.
+	RelayOnly bool
 	// Vouched is set on a Listed row that states the tunnel key the plane binds to the address (the
 	// row's tunnel_key), and VouchedKeyHex is that key: empty when the plane binds none it will name
 	// (no key, two it cannot choose between, or a pair not permitted both ways), and a value no key
@@ -260,6 +264,9 @@ func declaredCandidates(in []Candidate) []Candidate {
 // renumbered one), and stays direct-local; so does a win at a row's single endpoint, which a row
 // with no candidate list classes public.
 func (d *directPeer) pathClass() string {
+	if d.relayCarrier() != "" {
+		return pathRelayedCiphertext
+	}
 	class := orText(d.peer.Path, "direct")
 	if class != pathDirectLocal || d.punch == nil || !d.punch.won {
 		return class
@@ -275,10 +282,11 @@ func (d *directPeer) pathClass() string {
 	return class
 }
 
-// The two path tokens pathClass reads and writes, spelled as the control plane and whale.Path* spell them.
+// The path tokens pathClass reads and writes, spelled as the control plane and whale.Path* spell them.
 const (
-	pathDirectLocal = "direct-local"
-	pathDirectPunch = "direct-punch"
+	pathDirectLocal       = "direct-local"
+	pathDirectPunch       = "direct-punch"
+	pathRelayedCiphertext = "relayed-ciphertext"
 )
 
 // ParsePeer validates one control-plane peer row into a Peer, or explains why it will not be
@@ -455,7 +463,13 @@ type PeerState struct {
 	Path     string // the direct class while routed, "relayed" otherwise
 	Endpoint string
 	Promoted bool
-	LastSeen time.Time
+	// PSK says what the pair's pre-shared key is doing (PairKeys.Line).
+	PSK string
+	// Relay is the relay that carries the peer while Promoted, "" on a direct path, and RelayUnstable the relays
+	// this pair passes over for now because it went dead on them.
+	Relay         string
+	RelayUnstable []string
+	LastSeen      time.Time
 	// RouteEpoch names the current routed period: it is set when a read of the device first finds the
 	// /128 on this peer, and a later period gets a larger one. Zero while the peer is not routed. A
 	// reader that sees the same epoch, routed, before and after a measurement knows the device held the
@@ -517,6 +531,20 @@ type directPeer struct {
 	// and heldSince when the first of them did.
 	held      int
 	heldSince time.Time
+	// relay is what the peer does at the relays; nil for a peer that has nothing to do with one.
+	relay relaySeat
+}
+
+// hold reports whether a read with no evidence may still keep this peer, and counts it.
+func (d *directPeer) hold(now time.Time) bool {
+	if d.held >= maxHeldReads || (d.held > 0 && now.Sub(d.heldSince) >= maxHeldAge) {
+		return false
+	}
+	if d.held == 0 {
+		d.heldSince = now
+	}
+	d.held++
+	return true
 }
 
 // SetDirectPeers installs the candidate set the control plane handed us, replacing whatever was
@@ -558,7 +586,7 @@ func (t *Tunnel) SetDirectPeers(peers []Peer) error {
 	wantedAt := make(map[netip.Addr]bool, len(peers))
 	held := map[netip.Addr]heldRow{} // a row the answering box had no evidence for, by address
 	var timed []Peer
-	var pskChanged []string                   // peers whose row brought a new pre-shared key
+	var pskChanged []pskChange                // peers whose row brought a new pre-shared key
 	order := make(map[string]int, len(peers)) // each key's place in the read, for dedupeByAddress
 	for i, p := range peers {
 		if _, seen := order[p.PublicKeyHex]; !seen {
@@ -590,10 +618,10 @@ func (t *Tunnel) SetDirectPeers(peers []Peer) error {
 			t.note("whisper: direct path to %s not armed (a malformed pre-shared key) - it stays relayed", peerLabel(p))
 			continue
 		}
-		if psk != "" && t.notePSK(p.PublicKeyHex, psk) {
-			pskChanged = append(pskChanged, p.PublicKeyHex)
+		if was := t.pskFor(p.PublicKeyHex); psk != "" && t.notePSK(p.PublicKeyHex, psk) {
+			pskChanged = append(pskChanged, pskChange{peer: p.PublicKeyHex, was: was, now: psk})
 		}
-		if !p.Rendezvous.IsZero() {
+		if !p.Rendezvous.IsZero() || p.RelayOnly {
 			timed = append(timed, p)
 			continue
 		}
@@ -629,6 +657,13 @@ func (t *Tunnel) SetDirectPeers(peers []Peer) error {
 			}
 			remove = append(remove, key)
 			unrouted = unrouted || cur.routed
+		} else if next.RelayOnly && !cur.peer.RelayOnly && next.Address == cur.peer.Address &&
+			(cur.promoted || (next.Hold && cur.hold(time.Now()))) {
+			// The read knows less about this peer than an earlier one did: its endpoints stay.
+			cur.peer.Name = next.Name
+			if !next.NotAfter.IsZero() {
+				cur.peer.NotAfter = next.NotAfter
+			}
 		} else if next.Address != cur.peer.Address ||
 			(!cur.promoted && !sameCandidates(next, cur.peer)) {
 			arm = append(arm, next) // the row changed materially: re-arm it from scratch
@@ -654,6 +689,7 @@ func (t *Tunnel) SetDirectPeers(peers []Peer) error {
 			}
 			cur.peer.Name = next.Name
 			cur.peer.Path = next.Path
+			cur.peer.RelayOnly = next.RelayOnly
 			if !next.NotAfter.IsZero() {
 				// A renewal moves the lapse later; a row with none (a box mid-upgrade) keeps the last one stated.
 				cur.peer.NotAfter = next.NotAfter
@@ -725,10 +761,21 @@ func (t *Tunnel) SetDirectPeers(peers []Peer) error {
 		t.forgetPSK(key)
 	}
 	// A peer already on the device whose pair has a new key takes it now, without touching its session
-	// (an update_only write: a key for a peer not on the device is a no-op, and its arm below writes it).
-	for _, key := range pskChanged {
-		if psk := t.pskFor(key); psk != "" {
-			_ = t.dev.IpcSet(pskUpdateDoc(key, psk))
+	// (an update_only write). A peer armed below gets its key with the arm. A write that failed is reported,
+	// and the key is not remembered as held, so the next refresh writes it again.
+	arming := make(map[string]bool, len(arm))
+	for _, p := range arm {
+		arming[p.PublicKeyHex] = true
+	}
+	for _, c := range pskChanged {
+		if arming[c.peer] || t.pskFor(c.peer) != c.now {
+			continue
+		}
+		if err := t.writePSK(c.peer, c.now); err != nil {
+			t.restorePSK(c)
+			if firstErr == nil {
+				firstErr = err
+			}
 		}
 	}
 	// A re-arm that is not silent leaves the device's peer, and the stamp of its last handshake, in place.
@@ -752,7 +799,7 @@ func (t *Tunnel) SetDirectPeers(peers []Peer) error {
 		tr := newPunchTrainFor(p, t.cfg.Address, now, c, orDur(t.directRearm, directRearmAfter))
 		// A key inside its quiet hold is armed silent like a timed one: its path was withdrawn a moment
 		// ago and the far end may not have let go of it yet.
-		if err := t.armDirectPeer(p, tr.timed() || tr.holding(now), tr.keepalive(t.directKeepaliveSecs())); err != nil {
+		if err := t.armDirectPeer(p, tr.timed() || tr.holding(now) || p.RelayOnly, tr.keepalive(t.directKeepaliveSecs())); err != nil {
 			// Leave nothing half-installed: an untracked peer on the device is one nothing will
 			// ever remove, and the reconciler cannot promote or demote what it does not know about.
 			_ = t.dev.IpcSet("public_key=" + p.PublicKeyHex + "\nremove=true\n")
@@ -1303,6 +1350,9 @@ func sameEndpoints(a, b []Candidate) bool {
 // NATs work. Written with the peer-write lock held, by SetDirectPeers, so the create in it cannot race a
 // removal.
 func (t *Tunnel) armDirectPeer(p Peer, silent bool, keepalive int) error {
+	if t.tap != nil {
+		t.tap.know(p.PublicKeyHex)
+	}
 	endpoint := p.Endpoint
 	if cands := p.candidateList(); len(cands) > 0 {
 		endpoint = cands[0].Endpoint
@@ -1456,10 +1506,23 @@ func (t *Tunnel) reconcileDirectPeersAt(before, now time.Time, seen map[string]t
 			d.lastSeen = now
 			d.provenAt = now
 		}
-		if rx, ok := received[key]; ok && rx > d.rx {
-			d.rx = rx
-			if d.promoted {
-				d.lastSeen = now
+		if rx, ok := received[key]; ok {
+			switch {
+			case rx > d.rx:
+				d.rx = rx
+				if d.promoted {
+					d.lastSeen = now
+				}
+			case rx < d.rx:
+				// The device counts from zero again: the peer was written back fresh. The quiet write resets the mark
+				// itself, but it runs on the publisher, so a pass that read the device just before that write can put the
+				// old session's count back just after. Kept, that mark would hide everything the next session receives
+				// until it out-counted the old one, and a healed path would be withdrawn one dead window after its
+				// promotion with the far end's keepalives arriving. It moves the mark and is never evidence: a
+				// dead peer written back fresh must not look heard. No generation number is needed to drop a stale
+				// read: passes are made one after another, so one that reads the device after the write always follows, and
+				// its count is either lower than the mark, which is corrected here, or higher, which is new bytes.
+				d.rx = rx
 			}
 		}
 		fresh := !d.lastSeen.IsZero() && before.Sub(d.lastSeen) < orDur(t.directDead, directDeadAfter)
@@ -1583,7 +1646,7 @@ func (t *Tunnel) reconcileDirectPeersAt(before, now time.Time, seen map[string]t
 			// The traversal. A train of attempts, one candidate endpoint at a time, while every
 			// packet for this /128 keeps going through the box - the peer holds no allowed-ips
 			// until a handshake actually lands, so none of this can cost reachability.
-			if d.punch.spent() && now.Sub(d.armedAt) > orDur(t.directRearm, directRearmAfter) {
+			if d.punch.spent() && !d.peer.RelayOnly && now.Sub(d.armedAt) > orDur(t.directRearm, directRearmAfter) {
 				d.punch.restart(now, d.punch.winner)
 			}
 			if c, due := d.punch.due(now, t.punchEvery); due {
@@ -1656,6 +1719,10 @@ func (t *Tunnel) reconcileDirectPeersAt(before, now time.Time, seen map[string]t
 			if !ok {
 				continue
 			}
+			if won.Source == SourceRelay {
+				t.note("whisper: %s is now reached through a relay that cannot read the traffic (%s)", peerLabel(a.p), won.Endpoint)
+				continue
+			}
 			t.note("whisper: %s is now a direct path (%s via %s); the relay is the fallback",
 				peerLabel(a.p), orText(a.p.Path, "direct"), orText(won.Endpoint, a.p.Endpoint))
 		case a.quiet:
@@ -1716,6 +1783,12 @@ func (t *Tunnel) promoteChecked(p Peer, decided *directPeer) (Candidate, bool) {
 			won.Endpoint = d.punch.lastEP
 		}
 		won.Source = sourceOf(d.punch.cands, won.Endpoint)
+		if t.relays != nil {
+			t.relays.promoted(d, won.Endpoint, time.Now())
+		}
+		if d.relayCarrier() != "" {
+			won.Source = SourceRelay
+		}
 		d.punch.winner, d.punch.won = won, true
 	}
 	return won, true
@@ -1776,7 +1849,7 @@ func (t *Tunnel) recreateMissing(p Peer, decided *directPeer) {
 	t.mu.Lock()
 	d := t.direct[p.PublicKeyHex]
 	ok := d != nil && d == decided && !d.promoted
-	silent := ok && (d.punch.timed() || d.punch.holding(time.Now()))
+	silent := ok && (d.punch.timed() || d.punch.holding(time.Now()) || d.peer.RelayOnly)
 	ka := t.directKeepaliveSecs()
 	if ok {
 		ka = d.punch.keepalive(ka)
@@ -1867,9 +1940,33 @@ func (t *Tunnel) publishBeforeUnroute() {
 // against that, not against the entry: the write runs on the publisher after the record, an fsync later, and a
 // pass in between may already have moved the entry's stamp and counter on to what arrived since.
 func (t *Tunnel) quietDirectPeer(p Peer, decided *directPeer, dem *demotion) {
-	demoting := dem != nil
+	demoting, quieted := dem != nil, false
 	t.peerWrite.Lock()
 	defer t.peerWrite.Unlock()
+	if demoting {
+		// From here on no handshake with this peer completes at either end, so the read below shows the ones
+		// that did (all but one this end began, whose answer the device checked microseconds before). The write
+		// then cannot wipe a session the far end has just made and would go on routing this pair to, unheard,
+		// until its own dead-path window ran out. An initiation that comes in now fails, and the far end sends
+		// the next one 5 s later, which the peer written back fresh answers. A pair with a key may count that
+		// as one unanswered attempt. The quiet write of a peer that carried no path is not covered: a handshake
+		// that lands in the same moment there is wiped, as it always was.
+		t.mu.Lock()
+		d := t.direct[p.PublicKeyHex]
+		ours := d != nil && d == decided && !d.promoted
+		t.mu.Unlock()
+		if !ours {
+			return
+		}
+		shut := t.shutHandshakes(p.PublicKeyHex) == nil
+		defer func() {
+			if shut && !quieted { // the quiet write brings the slot with it
+				if err := t.openHandshakes(p.PublicKeyHex); err != nil {
+					t.note("whisper: a peer stays on the relay until this session starts again (%v)", err)
+				}
+			}
+		}()
+	}
 	// One fresh read of what the device has received from this peer, the last moment before the
 	// write. A packet that landed after the tick read the device is the far side's initiation, which
 	// we have just answered; the silence is put off once rather than throwing that session away. Never
@@ -1896,9 +1993,10 @@ func (t *Tunnel) quietDirectPeer(p Peer, decided *directPeer, dem *demotion) {
 		// the initiator's first data packet confirms the keys, so a stamp alone misses the answered half). Its
 		// session is kept and only the /128 goes. The next tick sees the handshake and promotes again; wiping
 		// the session here would leave the far end, which completed the same handshake, routing this pair at a
-		// peer with no keypair. Nor is the end quiet, so it is not held. This narrows the gap to the moment
-		// between the read above and the write below; a handshake landing in that moment is wiped, and the
-		// far end lets go of it within its own dead-path window.
+		// peer with no keypair. Nor is the end quiet, so it is not held. One case is left, a sessionProof
+		// demotion (bytes still arrive, so they say nothing): an answer sent within the last round trip, whose
+		// first data packet is still on its way, is not seen here. Its session is wiped, and the far end lets
+		// go of it within its own dead-path window.
 		d.punch.holdUntil = time.Time{}
 		t.forgetHold(p.PublicKeyHex)
 		t.mu.Unlock()
@@ -1916,10 +2014,15 @@ func (t *Tunnel) quietDirectPeer(p Peer, decided *directPeer, dem *demotion) {
 	if cands := cur.candidateList(); len(cands) > 0 {
 		endpoint = cands[0].Endpoint
 	}
+	gap := t.quietGap
 	t.mu.Unlock()
+	if demoting && gap != nil {
+		gap()
+	}
 	if err := t.dev.IpcSet(quietDoc(cur, endpoint, t.pskFor(cur.PublicKeyHex))); err != nil || !demoting {
 		return
 	}
+	quieted = true
 	// The hold runs from the moment this end actually fell silent, which is this write, not the decision:
 	// the session kept the device sending until here, and a write that waited on the lock would otherwise
 	// eat into the far end's margin. The decision's hold (and the key's, for a re-arm that lands between
@@ -1993,7 +2096,12 @@ func (t *Tunnel) DirectPeers() []PeerState {
 			LastSeen: d.lastSeen,
 			Punch:    d.punch.info(d.routed),
 		}
+		if t.pairKeys != nil {
+			st.PSK = t.pairKeys.Line(d.peer.PublicKeyHex, time.Now())
+		}
+		st.RelayUnstable = d.relaysUnstable(time.Now())
 		if d.routed {
+			st.Relay = d.relayCarrier()
 			st.RouteEpoch, st.RoutedSince = d.epoch, d.routedSince
 		}
 		out = append(out, st)
@@ -2074,5 +2182,12 @@ func (t *Tunnel) refreshPeersOnce(src func(ctx context.Context) ([]Peer, error))
 	if err != nil {
 		return // fail-open: keep what we have, keep relaying the rest, try again next tick
 	}
-	_ = t.SetDirectPeers(peers)
+	select {
+	case <-t.stop:
+		return
+	default:
+	}
+	if err := t.SetDirectPeers(peers); err != nil {
+		t.note("whisper: this refresh of the direct paths is not whole (%v) - the next one tries again", err)
+	}
 }

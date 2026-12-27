@@ -259,6 +259,22 @@ func refs(rows []Row) []string {
 	return out
 }
 
+// pasteSubject is subjectOf in a command shown to be pasted: the agent when it is one plain word in
+// any shell, else its address, else the placeholder.
+func pasteSubject(r Row) string {
+	s := subjectOf(r)
+	other := func(c rune) bool {
+		return !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || strings.ContainsRune("-._:", c))
+	}
+	if strings.HasPrefix(s, "-") || strings.ContainsFunc(s, other) {
+		s = r.Address
+	}
+	if s == "" {
+		return "{agent}"
+	}
+	return s
+}
+
 func subjectOf(r Row) string {
 	if r.Agent != "" {
 		return r.Agent
@@ -571,9 +587,9 @@ func RenderShow(out, hint io.Writer, b *Book, r Row, opt Options) {
 	}
 
 	fmt.Fprintf(hint, "\n  whisper alerts ack %s\n", r.Ref())
-	fmt.Fprintf(hint, "  whisper logs --agent %s\n", subjectOf(r))
+	fmt.Fprintf(hint, "  whisper logs --agent %s\n", pasteSubject(r))
 	if r.Lane == LaneActNow {
-		fmt.Fprintf(hint, "  whisper kill %s        ends this identity's network. irreversible\n", subjectOf(r))
+		fmt.Fprintf(hint, "  whisper kill %s        ends this identity's network. irreversible\n", pasteSubject(r))
 	}
 }
 

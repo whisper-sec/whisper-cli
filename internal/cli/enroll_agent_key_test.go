@@ -5,6 +5,7 @@ package cli
 
 import (
 	"bytes"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -227,6 +228,46 @@ func TestEnrollAgentKey_AKeyWrittenOverTheAgentKeyIsNotTheAgents(t *testing.T) {
 	o, err := settleHostKey(rootWithSensor(), kp, "ag_1", "")
 	if err != nil || !o.stored || keyAt(kp) != "whisper_live_agent" {
 		t.Fatalf("the agent key must replace the account key over it: %+v %v", o, err)
+	}
+}
+
+// The copy of an account key that another one replaced goes with the account key, whether the agent's own key takes
+// the place or the place stays empty. When it cannot be removed, the line says so and claims nothing else.
+func TestEnrollAgentKey_ACopyOfAnAccountKeyIsNotKept(t *testing.T) {
+	for name, tc := range map[string]struct {
+		kept string // whose agent key the host holds
+		sum  func(hostKeyOutcome) bool
+	}{
+		"the agent key goes in": {"ag_1", func(o hostKeyOutcome) bool { return o.stored }},
+		"the account key goes":  {"ag_other", func(o hostKeyOutcome) bool { return o.removed }},
+	} {
+		for _, stuck := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/stuck=%v", name, stuck), func(t *testing.T) {
+				testenv.HermeticHome(t)
+				kp := client.DefaultKeyFile()
+				if err := saveAgentKey(filepath.Dir(kp), tc.kept, "whisper_live_agent"); err != nil {
+					t.Fatal(err)
+				}
+				writeKey(t, kp, "whisper_live_account_b")
+				old := client.ReplacedKeyFile(kp)
+				if stuck { // a directory with something in it cannot be removed as a file
+					writeKey(t, filepath.Join(old, "x"), "x")
+				} else {
+					writeKey(t, old, "whisper_live_account_a")
+				}
+				o, err := settleHostKey(rootWithSensor(), kp, "ag_1", "")
+				if err != nil || !tc.sum(o) || exists(old) != stuck || (o.copyLeft != "") != stuck {
+					t.Fatalf("%+v %v, the copy is there: %v", o, err, exists(old))
+				}
+				var buf strings.Builder
+				writeHostKeyNote(&buf, "ag_1", o)
+				said := buf.String()
+				if strings.Contains(said, "still on this host, in "+old) != stuck ||
+					stuck && strings.Contains(said, "not kept on the host") {
+					t.Fatalf("the line says: %s", said)
+				}
+			})
+		}
 	}
 }
 

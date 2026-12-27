@@ -63,6 +63,7 @@ type Metrics struct {
 	counters map[string]uint64 `relay:"counter"`
 
 	pairs, rejected, shared int           `relay:"counter"`
+	sharedKeys              int           `relay:"counter"`
 	verified, committed     int           `relay:"counter"`
 	listAge                 time.Duration `relay:"time"`
 	verifyCount             uint64        `relay:"counter"`
@@ -99,9 +100,9 @@ func (m *Metrics) observeVerify(d time.Duration) {
 	m.mu.Unlock()
 }
 
-func (m *Metrics) setList(pairs, rejected, shared int) {
+func (m *Metrics) setList(pairs, rejected, shared, sharedKeys int) {
 	m.mu.Lock()
-	m.pairs, m.rejected, m.shared = pairs, rejected, shared
+	m.pairs, m.rejected, m.shared, m.sharedKeys = pairs, rejected, shared, sharedKeys
 	m.mu.Unlock()
 }
 
@@ -154,8 +155,9 @@ func (m *Metrics) WritePrometheus(w io.Writer) {
 		fmt.Fprintf(w, "# HELP whale_relay_%s %s\n# TYPE whale_relay_%s gauge\nwhale_relay_%s %g\n", name, help, name, name, v)
 	}
 	gauge("pairs", "Pairs on the relay's last good list.", float64(m.pairs))
-	gauge("pairs_rejected", "Rows of the last list refused (bad encoding or a binding that does not verify).", float64(m.rejected))
+	gauge("pairs_rejected", "Rows of the last list refused (bad encoding, or a binding or holder proof that does not verify).", float64(m.rejected))
 	gauge("shared_endpoints", "IPv4 ports that more than one pair shares.", float64(m.shared))
+	gauge("shared_tunnel_keys", "Tunnel keys that more than one identity names on the last list, in refused rows too.", float64(m.sharedKeys))
 	gauge("verified_sources", "Sources that proved a listed tunnel key.", float64(m.verified))
 	gauge("committed_sides", "Pair sides committed to a source.", float64(m.committed))
 	gauge("pair_list_age_seconds", "Age of the last good pair list.", m.listAge.Seconds())

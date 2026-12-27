@@ -82,6 +82,9 @@ const (
 	// needs no STUN server and no third party, and a punch that fails costs only latency:
 	// the peer holds no address until a handshake lands, so the relay carries it throughout.
 	PathDirectPunched = "direct-punch"
+	// PathRelayedCiphertext: the two nodes hold one WireGuard session with each other, and a relay between
+	// them forwards its packets without a key that could open them.
+	PathRelayedCiphertext = "relayed-ciphertext"
 )
 
 // pathDirect is the generic label for a direct path whose class we were not told. Still
@@ -102,6 +105,8 @@ func PathForClass(class string) string {
 		return PathDirectPublic
 	case PathDirectPunched:
 		return PathDirectPunched
+	case PathRelayedCiphertext:
+		return PathRelayedCiphertext
 	default:
 		return PathRelayed
 	}
@@ -175,7 +180,7 @@ func PathFor(o Observation) string {
 func PathVocabulary() []string {
 	v := []string{PathRelayed, PathNoPath, PathEdge, PathUnknown}
 	if DirectPathAvailable {
-		v = append(v, pathDirect, PathDirectLocal, PathDirectPublic, PathDirectPunched)
+		v = append(v, pathDirect, PathDirectLocal, PathDirectPublic, PathDirectPunched, PathRelayedCiphertext)
 	}
 	return v
 }

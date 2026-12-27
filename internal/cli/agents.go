@@ -5,9 +5,11 @@ package cli
 
 import (
 	"context"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/netip"
 	"os"
 	"sort"
 	"strconv"
@@ -523,7 +525,8 @@ func newCreateCmd() *cobra.Command {
 			"name - pass --name (an unnamed agent is a future support ticket; we refuse\n" +
 			"to create one). On a terminal with no --name we ask for it; headless, --name is\n" +
 			"required. One key holds ONE identity: if this key already has its /128, create\n" +
-			"reuses it and says so; --register is the way to mint a genuinely new agent.\n\n" +
+			"reuses it and says so on stderr, also with --quiet when the name you gave was not\n" +
+			"used; --register is the way to mint a genuinely new agent.\n\n" +
 			"With --register, mint a brand-new agent with its own API key via op:register\n" +
 			"(the key is shown ONCE - capture it). Add --reuse to make that bind idempotent\n" +
 			"on the name: when an agent is ALREADY registered under --name, its existing\n" +
@@ -748,14 +751,10 @@ func newCreateCmd() *cobra.Command {
 				return perr
 			}
 			choice := identityChoice(env, finalName)
-			prevName := pre[choice.addr]
 			reused, _ := identityOutcome(env, pre, choice.addr)
-			// The reuse note is stderr CHROME: printed on the human and --json paths
-			// (stdout stays machine-clean), suppressed under --quiet (no chrome).
-			if reused && !g.quiet {
-				fmt.Fprintf(os.Stderr,
-					"whisper: reusing existing agent %s - %s (this key already holds its identity; `whisper create --register --name <name>` mints a new one)\n",
-					firstNonBlank(prevName, choice.name), choice.addr)
+			// stderr only, on the human and --json paths alike: stdout stays machine-clean.
+			if reused {
+				sayReused(existingName(env, pre[choice.addr]), finalName, choice.addr)
 			}
 			if handled {
 				return nil
@@ -986,11 +985,91 @@ func createAgentWaiting(w *controlWait, c *client.Client, name, email string) (a
 	choice := identityChoice(env, strings.TrimSpace(name))
 	reused, born := identityOutcome(env, pre, choice.addr)
 	if reused {
-		fmt.Fprintf(os.Stderr, "whisper: reusing existing agent %s - %s\n",
-			firstNonBlank(pre[choice.addr], choice.name), choice.addr)
+		// Every later line about this agent names it as the account does, never by the name it did not get.
+		choice.name = existingName(env, pre[choice.addr])
+		sayReused(choice.name, strings.TrimSpace(name), choice.addr)
 	}
-	choice.born = born
+	choice.born, choice.reused = born, reused
 	return choice, nil
+}
+
+// existingName is the name of the identity an op:identity answer handed back: the answer's own label, else
+// the name the listing before the call gave it. "" when neither says (a service that sends no label, an
+// account that lists no agents). It is never the name that was asked for, nor the technical handle.
+//
+// A name comes back as somebody typed it, so what a terminal would act on is taken out here.
+func existingName(env *client.Envelope, listed string) string {
+	if env != nil && env.Result != nil {
+		if recs := env.Result.Records(); len(recs) > 0 {
+			if l := field(recs[0], "label"); l != "" && !isAddrHandle(l, field(recs[0], "address", "addr128")) {
+				return termSafe(l)
+			}
+		}
+	}
+	return termSafe(listed)
+}
+
+// isAddrHandle is whether name is the handle the service derives from addr, a<its low 64 bits as 16 hex>.
+// Nobody gave the agent that name.
+func isAddrHandle(name, addr string) bool {
+	a, err := netip.ParseAddr(strings.TrimSpace(addr))
+	if err != nil {
+		return false
+	}
+	b := a.As16()
+	return strings.EqualFold(strings.TrimSpace(name), "a"+hex.EncodeToString(b[8:]))
+}
+
+// maxCleanName is how much of a name the service keeps when it makes a DNS label of it.
+const maxCleanName = 57
+
+// cleanName is name as the service cleans it into a DNS label: lower case, one hyphen for each run of
+// other characters, none at the ends. ok is false when this cannot be told here: a name outside ASCII
+// goes through IDNA there, and a longer one is cut.
+func cleanName(name string) (clean string, ok bool) {
+	var b strings.Builder
+	for _, r := range strings.ToLower(strings.TrimSpace(name)) {
+		switch {
+		case r > 127:
+			return "", false
+		case r >= 'a' && r <= 'z', r >= '0' && r <= '9':
+			b.WriteRune(r)
+		case b.Len() == 0:
+		case r == '-', !strings.HasSuffix(b.String(), "-"):
+			b.WriteByte('-') // a hyphen is kept as written, anything else is one separator a run
+		}
+	}
+	return strings.TrimRight(b.String(), "-"), b.Len() <= maxCleanName
+}
+
+// sayReused reports a create that made nothing new, in one stderr line. When the agent that came back is
+// not called wanted, the line says that name was not used, and it is said under --quiet too: a script that
+// goes on with the name would look for an agent the account does not have. When the name is the one
+// asked for there is nothing to correct, so --quiet stays silent. When it cannot be told, the line claims
+// neither and is still said.
+func sayReused(existing, wanted, addr string) {
+	const held = "this key already holds its identity"
+	const mint = "`whisper create --register --name <name>` mints a new one"
+	if existing == "" {
+		fmt.Fprintf(os.Stderr, "whisper: reusing existing agent %s (%s, and the service did not say its name, so do not count on %q; %s)\n",
+			addr, held, wanted, mint)
+		return
+	}
+	note := ""
+	if !strings.EqualFold(existing, wanted) {
+		have, haveOK := cleanName(existing)
+		want, wantOK := cleanName(wanted)
+		switch {
+		case !haveOK || !wantOK:
+			note = fmt.Sprintf("; you asked for %q", wanted)
+		case have != want:
+			note = fmt.Sprintf("; the name %q was not used", wanted)
+		}
+	}
+	if note == "" && g.quiet {
+		return
+	}
+	fmt.Fprintf(os.Stderr, "whisper: reusing existing agent %s - %s%s (%s; %s)\n", existing, addr, note, held, mint)
 }
 
 // identityOutcome reads what an op:identity answer did with the /128 it names: reused (the key
@@ -1040,10 +1119,15 @@ func preCreateIdentityAddrs(c *client.Client) map[string]string {
 			continue
 		}
 		// The display name: an explicit label, else the friendly/canonical fqdn's
-		// first (per-agent) label - liberal in what we read.
-		name := field(item, "label", "agent", "id")
-		if name == "" {
-			name = firstLabel(field(item, "friendly", "fqdn"))
+		// first (per-agent) label - liberal in what we read. The handle the service
+		// derives from the address is no name, so it is passed over.
+		name := ""
+		for _, n := range []string{field(item, "label"), firstLabel(field(item, "friendly")),
+			firstLabel(field(item, "fqdn"))} {
+			if n != "" && !isAddrHandle(n, addr) {
+				name = n
+				break
+			}
 		}
 		out[addr] = name
 	}
@@ -1079,7 +1163,7 @@ func createReuseRefusal(name string, lerr error) error {
 	return fmt.Errorf("could not read this account's agents to check whether an agent named %q "+
 		"is already registered: %s. Nothing was registered. Run 'whisper create --register --reuse "+
 		"--name %s' again once the control plane answers, or drop --reuse to register a new agent "+
-		"without the check", name, strings.TrimRight(friendly(lerr), "."), pasteWord(name))
+		"without the check", name, strings.TrimRight(friendly(lerr), "."), pasteName(name, "name"))
 }
 
 // registeredAgentIn finds the agent registered under name in a listing that answered.
@@ -1403,6 +1487,8 @@ func renderCreated(res *client.Result, register bool) {
 
 func newKillCmd() *cobra.Command {
 	var yes, full bool
+	var enrolledBy string
+	var count int
 	cmd := &cobra.Command{
 		Use:   "kill <agent|address|label>",
 		Short: "Release an identity (IRREVERSIBLE) - or --revoke an agent's Whisper access",
@@ -1420,9 +1506,28 @@ func newKillCmd() *cobra.Command {
 			"guessed - use the id or the address to say which one.\n" +
 			"\n" +
 			"A --revoke that finds no agent of yours by that name revokes nothing and exits 3,\n" +
-			"so a script can tell \"already gone\" from a failure (exit 1).",
-		Args: cobra.ExactArgs(1),
+			"so a script can tell \"already gone\" from a failure (exit 1).\n" +
+			"\n" +
+			killEnrolledByHelp,
+		Args: func(cmd *cobra.Command, args []string) error {
+			if cmd.Flags().Changed("enrolled-by") {
+				return cobra.NoArgs(cmd, args)
+			}
+			return cobra.ExactArgs(1)(cmd, args)
+		},
 		RunE: func(cmd *cobra.Command, args []string) error {
+			if cmd.Flags().Changed("enrolled-by") {
+				if !full {
+					return usageErr("--enrolled-by goes with --revoke: it revokes agents, it does not release an address")
+				}
+				if !cmd.Flags().Changed("count") {
+					return listEnrolledBy(enrolledBy)
+				}
+				return revokeEnrolledBy(enrolledBy, count, yes)
+			}
+			if cmd.Flags().Changed("count") {
+				return usageErr("--count goes with --enrolled-by")
+			}
 			// A pasted id often carries a stray space or newline; the agent is the same.
 			target := strings.TrimSpace(args[0])
 			if target == "" {
@@ -1497,6 +1602,8 @@ func newKillCmd() *cobra.Command {
 	}
 	cmd.Flags().BoolVarP(&yes, "yes", "y", false, "skip the confirmation prompt")
 	cmd.Flags().BoolVar(&full, "revoke", false, "revoke the agent: withdraw its /128, PTR & tokens and refuse its access (op:revoke; admin:dns)")
+	cmd.Flags().StringVar(&enrolledBy, "enrolled-by", "", "with --revoke: every agent this key registered, by the key's id")
+	cmd.Flags().IntVar(&count, "count", 0, "with --enrolled-by: the number of agents the list gave; without it nothing is revoked")
 	return cmd
 }
 
@@ -1545,7 +1652,7 @@ func revokeMatchedNothingErr(target string) error {
 // renderReleaseKeyNote says what a release leaves behind: the agent's key, and
 // the one command that cuts it off, with the agent filled in so it can be pasted.
 func renderReleaseKeyNote(agent string) {
-	fmt.Fprintf(os.Stderr, "whisper: the agent's key still works; to cut it off: whisper kill --revoke %s\n", agent)
+	fmt.Fprintf(os.Stderr, "whisper: the agent's key still works; to cut it off: whisper kill --revoke %s\n", pasteName(agent, "agent"))
 }
 
 // agentIDOr is the row's agent id, or fallback when the row carries none.

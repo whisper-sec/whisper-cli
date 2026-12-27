@@ -523,7 +523,7 @@ func enrollListingRefusal(lerr error, name string, explicit, force bool,
 	if explicit {
 		return fmt.Errorf("could not read this account's agents to check whether an agent named %q "+
 			"is already registered: %v. Nothing was changed. Run '%s --name %s' again once the "+
-			"control plane answers", name, lerr, retry, pasteWord(name))
+			"control plane answers", name, lerr, retry, pasteName(name, "name"))
 	}
 	choose := retry + " --name " + pastePlaceholder("name")
 	if force && hadPrev {
@@ -575,6 +575,34 @@ func pasteWord(s string) string {
 		return `"` + strings.ReplaceAll(s, `"`, `""`) + `"`
 	}
 	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
+}
+
+// pasteAgent is the agent argument of a command shown to be pasted: the first of these handles (its
+// name, address or id, as the caller prefers them) that every shell reads as one plain word. A name
+// may hold a space, a quote or a $, and no quoting of those is right in sh, PowerShell and cmd.exe
+// alike, while an address or an id needs none. With no plain handle it is the placeholder.
+func pasteAgent(handles ...string) string {
+	for _, h := range handles {
+		h = strings.TrimSpace(h)
+		if h != "" && h[0] != '-' && pasteWord(h) == h {
+			return h
+		}
+	}
+	return pastePlaceholder("agent")
+}
+
+// pasteName is a value the person has to give again as it is, such as the name of an agent to make,
+// so no other handle can stand for it: pasteWord where that is right, else the placeholder. No quoting
+// helps a control character or, where a flag may stand, a leading dash, and Windows
+// expands $, ` and % inside double quotes too, and reads a last \ as part of the closing quote.
+func pasteName(s, placeholder string) string {
+	if s != stripHidden(s) || strings.HasPrefix(s, "-") {
+		return pastePlaceholder(placeholder)
+	}
+	if pasteGOOS == "windows" && (strings.ContainsAny(s, "\"$`%\u201c\u201d\u201e") || strings.HasSuffix(s, `\`)) {
+		return pastePlaceholder(placeholder)
+	}
+	return pasteWord(s)
 }
 
 // enrollViaRegister walks the register rung over a listing that answered: reuse the agent

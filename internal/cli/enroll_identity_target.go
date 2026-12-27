@@ -139,7 +139,7 @@ func enrollRetryLine(name string, force bool) string {
 		line += " --force"
 	}
 	if name != "" {
-		line += " --name " + pasteWord(name)
+		line += " --name " + pasteName(name, "name")
 	}
 	return line
 }

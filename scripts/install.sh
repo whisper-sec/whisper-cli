@@ -198,14 +198,24 @@ DEST_DIR="${WHISPER_DIR:-}"
 NO_PATH=0
 FORCE_SHELL=""
 ARG_KEY=""
+ARG_FROM=""
+
+# unknown_flag ARG: an unknown flag as it may be shown: what stands before the =, and never something as
+# long as a key, because a mistyped --key can carry one onto the screen and into a log.
+unknown_flag() {
+  _uf="${1%%=*}"
+  [ "${#_uf}" -lt 20 ] || _uf="one of ${#_uf} characters"
+  say "ignoring unknown flag: $_uf"
+}
 
 # --- flags (liberal: any order; unknown ⇒ warn+ignore; first bare token = key) ---
+# A key from here is judged by its form before it is used (take_key).
 # Every read/shift is guarded - a trailing `--dir` with no value must NOT `shift 2`
 # past the end (a fatal error under `set -eu` in dash). Degrade, never crash.
 while [ $# -gt 0 ]; do
   case "$1" in
-    --key)        if [ $# -ge 2 ]; then ARG_KEY="$2"; shift 2; else shift; fi ;;
-    --key=*)      ARG_KEY="${1#--key=}"; shift ;;
+    --key)        if [ $# -ge 2 ]; then ARG_KEY="$2"; ARG_FROM="the value of --key"; shift 2; else shift; fi ;;
+    --key=*)      ARG_KEY="${1#--key=}"; ARG_FROM="the value of --key"; shift ;;
     --dir)        if [ $# -ge 2 ]; then DEST_DIR="$2"; shift 2; else shift; fi ;;
     --dir=*)      DEST_DIR="${1#--dir=}"; shift ;;
     --no-path)    NO_PATH=1; shift ;;
@@ -214,8 +224,8 @@ while [ $# -gt 0 ]; do
     --verbose)    VERBOSE=1; shift ;;
     --shell-cli)  shift ;;   # accepted + ignored: clean-slate has no POSIX-shell CLI
     --)           shift ;;
-    -*)           say "ignoring unknown flag: $1"; shift ;;
-    *)            [ -n "$ARG_KEY" ] || ARG_KEY="$1"; shift ;;
+    -*)           unknown_flag "$1"; shift ;;
+    *)            [ -n "$ARG_KEY" ] || { ARG_KEY="$1"; ARG_FROM="the word given to the installer"; }; shift ;;
   esac
 done
 
@@ -868,27 +878,124 @@ self_verify() {
 # brand rename; the binary migrates a legacy ~/.config/whisper-ns only when the new dir
 # is absent, so writing the legacy path here would strand the key on a host that already
 # has ~/.config/whisper - we write the real path the binary reads).
+#
+# Two rules guard a key that is already saved:
+#   - what does not have the form of a key is refused with one line, and the saved key stays;
+#   - a different saved key is kept in key.replaced, a 0600 file beside it, before it is replaced.
+#     There is one such copy, the last key that was replaced, so old keys do not gather in files.
+
+# key_form KEY: 0 when KEY can be an API key. It is the form our servers accept, no narrower: 20 to
+# 256 characters, no space or control character. Not every key begins with whisper_live_, so a
+# prefix is not asked for. NAME=value, a URL and an MCP token are never keys (the = that ends some
+# encodings is fine).
+key_form() {
+  case "$1" in
+    ''|*[![:graph:]]*|*://*|[Ww][Mm][Cc][Pp]*) return 1 ;;
+    *=*) case "${1#*=}" in *[!=]*) return 1 ;; esac ;;
+  esac
+  [ "${#1}" -ge 20 ] && [ "${#1}" -le 256 ]
+}
+
+# trim TEXT: TEXT without the white space around it (a pasted line end is not part of a key).
+trim() {
+  _t="${1#"${1%%[![:space:]]*}"}"
+  printf '%s' "${_t%"${_t##*[![:space:]]}"}"
+}
+
+# take_key: the key this run was given, in NEW_KEY, or KEY_REFUSED=1. A variable that is refused is
+# also taken out of this run, so the binary does not pick it up from there. KEY_WHY says what was
+# wrong with a key that is not the one saved now, and is empty when nothing was.
+NEW_KEY=""
+KEY_REFUSED=0
+KEY_WHY=""
+take_key() {
+  NEW_KEY="${WHISPER_KEY:-}"; _from="WHISPER_KEY"
+  [ -n "$NEW_KEY" ] || { NEW_KEY="$ARG_KEY"; _from="$ARG_FROM"; }
+  [ -n "$NEW_KEY" ] || { NEW_KEY="${WHISPER_API_KEY:-}"; _from="WHISPER_API_KEY"; }
+  NEW_KEY="$(trim "$NEW_KEY")"
+  [ -n "$NEW_KEY" ] || return 0
+  key_form "$NEW_KEY" && return 0
+  say "$_from is not an API key, so it is ignored and a key you saved before is not changed (a key has 20 to 256 characters and no spaces, and usually begins with whisper_live_)"
+  NEW_KEY=""
+  KEY_REFUSED=1; KEY_WHY="is not one"
+  unset WHISPER_KEY WHISPER_API_KEY
+}
+
+# keep_key KEY: keep KEY, the one that is about to be replaced, in key.replaced beside the key file, in
+# the CLI's own directory, which the uninstaller removes whole. What is no key is not kept, and it
+# leaves an earlier copy alone; an enrolled host's own agent key has its place in agent-key already.
+# Non-zero when the copy could not be made.
+keep_key() {
+  key_form "$1" || return 0
+  [ "$1" != "$(get_file "$HOME/.config/whisper/agent-key" | sed -n 2p)" ] || return 0
+  printf '%s' "$1" | put_file "$HOME/.config/whisper/key.replaced" 077 2>/dev/null || return 1
+  KEPT=1
+  say "another API key was saved here: it is kept in $HOME/.config/whisper/key.replaced"
+}
+
+# not_saved WHY: the key of this run was not saved, so what is saved is still another one. A key
+# that came as an argument is then unknown to the binary, and the run must bind nothing with the
+# other; one that came in a variable is still there for it.
+not_saved() {
+  say "didn't save your key: $1"
+  KEY_WHY="could not be saved"
+  case "$_from" in WHISPER_KEY|WHISPER_API_KEY) ;; *) KEY_REFUSED=1 ;; esac
+}
+
+# close_moved FILE: a file that was moved whole keeps the rights it had, so those of other accounts are
+# taken away. A link is left alone: its rights are those of what it points to.
+close_moved() {
+  case "$(as_owner "$(dirname "$1")" ls -ld "$1" 2>/dev/null)" in
+    -???------*|l*) ;;
+    *) as_owner "$(dirname "$1")" chmod go= "$1" 2>/dev/null ||
+         say "other accounts may be able to read $1, and this run could not change that: remove it if you do not need it" ;;
+  esac
+}
+
 save_key() {
-  _k="${WHISPER_KEY:-}"
-  [ -n "$_k" ] || _k="$ARG_KEY"
-  [ -n "$_k" ] || _k="${WHISPER_API_KEY:-}"
+  _k="$NEW_KEY"; KEPT=0
   if [ -n "$_k" ]; then
+    _dir="$HOME/.config/whisper"
+    _old="$(get_file "$_dir/key")" || {
+      _old=""
+      if as_owner "$_dir" test -e "$_dir/key" 2>/dev/null; then
+        # A file that cannot be read, such as one an earlier sudo run left as root's, is kept whole.
+        if as_owner "$_dir" test -f "$_dir/key" && as_owner "$_dir" mv -f "$_dir/key" "$_dir/key.replaced" 2>/dev/null; then
+          KEPT=1
+          say "what was saved here could not be read: it is kept in $_dir/key.replaced"
+          close_moved "$_dir/key.replaced"
+        else
+          not_saved "$_dir/key is there and could not be read, so it was not replaced. Move it away, then run: whisper login"
+          return 0
+        fi
+      fi
+    }
+    _old="$(trim "$_old")"
+    if [ -n "$_old" ] && [ "$_old" != "$_k" ] && ! keep_key "$_old"; then
+      not_saved "another one is saved in $_dir/key and could not be copied, so it was not replaced. Move it away, then run: whisper login"
+      return 0
+    fi
     # put_file (under "privileged-paths" above): a fresh file renamed into place, written as
     # whoever owns the directory, so it never writes through a link. The key goes on stdin.
     _rc=0
     printf '%s' "$_k" | put_file "$HOME/.config/whisper/key" 077 2>/dev/null || _rc=$?
     if [ "$_rc" = 125 ]; then
-      say "didn't save your key: $HOME belongs to another account, and this run as root could not act as it. As that account, run: whisper login"
+      not_saved "$HOME belongs to another account, and this run as root could not act as it. As that account, run: whisper login"
       return 0
-    elif [ "$_rc" != 0 ]; then
-      vsay "couldn't save the key file - the binary will ask."
+    elif [ "$_rc" != 0 ] && [ "$_old" != "$_k" ]; then # the same key again is saved already
+      not_saved "$_dir/key could not be written. Make room or make it writable, then run: whisper login"
+      return 0
     fi
     # Belt-and-braces: mirror the key to the legacy pre-rename path too, so an
     # endpoint that ends up with an OLDER cached binary (whose ladder reads only
     # ~/.config/whisper-ns/key) still resolves it from disk with no env present -
     # e.g. the documented no-env `curl -fsSL https://get.whisper.online/uninstall | sh` revoke.
     # uninstall.sh removes both copies; drop this once the renamed release is universal.
-    printf '%s' "$_k" | put_file "$HOME/.config/whisper-ns/key" 077 2>/dev/null || true
+    _was="$(get_file "$HOME/.config/whisper-ns/key")" || _was=""
+    _was="$(trim "$_was")"
+    if [ -z "$_was" ] || [ "$_was" = "$_k" ] || [ "$_was" = "$_old" ] || [ "$KEPT" = 1 ] || keep_key "$_was"; then
+      printf '%s' "$_k" | put_file "$HOME/.config/whisper-ns/key" 077 2>/dev/null || true
+    fi
   fi
 }
 
@@ -1009,6 +1116,11 @@ fleet_autobind() {
       return 0
     fi
   fi
+  # A run whose key was refused, or not saved, binds nothing: the saved key may be another account's.
+  if [ "$KEY_REFUSED" != 0 ]; then
+    say "nothing was bound: the key this run was given $KEY_WHY. Run the installer again with the key, or run: whisper enroll"
+    return 0
+  fi
   [ -x "$DEST" ] || { say "auto-bind skipped: no whisper binary at $DEST"; return 0; }
   # The agent's human name: this endpoint's hostname, with a safe fallback.
   _host="$(hostname 2>/dev/null || uname -n 2>/dev/null || printf 'endpoint')"
@@ -1099,6 +1211,7 @@ fleet_autobind() {
 # =================================================================================
 # main
 # =================================================================================
+take_key
 say "installing…"
 install_binary
 retire_stale_copy
@@ -1169,8 +1282,8 @@ fi
 # to ALSO install + enable + start the separate whisper-sensor service via the
 # binary's own installer. Fail-soft: a sensor failure warns with the one command
 # to run later and NEVER fails the install.
-case "$(printf '%s' "${WHISPER_SENSOR:-}" | tr '[:upper:]' '[:lower:]')" in
-  1|yes|true|on)
+case "$KEY_WHY:$(printf '%s' "${WHISPER_SENSOR:-}" | tr '[:upper:]' '[:lower:]')" in
+  :1|:yes|:true|:on)
     # One identity for mint → sensor. The sensor ships its telemetry under this
     # endpoint's OWN /128 (keyless-on-/128, else keyed-fallback), so a bound /128
     # is a PRECONDITION. If this run has not already bound one (an interactive
@@ -1185,6 +1298,11 @@ case "$(printf '%s' "${WHISPER_SENSOR:-}" | tr '[:upper:]' '[:lower:]')" in
     else
       say "couldn't enable the sensor service - whisper is installed; enable later with: whisper service install --now --sensor"
     fi
+    ;;
+  *:1|*:yes|*:true|*:on)
+    # The sensor sends what it sees to the account of the key that is saved. When this run's key was
+    # refused or not saved, that can be another account, so nothing of it is started.
+    say "the sensor was not installed: the key this run was given $KEY_WHY, and one saved before may be another account's. Run the installer again with the key"
     ;;
 esac
 

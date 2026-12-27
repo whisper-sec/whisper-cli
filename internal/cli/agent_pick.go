@@ -120,11 +120,6 @@ type agentPick struct {
 	identityGone bool
 }
 
-// display is the agent's name when known, else its selector.
-func (p agentPick) display() string {
-	return firstNonBlank(p.name, p.sel)
-}
-
 // pickAgent runs the rungs above. Every refusal it returns is a clear usage error or the
 // listing's own error, never a guess: a listing that did not answer cannot tell an existing
 // agent from a free name, so nothing is created on it.
@@ -153,7 +148,7 @@ func pickAgent(c *client.Client, o agentPickOpts) (agentPick, error) {
 	unmatched := func(p agentPick) agentPick {
 		if pendingName != "" && !g.quiet {
 			fmt.Fprintf(os.Stderr, "whisper: no agent is called %s, so using %s; pass --create --name %s to make it\n",
-				pendingName, describeAgent(p.name, p.sel), pendingName)
+				pendingName, describeAgent(p.name, p.sel), pasteName(pendingName, "name"))
 		}
 		return p
 	}
@@ -306,11 +301,7 @@ func pickAgent(c *client.Client, o agentPickOpts) (agentPick, error) {
 			if ch, ok := choiceNamed(choices, alias); ok && strings.TrimSpace(alias) != "" {
 				// An agent already carries this host's name. It is probably this host's, but nothing
 				// here proves it, and adopting it unasked is the takeover this rule exists to stop.
-				label := firstNonBlank(ch.name, alias)
-				return agentPick{identityGone: gone}, usageErr("no agent was named and none is saved for this host, and your account already has an agent "+
-					"called %s (%s). If it is this host's, use it with --agent %s and keep it with 'whisper use %s'; "+
-					"to make a new one instead, pass --name {name}",
-					label, orDash(ch.addr), label, label)
+				return agentPick{identityGone: gone}, hostNameTakenRefusal(ch, alias)
 			}
 		}
 	}
@@ -372,7 +363,7 @@ func namedAgentCannotBeCreated(name string, choices []agentChoice, mintErr error
 	if !errors.As(mintErr, &refused) {
 		return mintErr
 	}
-	msg := fmt.Sprintf("no agent is called %s, so --name %s would create it, and %s", name, name, refused.Error())
+	msg := fmt.Sprintf("no agent is called %s, so --name %s would create it, and %s", name, pasteName(name, "name"), refused.Error())
 	if len(choices) > 0 {
 		ordered := append([]agentChoice(nil), choices...)
 		sort.SliceStable(ordered, func(i, j int) bool { return ordered[i].created > ordered[j].created })
@@ -382,7 +373,7 @@ func namedAgentCannotBeCreated(name string, choices []agentChoice, mintErr error
 		}
 		uses := make([]string, 0, len(shown))
 		for _, ch := range shown {
-			uses = append(uses, fmt.Sprintf("%s (--agent %s)", describeAgent(ch.name, ch.addr), firstNonBlank(ch.id, ch.addr, ch.name)))
+			uses = append(uses, fmt.Sprintf("%s (--agent %s)", describeAgent(ch.name, ch.addr), pasteAgent(ch.id, ch.addr, ch.name)))
 		}
 		lead := "The agent this key can use: "
 		if len(ordered) > 1 {
@@ -457,7 +448,7 @@ func decideFlagSelection(create bool, name string, choices []agentChoice) (selDe
 			return selDecision{kind: selExisting, choice: ch}, nil
 		}
 		return selDecision{}, usageErr("--name %s is an address, and an agent's name cannot be one: "+
-			"select an agent by address with --agent %s, or name a new one with letters", name, name)
+			"select an agent by address with --agent %s, or name a new one with letters", displayText(name), pasteAgent(name))
 	}
 	switch {
 	case create && name == "":
@@ -497,7 +488,7 @@ func choiceNamed(choices []agentChoice, name string) (agentChoice, bool) {
 
 func nameTakenError(name string) error {
 	return usageErr("--create makes a new agent, and your account already has one called %s: "+
-		"use it with --name %s (without --create) or --agent %s, or pick another name", name, name, name)
+		"use it with --name %s (without --create) or --agent %s, or pick another name", name, pasteName(name, "name"), pasteName(name, "agent"))
 }
 
 // listForPick is the one listing a decision reads. A listing that did not answer refuses: it
@@ -527,7 +518,7 @@ func mintForPick(c *client.Client, o agentPickOpts, name string, choices []agent
 		return agentPick{}, err
 	}
 	sel := firstNonBlank(created.addr, created.id, created.name)
-	p := agentPick{sel: sel, name: firstNonBlank(created.name, name), source: pickCreated}
+	p := agentPick{sel: sel, name: created.name, source: pickCreated}
 	if created.born {
 		// its first routed connect publishes this host's key, and only for an agent this call minted:
 		// an op:identity that handed back an identity the key already held is not a birth
@@ -545,6 +536,9 @@ func mintForPick(c *client.Client, o agentPickOpts, name string, choices []agent
 	}
 	if !g.quiet {
 		why := "created agent " + describeAgent(p.name, created.addr)
+		if created.reused {
+			why = "took this key's existing agent " + describeAgent(p.name, created.addr)
+		}
 		switch {
 		case hostDefault && savedGone:
 			why = "this host's saved agent is gone, so " + why + " for it"
@@ -557,7 +551,8 @@ func mintForPick(c *client.Client, o agentPickOpts, name string, choices []agent
 		if saved {
 			why += "; later commands on this host use it"
 		} else if hostDefault || o.create || strings.TrimSpace(o.name) != "" {
-			why += fmt.Sprintf("; this host's saved agent is unchanged ('whisper use %s' makes this one the default)", p.name)
+			why += fmt.Sprintf("; this host's saved agent is unchanged (`whisper use %s` makes this one the default)",
+				pasteAgent(p.name, created.addr, created.id))
 		}
 		fmt.Fprintf(os.Stderr, "whisper: %s\n", why)
 	}
@@ -575,8 +570,8 @@ func mintAgent(c *client.Client, name, email string, accountHasAgents bool) (age
 // mintAgentWaiting is mintAgent, asked again while the control API is away. Neither call can make
 // a second agent. op:identity answers one key with one /128. op:register is one write to the
 // server however often it is sent, because every try carries the same arguments and the same
-// Idempotency-Key header: a server tells registers apart by that header or, before it read one, by
-// the account and the exact arguments. A repeat of a call that did arrive gets the agent it made,
+// Idempotency-Key header: a server tells registers apart by the account and the exact arguments, and
+// a node remembers the header for ten minutes. A repeat of a call that did arrive gets the agent it made,
 // or a 409 naming it. The key goes in the header only: as an argument it would change those exact
 // arguments.
 func mintAgentWaiting(w *controlWait, c *client.Client, name, email string, accountHasAgents bool) (agentChoice, error) {
@@ -709,6 +704,16 @@ func peerReplacementNote(p agentPick, tier string) string {
 	}
 	return fmt.Sprintf("whisper: binding a WireGuard peer for %s replaces the one any other host holds for it; "+
 		"that host's tunnel stops until it reconnects", describeAgent(p.name, p.sel))
+}
+
+// hostNameTakenRefusal is the refusal when an agent of the account already carries this host's name.
+func hostNameTakenRefusal(ch agentChoice, alias string) error {
+	label := firstNonBlank(ch.name, alias)
+	sel := pasteAgent(label, ch.addr, ch.id)
+	return usageErr("no agent was named and none is saved for this host, and your account already has an agent "+
+		"called %s (%s). If it is this host's, use it with --agent %s and keep it with `whisper use %s`; "+
+		"to make a new one instead, pass --name {name}",
+		label, orDash(ch.addr), sel, sel)
 }
 
 // describeAgent renders "name (addr)", or whichever half is known.

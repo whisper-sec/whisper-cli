@@ -1653,6 +1653,11 @@ func TestOneWay_AHandshakeInsideTheHoldPromotesAtOnce(t *testing.T) {
 	if !waitFor(liveness, func() bool { st, _ := stateOf(a.tun, b.addr); return st.Punch.Phase == PunchResting }) {
 		t.Fatalf("a withdrawn peer is not resting: %+v", a.tun.DirectPeers())
 	}
+	// The phase is the decision's. The write that drops the session follows it on the publisher, and a handshake
+	// that lands before that write is another case (the test below), so the hold begins here when it is made.
+	if !withdrawalWritten(a, b) {
+		t.Fatalf("a's withdrawal never reached the device: %+v", a.tun.DirectPeers())
+	}
 	a.nat.healFrom(b.endpoint(t))
 
 	// b, still routing a directly, starts a handshake; a answers it from inside its hold.
@@ -1677,6 +1682,16 @@ func TestOneWay_AHandshakeInsideTheHoldPromotesAtOnce(t *testing.T) {
 	if !routedTo(t, a.tun, b.pubHex, b.addr) {
 		t.Fatal("the promotion inside the hold did not route the /128")
 	}
+}
+
+// withdrawalWritten waits until every route-removing write n decided for far has been made on its device: the
+// monitor decides one and the publisher makes it, after the record's fsync (unrouteAfterPublish).
+func withdrawalWritten(n, far *natNode) bool {
+	return waitFor(liveness, func() bool {
+		n.tun.mu.Lock()
+		defer n.tun.mu.Unlock()
+		return n.tun.unroutePending[far.pubHex] == 0
+	})
 }
 
 // TestOneWay_AnInitiationAnsweredWhileTheWithdrawalWaitsKeepsTheSession is the same far-end handshake with a's
@@ -1757,12 +1772,11 @@ func TestOneWay_AnInitiationAnsweredWhileTheWithdrawalWaitsKeepsTheSession(t *te
 	}
 
 	let()
-	if !waitFor(liveness, func() bool {
-		a.tun.mu.Lock()
-		defer a.tun.mu.Unlock()
-		return a.tun.unroutePending[b.pubHex] == 0
-	}) {
+	if !withdrawalWritten(a, b) {
 		t.Fatalf("a's withdrawal never reached the device: %+v", a.tun.DirectPeers())
+	}
+	if held, err := a.tun.PresharedKeyPeers(); err != nil || held[b.pubHex] {
+		t.Fatalf("the slot the withdrawal shut is not given back (err %v), so no handshake of this pair can complete", err)
 	}
 	a.tun.mu.Lock()
 	holdLeft, memory := a.tun.direct[b.pubHex].punch.holdUntil, a.tun.lastHold(b.pubHex, time.Now())
@@ -1784,6 +1798,105 @@ func TestOneWay_AnInitiationAnsweredWhileTheWithdrawalWaitsKeepsTheSession(t *te
 	}
 	if !routedTo(t, a.tun, b.pubHex, b.addr) {
 		t.Fatal("the promotion did not route the /128")
+	}
+}
+
+// TestOneWay_NoHandshakeLandsBetweenAWithdrawalsReadAndItsWrite makes the two meet on purpose: a has read its
+// device for the last time and has not written the withdrawal yet, and b starts a handshake that a answers. If
+// it completed, a's write would wipe the session b has just made, and b would go on routing the pair to it,
+// unheard, for its whole dead-path window. It must not complete: b starts another one 5 s later, a answers that
+// from the peer it wrote back, and both ends are direct again. So for a pair without a pre-shared key and for
+// one with, and each has its own slot back afterwards.
+func TestOneWay_NoHandshakeLandsBetweenAWithdrawalsReadAndItsWrite(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping the real-device one-way failure test in -short")
+	}
+	for name, psk := range map[string]string{"no pre-shared key": "", "a pre-shared key": pskA} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			heavy(t)
+			handshakeInTheGap(t, psk)
+		})
+	}
+}
+
+func handshakeInTheGap(t *testing.T, psk string) {
+	t.Helper()
+	p := startSharedPairWith(t, onewayOpts)
+	toB, toA := directRowTo(t, p.b), directRowTo(t, p.a)
+	toB.PresharedKeyHex, toA.PresharedKeyHex = psk, psk
+	p.goDirectWith(t, toB, toA)
+	aOnB := func() time.Time {
+		dump, err := p.b.tun.dev.IpcGet()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return parseHandshakeDump(dump)[p.a.pubHex]
+	}
+	answers := func() int {
+		p.b.nat.mu.Lock()
+		defer p.b.nat.mu.Unlock()
+		n := 0
+		for _, k := range p.b.nat.recvd[p.a.endpoint(t)] {
+			if k.typ == 2 {
+				n++
+			}
+		}
+		return n
+	}
+
+	// a's withdrawal stops between its read and its write until the test lets it go.
+	inGap, letGo := make(chan struct{}), make(chan struct{})
+	var once, release sync.Once
+	let := func() { release.Do(func() { close(letGo) }) }
+	t.Cleanup(let) // before the tunnels stop, whose publisher may be the one waiting
+	p.a.tun.mu.Lock()
+	p.a.tun.quietGap = func() { once.Do(func() { close(inGap); <-letGo }) }
+	p.a.tun.mu.Unlock()
+
+	p.a.nat.cutFrom(p.b.endpoint(t))
+	select {
+	case <-inGap:
+	case <-time.After(liveness + onewayOpts("").DirectDeadAfter):
+		t.Fatalf("a never withdrew a path it stopped hearing: %s", p.describe(t))
+	}
+	old, had := aOnB(), answers()
+	p.a.nat.healFrom(p.b.endpoint(t))
+	var key device.NoisePublicKey
+	if err := key.FromHex(p.a.pubHex); err != nil {
+		t.Fatal(err)
+	}
+	peer := p.b.tun.dev.LookupPeer(key)
+	if peer == nil {
+		t.Fatal("b's device does not have a")
+	}
+	if err := peer.SendHandshakeInitiation(false); err != nil {
+		t.Fatal(err)
+	}
+	if !waitFor(liveness, func() bool { return answers() > had }) {
+		t.Fatalf("a never answered b inside the gap, so nothing was forced: %s", p.describe(t))
+	}
+	time.Sleep(300 * time.Millisecond) // b's device takes the answer up, or refuses it
+	written := time.Now()              // a's write comes after this, and so does every handshake it cannot wipe
+	if hs := aOnB(); !hs.Equal(old) {
+		t.Fatalf("b's handshake completed inside the gap (%v), and a's write is about to wipe it: %s", hs, p.describe(t))
+	}
+	let()
+	if !withdrawalWritten(p.a, p.b) {
+		t.Fatalf("a's withdrawal never reached the device: %s", p.describe(t))
+	}
+
+	if !waitFor(2*liveness, func() bool {
+		return aOnB().After(written) && routedTo(t, p.a.tun, p.b.pubHex, p.b.addr) && routedTo(t, p.b.tun, p.a.pubHex, p.a.addr)
+	}) {
+		t.Fatalf("the pair is not direct at both ends again: %s", p.describe(t))
+	}
+	t.Logf("direct again at both ends %v after the write", time.Since(written).Round(time.Millisecond))
+	for _, end := range []struct{ of, far *natNode }{{p.a, p.b}, {p.b, p.a}} {
+		held, err := end.of.tun.PresharedKeyPeers()
+		if err != nil || held[end.far.pubHex] != (psk != "") {
+			t.Fatalf("a pre-shared key is on the device: %v (err %v), and the pair's own is %q", held[end.far.pubHex], err, psk)
+		}
 	}
 }
 

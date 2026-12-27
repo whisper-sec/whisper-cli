@@ -67,6 +67,11 @@ type sessionRecord struct {
 	// written before these fields, which keep the answer they always had.
 	TunnelState string    `json:"tunnel_state,omitempty"`
 	TunnelSince time.Time `json:"tunnel_since,omitempty"`
+	// TunnelKey is the short fingerprint of the public key this holder's tunnel runs with
+	// never the key: it lets an operator match this client with the peer a tunnel box shows.
+	// Written with the record, so a renewal, which keeps the key, keeps it. Absent on an
+	// egress-tier record and on one written before this field.
+	TunnelKey string `json:"tunnel_key_sha256_16,omitempty"`
 	// TunnelReason is the Whisper side's own words, made safe to publish, for a "refused" state.
 	TunnelReason string `json:"tunnel_reason,omitempty"`
 	// NoProxy marks the record of a holder that is alive but serves nothing right now: its
@@ -198,6 +203,9 @@ func writeSessionRecord(sess *egressSession) {
 	}
 	if prefix, source, ok := sess.nat64(); ok {
 		rec.NAT64Prefix, rec.NAT64Source = prefix, source
+	}
+	if t, ok := sess.local.(interface{ KeyFingerprint() string }); ok {
+		rec.TunnelKey = t.KeyFingerprint()
 	}
 	if rec.Port <= 0 {
 		return // an endpoint we can't probe later is useless as a reuse target

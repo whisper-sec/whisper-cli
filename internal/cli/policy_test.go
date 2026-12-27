@@ -265,3 +265,32 @@ func TestCreate_RetentionWithoutRegister(t *testing.T) {
 		t.Fatalf("error must guide the user to --register; got %v", err)
 	}
 }
+
+// TestPolicy_OfAgent: --of-agent names the agent's own policy, and never the rules on its address.
+func TestPolicy_OfAgent(t *testing.T) {
+	seen, err := runPolicy(t, "--of-agent", "2001:db8::a1", "--block", "ads.example")
+	if err != nil {
+		t.Fatalf("policy --of-agent errored: %v", err)
+	}
+	body, ok := bodyForOp(seen, "policy")
+	if !ok {
+		t.Fatalf("--of-agent must fire op:policy, ops=%v", opsSeen(seen))
+	}
+	if !strings.Contains(body, "of_agent:'2001:db8::a1'") || !strings.Contains(body, "ads.example") {
+		t.Fatalf("--of-agent must send of_agent and the block; body=%q", body)
+	}
+	if strings.Contains(body, "address:") || strings.Contains(body, " agent:") || strings.Contains(body, "{agent:") {
+		t.Fatalf("--of-agent must send no device selector; body=%q", body)
+	}
+}
+
+// TestPolicy_OfAgent_NotGuessed: an empty value or both selectors stop before anything is written.
+func TestPolicy_OfAgent_NotGuessed(t *testing.T) {
+	seen, err := runPolicy(t, "--of-agent", " ", "--default", "deny")
+	if err == nil || !strings.Contains(err.Error(), "--of-agent needs an agent") {
+		t.Fatalf("an empty --of-agent must be refused, got %v", err)
+	}
+	if len(seen) != 0 {
+		t.Fatalf("a refused call must reach nothing, ops=%v", opsSeen(seen))
+	}
+}

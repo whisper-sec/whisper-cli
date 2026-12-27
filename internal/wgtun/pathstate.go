@@ -96,6 +96,11 @@ type PathPeerRecord struct {
 	// path.
 	RouteEpoch  uint64    `json:"route_epoch,omitempty"`
 	RoutedSince time.Time `json:"routed_since,omitempty"`
+	// PSK is what the pair's pre-shared key is doing, never the key.
+	PSK string `json:"psk,omitempty"`
+	// Relay is the relay that carries the peer, and RelayUnstable the ones it passes over (PeerState).
+	Relay         string   `json:"relay,omitempty"`
+	RelayUnstable []string `json:"relay_unstable,omitempty"`
 }
 
 // PathStateRecord is one node's published path table.
@@ -319,6 +324,11 @@ func (t *Tunnel) publishPaths() bool {
 			LastSeen:    p.LastSeen,
 			RouteEpoch:  p.RouteEpoch,
 			RoutedSince: p.RoutedSince,
+			PSK:         p.PSK,
+
+			Relay:         p.Relay,
+			RelayUnstable: p.RelayUnstable,
+
 			Punch: PathPunchRecord{
 				Phase:        string(p.Punch.Phase),
 				Attempts:     p.Punch.Attempts,
@@ -584,8 +594,8 @@ func (t *Tunnel) removeOwnRecord() {
 func pathFingerprint(rec PathStateRecord) string {
 	var b strings.Builder
 	for _, p := range rec.Peers {
-		fmt.Fprintf(&b, "%s|%s|%s|%t|%d|%s|%s\n", // the instance is fixed for a tunnel, so not in here
-			p.Address, p.Path, p.Endpoint, p.Promoted, p.RouteEpoch, p.Punch.Phase, p.Punch.Winner)
+		fmt.Fprintf(&b, "%s|%s|%s|%t|%d|%s|%s|%s\n", // the instance is fixed for a tunnel, so not in here
+			p.Address, p.Path, p.Endpoint, p.Promoted, p.RouteEpoch, p.Punch.Phase, p.Punch.Winner, p.Relay+" "+strings.Join(p.RelayUnstable, ","))
 	}
 	if n := rec.Names; n != nil { // a rename, a new host or a route change is news for whale status
 		fmt.Fprintf(&b, "names|%s|%d|%s\n", strings.Join(n.Domains, ","), n.Hosts, n.Listen)

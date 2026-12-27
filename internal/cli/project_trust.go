@@ -124,15 +124,15 @@ func projectGate(p *agentPick, flagTier string, gio guidedIO, tty, remember bool
 	if p.source != pickProjectUnvouched {
 		return flagTier, nil
 	}
-	who := describeAgent(p.name, p.sel)
-	sel := firstNonBlank(p.projectAgent, p.sel)
+	who := displayText(describeAgent(p.name, p.sel))
+	sel := pasteAgent(p.projectAgent, p.sel)
 	tier := strings.ToLower(strings.TrimSpace(flagTier))
 	switch {
 	case tier == "" || isAutoTier(tier):
 		if !g.quiet {
 			fmt.Fprintf(gio.err, "whisper: %s/.whisper/config names %s, and this user's `whisper init` did not write it (it may have come with the repository), "+
 				"so %s uses socks5, which replaces no other host's tunnel. To run routed, pass --agent %s --tier wireguard\n",
-				p.projectRoot, who, cmdName, sel)
+				displayText(p.projectRoot), who, cmdName, sel)
 		}
 		return tierSocks5, nil
 	case !isWireGuardTier(tier):
@@ -145,7 +145,7 @@ func projectGate(p *agentPick, flagTier string, gio guidedIO, tty, remember bool
 		return "", refusal
 	}
 	fmt.Fprintf(gio.err, "%s/.whisper/config names %s, and this user's `whisper init` did not write it. "+
-		"Binding it on WireGuard replaces its tunnel wherever else it is held. Use it? [y/N] ", p.projectRoot, who)
+		"Binding it on WireGuard replaces its tunnel wherever else it is held. Use it? [y/N] ", displayText(p.projectRoot), who)
 	ans, _ := gio.in.ReadString('\n')
 	switch strings.ToLower(strings.TrimSpace(ans)) {
 	case "y", "yes":

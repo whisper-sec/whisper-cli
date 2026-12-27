@@ -293,6 +293,30 @@ func TestMCP_EgressConfig_ExactStrings(t *testing.T) {
 	}
 }
 
+// The agent in the start line is one plain word, a quoted one, or the placeholder.
+func TestMCP_EgressConfig_StartLineCanBePasted(t *testing.T) {
+	pinKeyState(t, "whisper_live_test", "")
+	for _, goos := range []string{"linux", "windows"} {
+		withPasteGOOS(t, goos)
+		for agent, want := range map[string]string{"scout": "scout", "my agent": pasteWord("my agent"),
+			"a\nb": pastePlaceholder("agent"), "a\x1b[2J": pastePlaceholder("agent")} {
+			args, err := json.Marshal(map[string]any{"port": 23456, "agent": agent})
+			if err != nil {
+				t.Fatal(err)
+			}
+			text, isError := toolText(t, drive(t, callLine(1, "whisper_egress_config", string(args)))[0])
+			var out map[string]any
+			if err := json.Unmarshal([]byte(text), &out); isError || err != nil {
+				t.Fatalf("%s: egress_config must return JSON: %v (%q)", goos, err, text)
+			}
+			start, _ := out["start"].(string)
+			if !strings.HasPrefix(start, "whisper connect --agent "+want+" --port 23456 ") || strings.ContainsAny(start, "\n\x1b") {
+				t.Errorf("%s: agent %q: want --agent %s in %q", goos, agent, want, start)
+			}
+		}
+	}
+}
+
 // TestMCP_EgressConfig_DefaultPortDeterministic: with no port given, the config picks the
 // deterministic project port (same machinery as `whisper init`) - a sane in-window value.
 func TestMCP_EgressConfig_DefaultPortDeterministic(t *testing.T) {

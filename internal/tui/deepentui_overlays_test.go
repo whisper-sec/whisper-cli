@@ -494,6 +494,11 @@ func TestRenderWriteCardShapes(t *testing.T) {
 	if !strings.Contains(out, "token ok") || !strings.Contains(out, "3600") {
 		t.Errorf("the generic card should echo the summary: %q", out)
 	}
+	out = renderWriteCard(writeResultMsg{op: "other", summary: map[string]any{"doh_url": "SECRET-1", "psk": "SECRET-2", "agent": "a1"},
+		env: &client.Envelope{Result: &client.Result{Columns: []string{"doh_url", "psk", "agent"}, Sensitive: []string{"doh_url"}}}})
+	if strings.Contains(out, "SECRET") || !strings.Contains(out, client.Hidden) || !strings.Contains(out, "a1") {
+		t.Errorf("the generic card must hide the credentials and nothing else: %q", out)
+	}
 }
 
 // TestStrAndWriteKV covers the card map helpers (nil-safe, skip-empty).

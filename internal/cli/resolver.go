@@ -116,18 +116,36 @@ func defaultResolverStatePath() string {
 	return filepath.Join(home, ".config", "whisper", "resolver.json")
 }
 
-// loadResolverState reads the persisted state; any problem yields the zero
-// value (liberal in - a garbled file only costs the reuse optimisation).
-func loadResolverState() resolverState {
+// loadResolverState reads the persisted state. A missing or garbled file yields
+// the zero value (liberal in - it only costs the reuse optimisation). A file that
+// reads well but holds a value that is no address, https address or DNS name is
+// refused whole: its values end up in this machine's DNS settings, and a plan
+// built from half of them would be a guess.
+func loadResolverState() (resolverState, error) {
 	var st resolverState
-	b, err := secfile.ReadFileTrusted(resolverStatePathFn())
+	path := resolverStatePathFn()
+	b, err := secfile.ReadFileTrusted(path)
 	if err != nil {
-		return resolverState{}
+		return resolverState{}, nil
 	}
 	if json.Unmarshal(b, &st) != nil {
-		return resolverState{}
+		return resolverState{}, nil
 	}
-	return st
+	if err := st.check(); err != nil {
+		return resolverState{}, fmt.Errorf("the saved resolver settings in %s cannot be used: %w; nothing was changed. "+
+			"Correct that value and run the command again, or move the file away to start afresh "+
+			"(a device it set up stays active until `whisper kill --revoke {address}`)", path, err)
+	}
+	return st, nil
+}
+
+// check holds the saved values to the rule every value for the system's DNS settings has to pass.
+func (st resolverState) check() error {
+	urls := []string{st.DoHURL}
+	if st.Token != "" {
+		urls = append(urls, mobileconfigURL(st.Token)) // the token is part of the profile's address
+	}
+	return resolverprofile.CheckValues(urls, append([]string{st.ResolverIP}, st.ResolverIPs...), []string{st.Suffix})
 }
 
 // saveResolverState persists the state owner-only (the token is a credential).
@@ -292,7 +310,10 @@ func runResolver(o resolverOpts) error {
 	prefer53 := osName == "linux" && mode == resolverprofile.ModeDoH && !o.dohForced
 
 	var notes []string
-	st := loadResolverState()
+	st, err := loadResolverState()
+	if err != nil {
+		return err
+	}
 	doh := firstNonBlank(st.DoHURL, bareDoH())
 	resolverIP := st.ResolverIP
 	if o.print {
@@ -374,6 +395,9 @@ func runResolver(o resolverOpts) error {
 	if st.Suffix != "" {
 		p.SearchDomains = []string{st.Suffix}
 	}
+	if err := p.Check(); err != nil {
+		return fmt.Errorf("nothing was changed: %w", err)
+	}
 	r := p.Render(host)
 	r.Notes = append(notes, r.Notes...)
 
@@ -426,7 +450,10 @@ func runResolverOff(o resolverOpts, osName string) error {
 	if !o.print && osName != resolverGOOS {
 		return usageErr("--os renders another OS's revert with --print; --off always targets this machine (%s)", resolverGOOS)
 	}
-	st := loadResolverState()
+	st, err := loadResolverState()
+	if err != nil {
+		return err
+	}
 	mode := resolverprofile.ModeDoH
 	if st.Mode == string(resolverprofile.ModeDNS53) {
 		mode = resolverprofile.ModeDNS53
@@ -449,6 +476,9 @@ func runResolverOff(o resolverOpts, osName string) error {
 	ap, haveApplier := resolverApplierFor(resolverGOOS)
 	if haveApplier && osName == resolverGOOS {
 		host = ap.DetectHost()
+	}
+	if err := p.Check(); err != nil {
+		return fmt.Errorf("nothing was changed: %w", err)
 	}
 	r := p.Render(host)
 
@@ -554,7 +584,7 @@ func mintResolverDevice(c *client.Client, o resolverOpts) (resolverState, error)
 	}
 	rec := recs[0]
 	t2 := tier2FromEnvelope(env) // validated doh_url + resolver_ip (fail-soft)
-	return resolverState{
+	st := resolverState{
 		Token:       field(rec, "token"),
 		Address:     field(rec, "address"),
 		DoHURL:      t2.DoHURL,
@@ -569,7 +599,12 @@ func mintResolverDevice(c *client.Client, o resolverOpts) (resolverState, error)
 		// `ping db-01` fails on the host. `member` first, `fqdn` as the fallback for a
 		// older control plane and for BYOD, where the two names share a parent anyway.
 		Suffix: parentOfFqdn(field(rec, "member", "fqdn")),
-	}, nil
+	}
+	if err := st.check(); err != nil {
+		return resolverState{}, fmt.Errorf("the control plane's answer cannot be used: %w; nothing was changed on this machine "+
+			"(the device it made stays active until `whisper kill --revoke {address}`)", err)
+	}
+	return st, nil
 }
 
 // parentOfFqdn returns everything after the first label of an FQDN - for
@@ -616,7 +651,7 @@ func ensureTenantResolver(c *client.Client) ([]string, error) {
 	if ips := resolverIPList(recs[0], "addresses", addr); len(ips) > 0 {
 		return ips, nil
 	}
-	return []string{addr}, nil
+	return nil, fmt.Errorf("the control plane returned a resolver address that is not a plain IP address (%q); nothing was changed on this machine", addr)
 }
 
 // resolverIPs is the saved address list, primary first: the pair when one was

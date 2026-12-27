@@ -266,6 +266,7 @@ func thisHostIdentity(live []liveAgent, verb string) (m liveAgent, found bool, e
 
 // agentFlagFor is how a verb takes an explicit identity: rotate as its argument, the rest as --agent.
 func agentFlagFor(verb, sel string) string {
+	sel = pasteName(sel, "agent")
 	if verb == "rotate" {
 		return "whisper identity rotate " + sel
 	}
@@ -671,7 +672,7 @@ func runNewIdentity(target, name string, yes bool) (manageResult, error) {
 			return refusedFor(r, &client.ProblemError{Status: 409, Title: "NAME_TAKEN", Detail: fmt.Sprintf(
 				"your account already has an identity called %s (%s), and a new identity is never an existing one; "+
 					"choose a different name. To make this host answer as %s instead, release this host's identity "+
-					"and run: whisper identity mint --name %s", name, m.addr, name, name)}), nil
+					"and run: whisper identity mint --name %s", name, m.addr, name, pasteName(name, "name"))}), nil
 		}
 	}
 	res, err := manageEnroll(name, true)

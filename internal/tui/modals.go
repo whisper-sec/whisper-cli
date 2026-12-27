@@ -253,7 +253,14 @@ func renderWriteCard(m writeResultMsg) string {
 		b.WriteString("policy applied\n")
 	default:
 		b.WriteString(m.op + " ok\n")
+		var res *client.Result
+		if m.env != nil {
+			res = m.env.Result
+		}
 		for k, v := range m.summary {
+			if s := asStr(v); s != "" && res.IsHidden(k) {
+				v = client.Hidden
+			}
 			fmt.Fprintf(&b, "  %s: %s\n", k, asStr(v))
 		}
 	}

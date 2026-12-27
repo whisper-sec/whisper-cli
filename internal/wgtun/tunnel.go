@@ -62,7 +62,10 @@ type Config struct {
 	Endpoint           string     // the server UDP endpoint, host:port
 	Address            netip.Addr // the agent's /128 - the tunnel's only source address
 	DNS                netip.Addr // the resolver to use inside the tunnel (DNS64/NAT64)
-	Keepalive          int        // PersistentKeepalive seconds (server default 25)
+	// SecondDNS is the resolver asked when DNS is silent: the second address of the config's own
+	// list, never one this client thought of. The zero value means the config named one address.
+	SecondDNS netip.Addr
+	Keepalive int // PersistentKeepalive seconds (server default 25)
 	// ServerPresharedKeyHex is the box peer's WireGuard pre-shared key, hex, from the
 	// whalenet exchange. Empty means none, which is every box that has not taken part in the exchange: setting a
 	// key the box does not hold would fail every handshake, so it is set only once the box has one.
@@ -156,6 +159,11 @@ type Options struct {
 	// `whale status` (another process) can say which fleet domains answer here and whether this host
 	// routes them. nil ⇒ the record carries no names block.
 	NamesState func() *PathNamesRecord
+	// PairKeys is set in a build that has the exchange; nil otherwise, and then the keys are the ones the peer
+	// rows bring.
+	PairKeys PairKeys
+	// Relays is set in a build that has the relay client; nil otherwise, and then no relay is used.
+	Relays Relays
 }
 
 // Tunnel is a live userspace WireGuard egress: the bearer-free local SOCKS5/HTTP endpoint a
@@ -189,6 +197,13 @@ type Tunnel struct {
 	// psk is the pre-shared key held per peer, hex public key to hex PSK (psk.go), guarded by
 	// mu. Every document that creates a peer entry writes the key from here.
 	psk map[string]string
+	// pskSet stands in for the device in the write of one peer's key; tests only, nil otherwise.
+	pskSet func(doc string) error
+	// tap and pairKeys are set in a build that has the exchange; nil otherwise.
+	tap      pairHook
+	pairKeys PairKeys
+	// relays is set in a build that has the relay client; nil otherwise.
+	relays relayHook
 
 	mu         sync.Mutex
 	lastH      time.Time // last observed handshake WITH THE BOX, for Healthy()/monitor
@@ -267,6 +282,10 @@ type Tunnel struct {
 	// test sets it under mu: it lets a test judge the kick rule on the monitor's own passes rather than on a
 	// wall-clock gap a starved scheduler stretches. Nil in production.
 	keepHeardTrace func(key string, seen, now time.Time, grew, kicked bool)
+
+	// quietGap, when set, runs in a withdrawal's quiet write, after its last read of the device and before the
+	// write (quietDirectPeer). A test seam, set and read under mu and called without it. Nil in production.
+	quietGap func()
 
 	// peerWrite is held across every decision-and-device-write on the direct peers. The map is guarded by
 	// mu, but the device writes that follow a reconcile happen OUTSIDE it (an IpcSet must not be made under

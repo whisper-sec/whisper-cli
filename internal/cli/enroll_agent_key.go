@@ -29,7 +29,7 @@ import (
 // one file written by rename, so the key and the agent it belongs to can never disagree.
 // Enroll always keeps it there, and never touches a person's login key to do so. Only the
 // profile the host sensor reads has its key file settled: the agent key goes in, and an
-// account key there goes out. When the connection service connects with that same file, the
+// account key there goes out, with the copy of one that was replaced (key.replaced). When the connection service connects with that same file, the
 // agent key goes in only if that service runs this very agent and the key is seen to work;
 // until then the account key stays, and one line says why.
 
@@ -98,6 +98,8 @@ type hostKeyOutcome struct {
 	keptWhy string // why the agent's own key could not take its place there
 	shared  bool   // the connection service connects with this file too
 	path    string // the key file it is about
+	// copyLeft is a copy of an earlier key beside path that could not be removed, "" for none.
+	copyLeft string
 	// rekeyed: the agent key was reissued by op:rekey in this run, for an agent this
 	// host re-uses. rekeyFailed: op:rekey was asked and gave no key; why, in a few words.
 	rekeyed     bool
@@ -192,7 +194,7 @@ func settleHostKey(ctx serviceIdentityContext, keyPath, boundAgent, boundAddr st
 			return out, err
 		}
 		dropLegacyMirror(keyPath, old)
-		out.stored = true
+		out.stored, out.copyLeft = true, dropReplacedKey(keyPath)
 		return out, nil
 	}
 	if held != "" && (boundAgent == "" || strings.EqualFold(held, boundAgent)) {
@@ -207,15 +209,15 @@ func settleHostKey(ctx serviceIdentityContext, keyPath, boundAgent, boundAddr st
 		if hadOld {
 			dropLegacyMirror(keyPath, old)
 		}
-		out.stored = true
+		out.stored, out.copyLeft = true, dropReplacedKey(keyPath)
 		return out, nil
 	}
 	old, has := readKeyFile(keyPath)
-	if !has || os.Remove(keyPath) != nil {
+	if !has || secfile.Remove(keyPath) != nil {
 		return out, nil
 	}
 	dropLegacyMirror(keyPath, old)
-	out.removed = true
+	out.removed, out.copyLeft = true, dropReplacedKey(keyPath)
 	return out, nil
 }
 
@@ -236,13 +238,29 @@ func agentKeyForConnection(dir, boundAgent, boundAddr string) (key, why string) 
 	return key, ""
 }
 
+// legacyMirror is where install.sh writes its second copy of the key: the name the directory of
+// keyPath had before.
+func legacyMirror(keyPath string) string {
+	return filepath.Join(filepath.Dir(filepath.Dir(keyPath)), "whisper-ns", "key")
+}
+
 // dropLegacyMirror removes install.sh's copy of key at the pre-rename path beside keyPath's
 // directory, when it holds that same key.
 func dropLegacyMirror(keyPath, key string) {
-	legacy := filepath.Join(filepath.Dir(filepath.Dir(keyPath)), "whisper-ns", "key")
+	legacy := legacyMirror(keyPath)
 	if old, ok := readKeyFile(legacy); ok && old == key {
-		_ = os.Remove(legacy)
+		_ = secfile.Remove(legacy)
 	}
+}
+
+// dropReplacedKey removes the copy of the key that was replaced at keyPath last, which can be an
+// account key. It returns the copy's path when it is still there.
+func dropReplacedKey(keyPath string) string {
+	kept := client.ReplacedKeyFile(keyPath)
+	if err := secfile.Remove(kept); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return kept
+	}
+	return ""
 }
 
 // enrollAgain is the enroll command that reaches a host service's profile on this platform.
@@ -256,11 +274,25 @@ func enrollAgain() string {
 // writeHostKeyNote is the one line a settle prints about the host's key.
 func writeHostKeyNote(w io.Writer, agent string, o hostKeyOutcome) {
 	who := firstNonBlank(agent, "this host's")
+	if o.copyLeft != "" {
+		defer fmt.Fprintf(w, "whisper: an earlier API key is still on this host, in %s, and could not be removed;"+
+			" remove it by hand\n", o.copyLeft)
+	}
+	noAccountKey := func(sentence string) string {
+		if o.copyLeft != "" {
+			return ""
+		}
+		return sentence
+	}
 	switch {
 	case o.dead:
+		inKeychain := ""
+		if pasteGOOS == "darwin" {
+			inKeychain = ". Sign in without --keychain: sudo cannot read a key kept there"
+		}
 		fmt.Fprintf(w, "whisper: agent %s's own API key at %s no longer works, and it could not be reissued (%s);"+
-			" run 'whisper login', then 'sudo whisper enroll', to give this host a new one\n", who, o.path,
-			firstNonBlank(o.rekeyFailed, "no account API key at hand"))
+			" run 'whisper login', then 'sudo whisper enroll', to give this host a new one%s\n", who, o.path,
+			firstNonBlank(o.rekeyFailed, "no account API key at hand"), inKeychain)
 	case o.stored && o.shared && o.rekeyed:
 		fmt.Fprintf(w, "whisper: reissued agent %s's own API key for the host sensor and the connection service (%s);"+
 			" its earlier keys no longer work, so another host with this agent loses its connection."+
@@ -268,15 +300,15 @@ func writeHostKeyNote(w io.Writer, agent string, o hostKeyOutcome) {
 			who, o.path)
 	case o.stored && o.shared:
 		fmt.Fprintf(w, "whisper: the host sensor and the connection service now both use agent %s's own API key"+
-			" (%s); the account key is not kept on the host. A connection already up keeps running and takes"+
-			" the new key at its next start\n", who, o.path)
+			" (%s)%s. A connection already up keeps running and takes"+
+			" the new key at its next start\n", who, o.path, noAccountKey("; the account key is not kept on the host"))
 	case o.stored && o.rekeyed:
 		fmt.Fprintf(w, "whisper: reissued agent %s's own API key for the host sensor (%s); its earlier keys no"+
-			" longer work, so another host with this agent loses its connection. The account key is not kept"+
-			" on the host\n", who, o.path)
+			" longer work, so another host with this agent loses its connection%s\n", who, o.path,
+			noAccountKey(". The account key is not kept on the host"))
 	case o.stored:
-		fmt.Fprintf(w, "whisper: the host sensor now holds only agent %s's own API key (%s); the account key"+
-			" is not kept on the host\n", who, o.path)
+		fmt.Fprintf(w, "whisper: the host sensor now holds only agent %s's own API key (%s)%s\n", who, o.path,
+			noAccountKey("; the account key is not kept on the host"))
 	case o.removed && o.rekeyFailed != "":
 		fmt.Fprintf(w, "whisper: could not reissue agent %s's key (%s), so removed the account API key from %s"+
 			" and the host sensor does not report without a key; run %s again later to"+

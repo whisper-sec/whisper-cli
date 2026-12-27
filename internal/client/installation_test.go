@@ -92,7 +92,7 @@ func TestNoKeyLeavesTheInstallation(t *testing.T) {
 	}
 
 	hosts := []string{"graph.whisper.online", "rdap.whisper.online", "ns1.whisper.online", "ns2.whisper.online", "whisper.online",
-		"console.whisper.security", "mcp.whisper.security", "corp.example.whisper.online", "notcorp.example", "[2a04:2a01::1]"}
+		"console.whisper.security", "mcp.whisper.security", "corp.example.whisper.online", "notcorp.example", "[2a04:2a01::1]"} // agent block: another installation must refuse it
 	for _, h := range hosts {
 		if hosts, err := askWithKey(t, h); !errors.Is(err, instcfg.ErrOutside) || len(hosts) != 0 {
 			t.Errorf("a key went to %s: %v", h, err)

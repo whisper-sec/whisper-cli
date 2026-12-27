@@ -119,6 +119,9 @@ const (
 	// the strongest evidence there is - a packet came from there and it verified - so it is
 	// tried first when a working path has to be rebuilt.
 	SourceRoamed CandidateSource = "roamed"
+	// SourceRelay is an endpoint at a relay that forwards the pair's packets and holds no key for them. It is
+	// never punched at.
+	SourceRelay CandidateSource = "relay"
 )
 
 // Candidate is one underlay endpoint we may aim a handshake at, and where it came from.
@@ -160,6 +163,8 @@ func (s CandidateSource) Why() string {
 		return "the public endpoint it declares"
 	case SourceObserved:
 		return "the endpoint a Whisper box saw it arrive from"
+	case SourceRelay:
+		return "a relay that has no key for the traffic"
 	default:
 		return "an endpoint the control plane offered"
 	}
