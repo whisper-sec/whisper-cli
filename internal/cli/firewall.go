@@ -67,9 +67,12 @@ type fwRule struct {
 }
 
 // fwList is a whole rule-set: the ordered rules and the verdict for a connection none matches.
+// A draft always names its default, so a publish always sends one.
 type fwList struct {
 	Default string   `json:"default"`
 	Rules   []fwRule `json:"rules"`
+	// address is the one the draft names beside its list, or empty.
+	address string
 }
 
 type fwReadDoc struct {
@@ -79,10 +82,11 @@ type fwReadDoc struct {
 	// OwnerLayer is the control plane's owner_layer column on a read by an agent's own key:
 	// "present" when the owner has also set a layer on this address, which is checked as well and
 	// can deny what this layer allows; "absent" when not. Empty on an owner's read.
-	OwnerLayer string   `json:"owner_layer,omitempty"`
-	Default    string   `json:"default"`
-	Rules      []fwRule `json:"rules"`
-	Limit      int      `json:"limit"`
+	OwnerLayer string `json:"owner_layer,omitempty"`
+	// Default is the control plane's word, and empty when it named none.
+	Default string   `json:"default"`
+	Rules   []fwRule `json:"rules"`
+	Limit   int      `json:"limit"`
 }
 
 type fwEffect struct {
@@ -132,10 +136,15 @@ func newFirewallCmd() *cobra.Command {
 			"under it) or a port. The first rule that matches decides; a connection no rule\n" +
 			"matches is allowed unless the default is deny. At most 1000 rules, or 256 when an\n" +
 			"agent's own key writes its own layer.\n\n" +
-			"--publish takes a file (or - for stdin) holding {\"default\":\"allow\",\"rules\":[...]}\n" +
-			"or just the rules array. Each rule is {action, match, value, port?}; match may be left\n" +
-			"out and is then read from the value. The list replaces the current one in one step,\n" +
-			"and is reported as published only when a separate read-back says the same thing.\n\n" +
+			"--publish takes a file (or - for stdin) holding {\"default\":\"deny\",\"rules\":[...]}.\n" +
+			"The default is deny or allow and is always named. Each rule is {action, match, value,\n" +
+			"port?}; match may be left out and is then read from the value. The list replaces the\n" +
+			"current one in one step, and is reported as published only when a separate read-back\n" +
+			"says the same thing. {\"default\":\"allow\",\"rules\":[]} clears the list. A list that names\n" +
+			"an address is published for that address only.\n" +
+			"What --json prints can be published as it is, unless a rule in it is on a network (asn)\n" +
+			"or an organization (org). A key that is not part of a list is refused; a budget, the\n" +
+			"kill switch and a containment are calls of their own.\n\n" +
 			"With no argument it is this computer's agent.\n\n" +
 			"  whisper firewall\n" +
 			"  whisper firewall {address} --publish rules.json --json",
@@ -172,6 +181,9 @@ func newFirewallCmd() *cobra.Command {
 				}
 				renderFirewall(cmd.OutOrStdout(), doc)
 				return nil
+			}
+			if err := fwDraftIsFor(draft.address, addr); err != nil {
+				return firewallFail(nil, err)
 			}
 			return publishFirewall(cmd.OutOrStdout(), c, addr, *draft)
 		},
@@ -269,7 +281,7 @@ func parseFirewallReadback(addr string, res *client.Result) (*fwReadDoc, error) 
 	if res == nil {
 		return nil, &client.ProblemError{Status: 502, Detail: "the control plane answered the firewall read without a listing"}
 	}
-	doc := &fwReadDoc{Schema: firewallDocSchema, Address: addr, Layer: "owner", Default: "allow",
+	doc := &fwReadDoc{Schema: firewallDocSchema, Address: addr, Layer: "owner",
 		Rules: []fwRule{}, Limit: firewallMaxRules}
 	for _, col := range res.Columns {
 		if col == "owner_layer" {
@@ -321,7 +333,9 @@ func renderFirewall(out io.Writer, doc *fwReadDoc) {
 		printTable([]string{"#", "ACTION", "MATCH", "VALUE", "PORT"}, rows)
 	}
 	word := "allowed"
-	if doc.Default == "deny" {
+	if doc.Default == "" {
+		word = "unknown (the answer names no default)"
+	} else if doc.Default == "deny" {
 		word = "denied"
 	}
 	if doc.Layer == "agent" && doc.OwnerLayer != "absent" {
@@ -416,9 +430,9 @@ func consoleURL() string {
 
 // --- the draft ---------------------------------------------------------------------------
 
-// readFirewallDraft reads and validates a draft from a file or stdin ("-"). Liberal in shape:
-// the {default, rules} object or a bare rules array; "block" for deny; a missing match read
-// from the value; a port as a number or a string; a host or address glued to its port.
+// readFirewallDraft reads and validates a draft from a file or stdin ("-"): the {default, rules}
+// object. Liberal in spelling: "block" for deny; a missing match read from the value; a port as a
+// number or a string; a host or address glued to its port.
 func readFirewallDraft(path string) (fwList, error) {
 	var raw []byte
 	var err error
@@ -446,29 +460,43 @@ func parseFirewallDraft(raw []byte) (fwList, error) {
 		Default       string    `json:"default"`
 		DefaultAction string    `json:"defaultAction"`
 		Rules         []rawRule `json:"rules"`
+		// What may stand beside a list, as in the output of a read, which can be published as it is.
+		Schema     json.RawMessage `json:"schema"`
+		Address    string          `json:"address"`
+		Agent      json.RawMessage `json:"agent"`
+		Layer      json.RawMessage `json:"layer"`
+		OwnerLayer json.RawMessage `json:"owner_layer"`
+		Limit      json.RawMessage `json:"limit"`
 	}
 	trimmed := strings.TrimSpace(string(raw))
 	switch {
 	case strings.HasPrefix(trimmed, "["):
-		if err := json.Unmarshal([]byte(trimmed), &doc.Rules); err != nil {
-			return fwList{}, usageErr("the list is not valid JSON: %v", err)
-		}
-	case strings.HasPrefix(trimmed, "{"):
-		if err := json.Unmarshal([]byte(trimmed), &doc); err != nil {
-			return fwList{}, usageErr("the list is not valid JSON: %v", err)
-		}
-	default:
-		return fwList{}, usageErr("the list must be JSON: {\"default\":\"allow\",\"rules\":[...]} or a rules array")
+		return fwList{}, fwNamesNoDefault()
+	case !strings.HasPrefix(trimmed, "{"):
+		return fwList{}, usageErr("the list must be JSON: {\"default\":\"deny\",\"rules\":[...]}")
 	}
-	out := fwList{Default: "allow", Rules: make([]fwRule, 0, len(doc.Rules))}
+	// Every key must be one this command reads, in the list and in each rule.
+	dec := json.NewDecoder(strings.NewReader(trimmed))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&doc); err != nil {
+		return fwList{}, fwDraftErr(err)
+	}
+	if _, err := dec.Token(); err != io.EOF {
+		return fwList{}, usageErr("the list is not valid JSON: the file goes on after the end of the list")
+	}
+	if doc.Rules == nil {
+		return fwList{}, usageErr("the file names no rules, and a publish replaces the whole list; nothing was published. " +
+			"For a default with no rules, write \"rules\":[] beside it")
+	}
 	def := firstNonBlank(doc.Default, doc.DefaultAction)
-	if def != "" {
-		d, ok := fwAction(def)
-		if !ok {
-			return fwList{}, usageErr("default must be allow or deny (got %q)", def)
-		}
-		out.Default = d
+	if def == "" {
+		return fwList{}, fwNamesNoDefault()
 	}
+	d, ok := fwAction(def)
+	if !ok {
+		return fwList{}, usageErr("default must be allow or deny (got %q)", def)
+	}
+	out := fwList{Default: d, Rules: make([]fwRule, 0, len(doc.Rules)), address: strings.TrimSpace(doc.Address)}
 	if len(doc.Rules) > firewallMaxRules {
 		return fwList{}, usageErr("the list has %d rules; at most %d are allowed", len(doc.Rules), firewallMaxRules)
 	}
@@ -488,6 +516,47 @@ func parseFirewallDraft(raw []byte) (fwList, error) {
 		out.Rules = append(out.Rules, r)
 	}
 	return out, nil
+}
+
+// fwNamesNoDefault refuses a draft without a default: a publish replaces the agent's default too.
+func fwNamesNoDefault() error {
+	return usageErr("the list names no default, and a publish replaces the agent's; nothing was published. " +
+		"Read the present one with: whisper firewall {agent}. Then write \"default\":\"deny\" or " +
+		"\"default\":\"allow\" beside the rules: {\"default\":\"deny\",\"rules\":[...]}")
+}
+
+// fwDraftIsFor refuses a draft that names an address other than the one of this call.
+func fwDraftIsFor(named string, addr netip.Addr) error {
+	if a, ok := fwParseAddr(named); named == "" || ok && a == addr {
+		return nil
+	}
+	return usageErr("the file is the list of %s, and this call is for %s; nothing was published. "+
+		"To publish it all the same, take \"address\" out of the file", named, addr)
+}
+
+// fwDirectRules is the call that writes the rules this command does not send.
+const fwDirectRules = "CALL whisper.agents({op:'firewall', args:{address:'{address}', default:'deny', rules:[...]}})" +
+	", with default:'allow' where that is the agent's"
+
+// fwDraftErr says why a draft was not read. A key that is not part of a list is named, and for a
+// budget, the kill switch and a containment the call that does it is given.
+func fwDraftErr(err error) error {
+	key, unknown := strings.CutPrefix(err.Error(), "json: unknown field ")
+	if !unknown {
+		return usageErr("the list is not valid JSON: %v", err)
+	}
+	says := "A list is {\"default\":\"deny\",\"rules\":[...]}, and a rule holds action, match, value and port"
+	switch strings.ToLower(strings.Trim(key, "\"")) {
+	case "budget", "kill":
+		says = "A budget is a call of its own, and the kill switch is part of it. To press the kill switch: " +
+			"whisper query \"CALL whisper.agents({op:'firewall', args:{address:'{address}', budget:{kill:true}}})\""
+	case "onunknown":
+		says = "It belongs to a rule on a network or an organization, which the control plane takes by the direct call: " + fwDirectRules
+	case "contain":
+		says = "A containment is a call of its own: " +
+			"whisper query \"CALL whisper.agents({op:'firewall', args:{address:'{address}', contain:{layer:'all', action:'deny'}}})\""
+	}
+	return usageErr("the file holds %s, which is not part of a list; nothing was published. %s", key, says)
 }
 
 // fwPortField reads a rule's port field as the service does: a whole
@@ -600,6 +669,9 @@ func normalizeFirewallRule(action, match, value string, port *int) (fwRule, erro
 			return fwRule{}, fmt.Errorf("a port rule already names port %d, so port %d could never match", n, *port)
 		}
 		port = nil
+	case "asn", "org":
+		return fwRule{}, fmt.Errorf("match %q is not one this command sends; nothing was published. "+
+			"The control plane takes it by the direct call: %s", m, fwDirectRules)
 	default:
 		return fwRule{}, fmt.Errorf("match must be ip, cidr, host or port (got %q)", match)
 	}
@@ -843,8 +915,8 @@ func fwRulesArg(rules []fwRule) []any {
 	return out
 }
 
-// compareFirewall compares the draft a with the read-back b: the same default and the same rules
-// in the same order, each compared by meaning (an address in any spelling, a host in any case or
+// compareFirewall compares the draft a with the read-back b: the same default,
+// and the same rules in the same order, each compared by meaning (an address in any spelling, a host in any case or
 // with a trailing dot). ok is false on any difference this client can see. A draft value sent
 // raw, which only the control plane's parser can canonicalise, is confirmed only when the service
 // stored it verbatim apart from case. Otherwise, when the rest of its rule matches and the stored value is an

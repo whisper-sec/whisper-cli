@@ -82,6 +82,9 @@ func runFirewall(t *testing.T, srv *httptest.Server, argv ...string) (string, st
 	return runWhaleACL(t, srv, append([]string{"firewall"}, argv...)...)
 }
 
+// fwWithDefault is the rules array as a list that names its default.
+func fwWithDefault(rules string) string { return `{"default":"allow","rules":` + rules + `}` }
+
 func writeDraft(t *testing.T, body string) string {
 	t.Helper()
 	p := filepath.Join(t.TempDir(), "rules.json")
@@ -184,6 +187,55 @@ func TestFirewallPublishWritesOnceThenReadsBackAndMatches(t *testing.T) {
 	}
 }
 
+func TestFirewallPublishAlwaysSendsTheDefaultTheListNames(t *testing.T) {
+	const rules = `"rules":[{"action":"allow","match":"port","value":"53"}]}`
+	for list, want := range map[string]string{
+		`{"default":"allow",` + rules:       "allow",
+		`{"default":"deny",` + rules:        "deny",
+		`{"defaultAction":"block",` + rules: "deny",
+	} {
+		f := &fwFixture{readRows: `["default","` + want + `","","` + fwAddr + `"],["allow","port","53","` + fwAddr + `"]`}
+		srv := f.server(t)
+		out, _, err := runFirewall(t, srv, fwAddr, "--publish", writeDraft(t, list), "--json")
+		srv.Close()
+		var doc fwPublishDoc
+		jerr := json.Unmarshal([]byte(out), &doc)
+		if err != nil || jerr != nil || len(f.writes) != 1 || !strings.Contains(f.writes[0], "default:'"+want+"'") ||
+			!doc.Published || doc.Sent.Default != want {
+			t.Errorf("%s: want default %q sent and published: %v, %v, writes=%v\n%s", list, want, err, jerr, f.writes, out)
+		}
+	}
+}
+
+func TestFirewallAReadBackThatNamesNoDefaultConfirmsNone(t *testing.T) {
+	f := &fwFixture{readRows: `["deny","port","25","` + fwAddr + `"]`}
+	srv := f.server(t)
+	defer srv.Close()
+	out, _, err := runFirewall(t, srv, fwAddr, "--publish",
+		writeDraft(t, fwWithDefault(`[{"action":"deny","match":"port","value":"25"}]`)), "--json")
+	var doc fwPublishDoc
+	if jerr := json.Unmarshal([]byte(out), &doc); jerr != nil {
+		t.Fatalf("not the document: %v\n%s", jerr, out)
+	}
+	if err == nil || doc.Published || doc.Readback == nil || doc.Readback.Default != "" {
+		t.Fatalf("a default nobody named must not read as published: %v %+v", err, doc)
+	}
+}
+
+func TestFirewallAListThatNamesAnAddressIsPublishedThereOnly(t *testing.T) {
+	f := &fwFixture{readRows: `["default","deny","","` + fwAddr + `"]`}
+	srv := f.server(t)
+	defer srv.Close()
+	_, _, err := runFirewall(t, srv, fwAddr, "--publish", writeDraft(t, `{"address":"2001:db8::a2","default":"deny","rules":[]}`))
+	if err == nil || !strings.Contains(err.Error(), "the file is the list of 2001:db8::a2, and this call is for "+fwAddr) || len(f.writes) != 0 {
+		t.Errorf("another address: want it refused with both named: %v, writes=%v", err, f.writes)
+	}
+	// The same address in another spelling is the same address.
+	if _, _, err := runFirewall(t, srv, fwAddr, "--publish", writeDraft(t, `{"address":" `+strings.ToUpper(fwAddr)+` ","default":"deny","rules":[]}`)); err != nil || len(f.writes) != 1 {
+		t.Errorf("the same address: want it published: %v, writes=%d", err, len(f.writes))
+	}
+}
+
 func TestFirewallPublishWithADifferentReadBackIsNotPublished(t *testing.T) {
 	f := &fwFixture{readCols: fwPublishedCols, readRows: `["default","allow","","` + fwAddr + `",null]`}
 	srv := f.server(t)
@@ -283,15 +335,40 @@ func TestFirewallBadDraftIsRefusedBeforeTheNetwork(t *testing.T) {
 	srv := f.server(t)
 	defer srv.Close()
 	cases := map[string]string{
-		"action":  `[{"action":"maybe","match":"host","value":"a.com"}]`,
-		"match":   `[{"action":"allow","match":"asn","value":"13335"}]`,
-		"port":    `[{"action":"allow","match":"port","value":"70000"}]`,
-		"ip":      `[{"action":"allow","match":"ip","value":"10.0.0.0/8"}]`,
-		"cidr":    `[{"action":"allow","match":"cidr","value":"10.0.0.0/33"}]`,
-		"url":     `[{"action":"allow","match":"host","value":"https://a.com"}]`,
+		"action":  fwWithDefault(`[{"action":"maybe","match":"host","value":"a.com"}]`),
+		"match":   fwWithDefault(`[{"action":"allow","match":"asn","value":"13335"}]`),
+		"port":    fwWithDefault(`[{"action":"allow","match":"port","value":"70000"}]`),
+		"ip":      fwWithDefault(`[{"action":"allow","match":"ip","value":"10.0.0.0/8"}]`),
+		"cidr":    fwWithDefault(`[{"action":"allow","match":"cidr","value":"10.0.0.0/33"}]`),
+		"url":     fwWithDefault(`[{"action":"allow","match":"host","value":"https://a.com"}]`),
 		"default": `{"default":"maybe","rules":[]}`,
-		"glued":   `[{"action":"allow","value":"a.com:443","port":80}]`,
+		"glued":   fwWithDefault(`[{"action":"allow","value":"a.com:443","port":80}]`),
 		"json":    `rules: none`,
+		// A file is a list and nothing else, and its rules are named.
+		"empty file":               `  `,
+		"empty array":              `[]`,
+		"empty rules, no default":  `{"rules":[]}`,
+		"default alone":            `{"default":"deny"}`,
+		"null rules":               `{"default":"allow","rules":null}`,
+		"no list":                  `{"address":"` + fwAddr + `"}`,
+		"kill":                     `{"address":"` + fwAddr + `","budget":{"kill":true}}`,
+		"kill beside rules":        `{"default":"deny","rules":[],"kill":true}`,
+		"budget in capitals":       `{"default":"deny","rules":[],"Budget":{"kill":true}}`,
+		"contain":                  `{"default":"deny","rules":[],"contain":{"layer":"all","action":"deny"}}`,
+		"a mistyped key":           `{"default":"allow","rule":[{"action":"deny","value":"a.com"}]}`,
+		"deny beside default":      `{"default":"allow","deny":["a.com"]}`,
+		"a key beside rules":       `{"default":"allow","rules":[],"allow":["a.com"]}`,
+		"a mistyped key in a rule": fwWithDefault(`[{"action":"allow","value":"a.com","ports":443}]`),
+		"a whole call":             `{"op":"firewall","args":{"rules":[]}}`,
+		"wrapped in args":          `{"args":{"budget":{"kill":true}}}`,
+		"what a publish prints":    `{"schema":1,"accepted":true,"sent":{"default":"allow","rules":[]}}`,
+		"more after the list":      `{"default":"allow","rules":[]} {"budget":{"kill":true}}`,
+		"a rules array":            `[{"action":"deny","value":"a.com"}]`,
+		"rules without a default":  `{"rules":[{"action":"deny","value":"a.com"}]}`,
+		"a blank default":          `{"default":" ","rules":[{"action":"deny","value":"a.com"}]}`,
+		"a null default":           `{"default":null,"rules":[{"action":"deny","value":"a.com"}]}`,
+		"another address":          `{"address":"2001:db8::a2","default":"deny","rules":[]}`,
+		"not an address":           `{"address":"scout","default":"deny","rules":[]}`,
 	}
 	for name, body := range cases {
 		_, _, err := runFirewall(t, srv, fwAddr, "--publish", writeDraft(t, body))
@@ -308,7 +385,7 @@ func TestFirewallBadDraftIsRefusedBeforeTheNetwork(t *testing.T) {
 		big.WriteString(`{"action":"deny","match":"port","value":"1"}`)
 	}
 	big.WriteString("]")
-	if _, _, err := runFirewall(t, srv, fwAddr, "--publish", writeDraft(t, big.String())); err == nil {
+	if _, _, err := runFirewall(t, srv, fwAddr, "--publish", writeDraft(t, fwWithDefault(big.String()))); err == nil {
 		t.Error("1001 rules were accepted")
 	}
 	if len(f.writes)+len(f.reads)+len(f.other) != 0 {
@@ -316,13 +393,64 @@ func TestFirewallBadDraftIsRefusedBeforeTheNetwork(t *testing.T) {
 	}
 }
 
+func TestFirewallNamesTheKeyItRefusesAndTheCallThatDoesIt(t *testing.T) {
+	const call = `whisper query "CALL whisper.agents({op:'firewall', args:{address:'{address}', `
+	for body, want := range map[string]string{
+		`{"budget":{"kill":true}}`: call + `budget:{kill:true}}})"`,
+		`{"KILL":true}`:            call + `budget:{kill:true}}})"`,
+		fwWithDefault(`[{"action":"deny","match":"asn","value":"AS64500"}]`):  `match "asn" is not one this command sends`,
+		fwWithDefault(`[{"action":"deny","match":"org","value":"Example"}]`):  `takes it by the direct call: ` + fwDirectRules,
+		fwWithDefault(`[{"action":"deny","match":"asn","onUnknown":"deny"}]`): `the direct call: ` + fwDirectRules,
+		`{"contain":"deny"}`:                   call + `contain:{layer:'all', action:'deny'}}})"`,
+		`{"default":"allow","deny":["a.com"]}`: `the file holds "deny"`,
+		`{"default":"deny","rule":[]}`:         `the file holds "rule"`,
+		`{"default":"deny"}`:                   `write "rules":[] beside it`,
+		`[]`:                                   `Then write "default":"deny" or "default":"allow" beside the rules: {"default":"deny","rules":[...]}`,
+		`{"rules":[]}`:                         `Read the present one with: whisper firewall {agent}`,
+		fwWithDefault(`[{"action":"deny","port":1,"to":2}]`): `a rule holds action, match, value and port`,
+	} {
+		_, err := parseFirewallDraft([]byte(body))
+		if err == nil || !strings.Contains(err.Error(), want) || !strings.Contains(err.Error(), "nothing was published") {
+			t.Errorf("%s: want a refusal that says %q, got %v", body, want, err)
+		}
+	}
+}
+
+func TestFirewallWhatAReadPrintsIsPublishedAsItIs(t *testing.T) {
+	// Every field that may stand beside the rules.
+	d, err := parseFirewallDraft([]byte(`{"schema":1,"address":"` + fwAddr + `","agent":"agent-a1","layer":"agent",` +
+		`"owner_layer":"present","limit":256,"default":"deny","defaultAction":"deny",` +
+		`"rules":[{"action":"allow","match":"host","value":"a.com","port":443}]}`))
+	if err != nil || d.Default != "deny" || len(d.Rules) != 1 || fwRuleKey(d.Rules[0]) != "allow|host|a.com|443" {
+		t.Errorf("every field: got %+v, %v", d, err)
+	}
+	for name, f := range map[string]*fwFixture{
+		"the owner's layer": {readCols: fwPublishedCols, readRows: fwPublishedRows},
+		"an agent's layer": {readCols: `["action","match","value","agent","owner_layer"]`,
+			readRows: `["default","allow","","` + fwAddr + `","present"],["deny","port","25","` + fwAddr + `","present"]`},
+		"no rules": {readRows: `["default","allow","","` + fwAddr + `"]`},
+	} {
+		srv := f.server(t)
+		read, _, err := runFirewall(t, srv, fwAddr, "--json")
+		if err != nil {
+			t.Fatalf("%s: read: %v", name, err)
+		}
+		out, _, err := runFirewall(t, srv, fwAddr, "--publish", writeDraft(t, read), "--json")
+		srv.Close()
+		var doc fwPublishDoc
+		if jerr := json.Unmarshal([]byte(out), &doc); err != nil || jerr != nil || !doc.Published || len(f.writes) != 1 {
+			t.Errorf("%s: want it published: %v, %v, writes=%d\n%s", name, err, jerr, len(f.writes), out)
+		}
+	}
+}
+
 func TestFirewallDraftIsReadLiberally(t *testing.T) {
-	d, err := parseFirewallDraft([]byte(`[
+	d, err := parseFirewallDraft([]byte(fwWithDefault(`[
 		{"action":"allow","value":"[2001:db8::1]:443"},
 		{"action":"deny","value":"::ffff:10.0.0.0/104"},
 		{"action":"allow","value":"22"},
 		{"action":"allow","value":"192.0.2.7"},
-		{"action":"allow","match":"host","value":"x.example","port":"*"}]`))
+		{"action":"allow","match":"host","value":"x.example","port":"*"}]`)))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -381,7 +509,7 @@ func sameFirewall(a, b fwList) bool {
 
 func fwOne(t *testing.T, body string) fwRule {
 	t.Helper()
-	d, err := parseFirewallDraft([]byte("[" + body + "]"))
+	d, err := parseFirewallDraft([]byte(fwWithDefault("[" + body + "]")))
 	if err != nil {
 		t.Fatalf("%s: refused: %v", body, err)
 	}
@@ -425,7 +553,7 @@ func TestFirewallParityZeroPaddedIPv4AndMasks(t *testing.T) {
 		}
 	}
 	// A passed-through value is never confirmed by this client: sent X, stored Y, not a match.
-	d, _ := parseFirewallDraft([]byte(`[{"action":"deny","match":"ip","value":"0x0a.0.0.1"}]`))
+	d, _ := parseFirewallDraft([]byte(fwWithDefault(`[{"action":"deny","match":"ip","value":"0x0a.0.0.1"}]`)))
 	rb := fwList{Default: "allow", Rules: []fwRule{{Action: "deny", Match: "ip", Value: "10.0.0.1"}}}
 	if ok, un := compareFirewall(d, rb); !ok || len(un) != 1 || un[0].Sent != "0x0a.0.0.1" || un[0].Stored != "10.0.0.1" {
 		t.Fatalf("want one unconfirmed rule, sent and stored: ok=%v %+v", ok, un)
@@ -446,7 +574,7 @@ func publishRaw(t *testing.T, match, sent, stored string) (fwPublishDoc, error) 
 	srv := f.server(t)
 	defer srv.Close()
 	out, _, err := runFirewall(t, srv, fwAddr, "--publish",
-		writeDraft(t, `[{"action":"deny","match":"`+match+`","value":"`+sent+`"}]`), "--json")
+		writeDraft(t, fwWithDefault(`[{"action":"deny","match":"`+match+`","value":"`+sent+`"}]`)), "--json")
 	var doc fwPublishDoc
 	if jerr := json.Unmarshal([]byte(out), &doc); jerr != nil {
 		t.Fatalf("not the document: %v\n%s", jerr, out)
@@ -531,7 +659,7 @@ func TestFirewallRawValueStoredVerbatimApartFromCaseIsPublished(t *testing.T) {
 }
 
 func TestFirewallAURLGetsTheHostMessageWithNoMatchGiven(t *testing.T) {
-	_, err := parseFirewallDraft([]byte(`[{"action":"allow","value":"https://api.example.com/v1"}]`))
+	_, err := parseFirewallDraft([]byte(fwWithDefault(`[{"action":"allow","value":"https://api.example.com/v1"}]`)))
 	if err == nil || !strings.Contains(err.Error(), "give just the name") {
 		t.Fatalf("want the host message, got %v", err)
 	}
@@ -547,21 +675,21 @@ func TestFirewallParityHostColonZeroIsAnyPort(t *testing.T) {
 	srv := f.server(t)
 	defer srv.Close()
 	out, _, err := runFirewall(t, srv, fwAddr, "--publish",
-		writeDraft(t, `[{"action":"allow","match":"host","value":"api.example.com:0"}]`), "--json")
+		writeDraft(t, fwWithDefault(`[{"action":"allow","match":"host","value":"api.example.com:0"}]`)), "--json")
 	if err != nil {
 		t.Fatalf("a correct publish reported %v\n%s", err, out)
 	}
 	if strings.Contains(f.writes[0], "port:") {
 		t.Fatalf("host:0 must be sent with no port: %s", f.writes[0])
 	}
-	if _, err := parseFirewallDraft([]byte(`[{"action":"allow","value":"a.com:0","port":443}]`)); err == nil {
+	if _, err := parseFirewallDraft([]byte(fwWithDefault(`[{"action":"allow","value":"a.com:0","port":443}]`))); err == nil {
 		t.Fatal("a glued any-port against port 443 is two answers; the control plane refuses it")
 	}
 }
 
 func TestFirewallParityHostWithAPortOverTheRangeIsRefused(t *testing.T) {
 	for _, v := range []string{"api.example.com:70000", "api.example.com:65536", "api.example.com:1234567"} {
-		_, err := parseFirewallDraft([]byte(`[{"action":"allow","match":"host","value":"` + v + `"}]`))
+		_, err := parseFirewallDraft([]byte(fwWithDefault(`[{"action":"allow","match":"host","value":"` + v + `"}]`)))
 		if err == nil || !isUsageError(err) {
 			t.Errorf("%s: the control plane answers 400, so refuse it here; got %v", v, err)
 		}
@@ -577,17 +705,17 @@ func TestFirewallParityLengthIsCheckedAfterThePortInUTF16(t *testing.T) {
 	if r.Value != host || r.Port == nil || *r.Port != 443 {
 		t.Fatalf("a 253-character host with :443 is a 253-character destination: %+v", r)
 	}
-	if _, err := parseFirewallDraft([]byte(`[{"action":"allow","match":"host","value":"` + strings.Repeat("a", 256) + `:443"}]`)); err == nil {
+	if _, err := parseFirewallDraft([]byte(fwWithDefault(`[{"action":"allow","match":"host","value":"` + strings.Repeat("a", 256) + `:443"}]`))); err == nil {
 		t.Fatal("a 256-character destination is over the cap")
 	}
 	// The service counts UTF-16 units: 127 astral characters are 254 units (taken), 128 are 256 (refused),
 	// though both are far over 255 bytes of UTF-8.
 	astral := "\U0001F600"
 	ok := strings.Repeat(astral, 127)
-	if _, err := parseFirewallDraft([]byte(`[{"action":"allow","match":"host","value":"` + ok + `"}]`)); err != nil {
+	if _, err := parseFirewallDraft([]byte(fwWithDefault(`[{"action":"allow","match":"host","value":"` + ok + `"}]`))); err != nil {
 		t.Fatalf("254 UTF-16 units is under the cap: %v", err)
 	}
-	if _, err := parseFirewallDraft([]byte(`[{"action":"allow","match":"host","value":"` + ok + astral + `"}]`)); err == nil {
+	if _, err := parseFirewallDraft([]byte(fwWithDefault(`[{"action":"allow","match":"host","value":"` + ok + astral + `"}]`))); err == nil {
 		t.Fatal("256 UTF-16 units is over the cap")
 	}
 }
@@ -602,7 +730,7 @@ func fwManyRules(n int) string {
 		b.WriteString(`{"action":"deny","match":"port","value":"` + itoa(i+1) + `"}`)
 	}
 	b.WriteString("]")
-	return b.String()
+	return fwWithDefault(b.String())
 }
 
 func TestFirewallAgentKeyIsCountedAgainstTheAgentCap(t *testing.T) {
